@@ -202,13 +202,13 @@ run "github_pages_subdomains" {
   command = plan
 
   assert {
-    condition     = toset(keys(aws_route53_record.github_pages)) == toset(["arena", "resume"])
-    error_message = "Expected CNAMEs for arena and resume."
+    condition     = toset(keys(aws_route53_record.github_pages)) == toset(["resume"])
+    error_message = "Expected a CNAME for resume only."
   }
 
   assert {
-    condition     = aws_route53_record.github_pages["arena"].name == "arena.bottomuplabs.ai" && tolist(aws_route53_record.github_pages["arena"].records) == tolist(["ndouglas.github.io."])
-    error_message = "arena must CNAME to ndouglas.github.io."
+    condition     = aws_route53_record.github_pages["resume"].name == "resume.bottomuplabs.ai" && tolist(aws_route53_record.github_pages["resume"].records) == tolist(["ndouglas.github.io."])
+    error_message = "resume must CNAME to ndouglas.github.io."
   }
 
   assert {
