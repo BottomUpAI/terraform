@@ -56,7 +56,7 @@ done
 # 2d. GitHub Pages subdomains (github_pages.tf) serve over HTTPS. curl fails
 # on a certificate that doesn't cover the name, which HSTS makes fatal for
 # visitors too.
-for url in https://arena.$DOMAIN/ https://resume.$DOMAIN/resume.pdf; do
+for url in https://resume.$DOMAIN/resume.pdf; do
   code=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$url") || fail "pages $url" "no HTTPS response"
   [[ $code == 200 ]] || fail "pages $url" "status $code"
   ok "pages $url"

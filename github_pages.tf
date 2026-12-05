@@ -9,7 +9,6 @@ locals {
   github_pages_owner = "ndouglas"
 
   github_pages_subdomains = {
-    arena  = "ARENA_materials"
     resume = "resume"
   }
 
