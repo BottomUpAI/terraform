@@ -23,6 +23,28 @@ override_module {
 }
 
 override_module {
+  target = module.blog
+  outputs = {
+    bucket_name              = "blog.bottomuplabs.ai"
+    bucket_arn               = "arn:aws:s3:::blog.bottomuplabs.ai"
+    distribution_id          = "E000000000001"
+    distribution_arn         = "arn:aws:cloudfront::123456789012:distribution/E000000000001"
+    distribution_domain_name = "d000000000001.cloudfront.net"
+  }
+}
+
+override_module {
+  target = module.notebooks
+  outputs = {
+    bucket_name              = "notebooks.bottomuplabs.ai"
+    bucket_arn               = "arn:aws:s3:::notebooks.bottomuplabs.ai"
+    distribution_id          = "E000000000002"
+    distribution_arn         = "arn:aws:cloudfront::123456789012:distribution/E000000000002"
+    distribution_domain_name = "d000000000002.cloudfront.net"
+  }
+}
+
+override_module {
   target = module.organization_basic
   outputs = {
     github_oidc_role = "arn:aws:iam::665449637458:role/BottomUpAI-github-oidc"
@@ -58,29 +80,6 @@ run "email_records" {
   assert {
     condition     = one(aws_route53_record.dmarc.records) == "v=DMARC1; p=quarantine; rua=mailto:dmarc@bottomuplabs.ai; adkim=r; aspf=r"
     error_message = "DMARC must quarantine failing mail and send aggregate reports to dmarc@."
-  }
-}
-
-run "substack_off_by_default" {
-  command = plan
-
-  assert {
-    condition     = length(aws_route53_record.substack) == 0
-    error_message = "No Substack record until it's configured."
-  }
-}
-
-run "substack_on_when_configured" {
-  command = plan
-
-  variables {
-    substack_subdomain    = "writing"
-    substack_cname_target = "target.substack-custom-domains.com."
-  }
-
-  assert {
-    condition     = aws_route53_record.substack[0].name == "writing.bottomuplabs.ai"
-    error_message = "Substack CNAME must use the chosen subdomain."
   }
 }
 
@@ -214,5 +213,115 @@ run "github_pages_subdomains" {
   assert {
     condition     = aws_route53_record.github_pages_challenge["ndouglas"].name == "_github-pages-challenge-ndouglas.bottomuplabs.ai" && aws_route53_record.github_pages_challenge["BottomUpAI"].name == "_github-pages-challenge-bottomupai.bottomuplabs.ai"
     error_message = "GitHub Pages verification TXT records must exist for ndouglas and BottomUpAI."
+  }
+}
+
+run "blog_and_notebooks_hosts" {
+  command = plan
+
+  assert {
+    condition = (
+      output.blog_bucket_name == "blog.bottomuplabs.ai" && output.blog_distribution_id == "E000000000001" &&
+      output.notebooks_bucket_name == "notebooks.bottomuplabs.ai" && output.notebooks_distribution_id == "E000000000002"
+    )
+    error_message = "Each host's bucket and distribution are exported from its own module."
+  }
+}
+
+run "subdomain_deploy_roles" {
+  command = plan
+
+  assert {
+    condition = (
+      one(jsondecode(aws_iam_role.blog_deploy.assume_role_policy).Statement).Principal.Federated ==
+      "arn:aws:iam::665449637458:oidc-provider/token.actions.githubusercontent.com"
+    )
+    error_message = "Only the GitHub OIDC provider may assume the blog deploy role."
+  }
+
+  assert {
+    condition = (
+      one(jsondecode(aws_iam_role.blog_deploy.assume_role_policy).Statement).Condition ==
+      {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "repo:BottomUpAI@345462692/site@1432185918:ref:refs/heads/main"
+        }
+      }
+    )
+    error_message = "The blog deploy role must trust exactly BottomUpAI/site on main, by exact match."
+  }
+
+  assert {
+    condition = toset([
+      for s in jsondecode(aws_iam_role_policy.blog_deploy.policy).Statement : jsonencode([sort(s.Action), s.Resource])
+      ]) == toset([
+      jsonencode([["s3:ListBucket"], "arn:aws:s3:::blog.bottomuplabs.ai"]),
+      jsonencode([["s3:DeleteObject", "s3:PutObject"], "arn:aws:s3:::blog.bottomuplabs.ai/*"]),
+      jsonencode([["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"], "arn:aws:cloudfront::123456789012:distribution/E000000000001"]),
+    ])
+    error_message = "The blog deploy role may only list/put/delete in its own bucket and invalidate its own distribution."
+  }
+
+  assert {
+    condition = (
+      aws_iam_role.blog_deploy.name == "BottomUpAI-blog-deploy" &&
+      github_actions_variable.blog_bucket.repository == "site" &&
+      github_actions_variable.blog_bucket.variable_name == "BLOG_BUCKET" &&
+      github_actions_variable.blog_bucket.value == "blog.bottomuplabs.ai" &&
+      github_actions_variable.blog_distribution_id.repository == "site" &&
+      github_actions_variable.blog_distribution_id.variable_name == "BLOG_DISTRIBUTION_ID" &&
+      github_actions_variable.blog_distribution_id.value == "E000000000001" &&
+      github_actions_variable.blog_deploy_role.repository == "site" &&
+      github_actions_variable.blog_deploy_role.variable_name == "BLOG_DEPLOY_ROLE"
+    )
+    error_message = "The site repo gets BLOG_BUCKET, BLOG_DISTRIBUTION_ID and BLOG_DEPLOY_ROLE."
+  }
+
+  assert {
+    condition = (
+      one(jsondecode(aws_iam_role.notebooks_deploy.assume_role_policy).Statement).Principal.Federated ==
+      "arn:aws:iam::665449637458:oidc-provider/token.actions.githubusercontent.com"
+    )
+    error_message = "Only the GitHub OIDC provider may assume the notebooks deploy role."
+  }
+
+  assert {
+    condition = (
+      one(jsondecode(aws_iam_role.notebooks_deploy.assume_role_policy).Statement).Condition ==
+      {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "repo:BottomUpAI@345462692/notebooks@1446273547:ref:refs/heads/main"
+        }
+      }
+    )
+    error_message = "The notebooks deploy role must trust exactly BottomUpAI/notebooks on main, by exact match."
+  }
+
+  assert {
+    condition = toset([
+      for s in jsondecode(aws_iam_role_policy.notebooks_deploy.policy).Statement : jsonencode([sort(s.Action), s.Resource])
+      ]) == toset([
+      jsonencode([["s3:ListBucket"], "arn:aws:s3:::notebooks.bottomuplabs.ai"]),
+      jsonencode([["s3:DeleteObject", "s3:PutObject"], "arn:aws:s3:::notebooks.bottomuplabs.ai/*"]),
+      jsonencode([["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"], "arn:aws:cloudfront::123456789012:distribution/E000000000002"]),
+    ])
+    error_message = "The notebooks deploy role may only list/put/delete in its own bucket and invalidate its own distribution."
+  }
+
+  assert {
+    condition = (
+      aws_iam_role.notebooks_deploy.name == "BottomUpAI-notebooks-deploy" &&
+      github_actions_variable.notebooks_bucket.repository == "notebooks" &&
+      github_actions_variable.notebooks_bucket.variable_name == "NOTEBOOKS_BUCKET" &&
+      github_actions_variable.notebooks_bucket.value == "notebooks.bottomuplabs.ai" &&
+      github_actions_variable.notebooks_distribution_id.repository == "notebooks" &&
+      github_actions_variable.notebooks_distribution_id.variable_name == "NOTEBOOKS_DISTRIBUTION_ID" &&
+      github_actions_variable.notebooks_distribution_id.value == "E000000000002" &&
+      github_actions_variable.notebooks_deploy_role.repository == "notebooks" &&
+      github_actions_variable.notebooks_deploy_role.variable_name == "NOTEBOOKS_DEPLOY_ROLE"
+    )
+    error_message = "The notebooks repo gets NOTEBOOKS_BUCKET, NOTEBOOKS_DISTRIBUTION_ID and NOTEBOOKS_DEPLOY_ROLE."
   }
 }
