@@ -15,9 +15,13 @@ resource "aws_cloudfront_origin_access_control" "this" {
 resource "aws_cloudfront_function" "viewer_request" {
   name    = "${replace(var.domain_name, ".", "-")}-viewer-request"
   runtime = "cloudfront-js-2.0"
-  comment = "www -> apex redirect; directory index rewrite"
+  comment = var.redirect_www ? "www -> apex redirect; directory index rewrite" : "directory index rewrite"
   publish = true
-  code    = file("${path.module}/function/viewer_request.js")
+  # The source's two placeholders, filled in for this site.
+  code = replace(
+    replace(file("${path.module}/function/viewer_request.js"), "{{domain}}", var.domain_name),
+    "{{redirect_www}}", tostring(var.redirect_www)
+  )
 }
 
 resource "aws_cloudfront_response_headers_policy" "this" {
@@ -63,7 +67,7 @@ resource "aws_cloudfront_response_headers_policy" "this" {
 resource "aws_cloudfront_distribution" "this" {
   enabled             = true
   comment             = var.domain_name
-  aliases             = [var.domain_name, "www.${var.domain_name}"]
+  aliases             = var.redirect_www ? [var.domain_name, "www.${var.domain_name}"] : [var.domain_name]
   default_root_object = "index.html"
   price_class         = "PriceClass_All"
   http_version        = "http2and3"
