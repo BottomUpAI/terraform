@@ -112,4 +112,56 @@ run "static_site" {
     condition     = toset(keys(aws_route53_record.alias)) == toset(["apex-A", "apex-AAAA", "www-A", "www-AAAA"])
     error_message = "Apex and www need both A and AAAA aliases."
   }
+
+  assert {
+    condition = (
+      strcontains(aws_cloudfront_function.viewer_request.code, "var DOMAIN = \"bottomuplabs.ai\";") &&
+      strcontains(aws_cloudfront_function.viewer_request.code, "\"true\" === \"true\"") &&
+      !strcontains(aws_cloudfront_function.viewer_request.code, "{{")
+    )
+    error_message = "By default the function redirects www to the domain."
+  }
+}
+
+# A subdomain site: no www form at all.
+run "static_site_without_www" {
+  command = plan
+
+  module {
+    source = "./modules/static_site"
+  }
+
+  variables {
+    domain_name  = "blog.bottomuplabs.ai"
+    redirect_www = false
+  }
+
+  assert {
+    condition     = toset(aws_cloudfront_distribution.this.aliases) == toset(["blog.bottomuplabs.ai"])
+    error_message = "Without www, the only alias is the domain itself."
+  }
+
+  assert {
+    condition     = length(aws_acm_certificate.this.subject_alternative_names) == 0
+    error_message = "Without www, the certificate has no SANs."
+  }
+
+  assert {
+    condition     = toset(keys(aws_route53_record.alias)) == toset(["apex-A", "apex-AAAA"])
+    error_message = "Without www, only the domain's own A and AAAA aliases exist."
+  }
+
+  assert {
+    condition = (
+      strcontains(aws_cloudfront_function.viewer_request.code, "var DOMAIN = \"blog.bottomuplabs.ai\";") &&
+      strcontains(aws_cloudfront_function.viewer_request.code, "\"false\" === \"true\"") &&
+      !strcontains(aws_cloudfront_function.viewer_request.code, "{{")
+    )
+    error_message = "The function is rendered for this domain with the redirect off."
+  }
+
+  assert {
+    condition     = aws_cloudfront_function.viewer_request.name == "blog-bottomuplabs-ai-viewer-request"
+    error_message = "The function name comes from the domain."
+  }
 }

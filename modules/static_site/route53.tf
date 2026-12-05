@@ -16,12 +16,17 @@ resource "aws_route53_record" "acm_validation" {
 }
 
 locals {
-  alias_records = {
-    "apex-A"    = { name = var.domain_name, type = "A" }
-    "apex-AAAA" = { name = var.domain_name, type = "AAAA" }
-    "www-A"     = { name = "www.${var.domain_name}", type = "A" }
-    "www-AAAA"  = { name = "www.${var.domain_name}", type = "AAAA" }
-  }
+  # "apex" is the site's own domain, whether or not that is a zone apex.
+  alias_records = merge(
+    {
+      "apex-A"    = { name = var.domain_name, type = "A" }
+      "apex-AAAA" = { name = var.domain_name, type = "AAAA" }
+    },
+    var.redirect_www ? {
+      "www-A"    = { name = "www.${var.domain_name}", type = "A" }
+      "www-AAAA" = { name = "www.${var.domain_name}", type = "AAAA" }
+    } : {}
+  )
 }
 
 resource "aws_route53_record" "alias" {

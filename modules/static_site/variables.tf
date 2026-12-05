@@ -1,6 +1,12 @@
 variable "domain_name" {
-  description = "Apex domain served by this site (www is redirected to it)."
+  description = "Domain served by this site."
   type        = string
+}
+
+variable "redirect_www" {
+  description = "Also serve www.<domain_name> and redirect it to domain_name."
+  type        = bool
+  default     = true
 }
 
 variable "zone_id" {
