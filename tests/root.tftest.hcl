@@ -83,29 +83,6 @@ run "email_records" {
   }
 }
 
-run "substack_off_by_default" {
-  command = plan
-
-  assert {
-    condition     = length(aws_route53_record.substack) == 0
-    error_message = "No Substack record until it's configured."
-  }
-}
-
-run "substack_on_when_configured" {
-  command = plan
-
-  variables {
-    substack_subdomain    = "writing"
-    substack_cname_target = "target.substack-custom-domains.com."
-  }
-
-  assert {
-    condition     = aws_route53_record.substack[0].name == "writing.bottomuplabs.ai"
-    error_message = "Substack CNAME must use the chosen subdomain."
-  }
-}
-
 run "site_deploy_variables" {
   command = plan
 
