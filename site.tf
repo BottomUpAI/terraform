@@ -23,3 +23,23 @@ module "site" {
   zone_id                 = aws_route53_zone.this.zone_id
   content_security_policy = local.content_security_policy
 }
+
+# The blog and the notebooks site: the same kind of site on a subdomain, with
+# no www form. Each is deployed by its own role (subdomain_deploy_roles.tf).
+module "blog" {
+  source = "./modules/static_site"
+
+  domain_name             = "blog.${local.domain_name}"
+  redirect_www            = false
+  zone_id                 = aws_route53_zone.this.zone_id
+  content_security_policy = local.content_security_policy
+}
+
+module "notebooks" {
+  source = "./modules/static_site"
+
+  domain_name             = "notebooks.${local.domain_name}"
+  redirect_www            = false
+  zone_id                 = aws_route53_zone.this.zone_id
+  content_security_policy = local.content_security_policy
+}

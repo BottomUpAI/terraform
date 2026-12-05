@@ -23,6 +23,28 @@ override_module {
 }
 
 override_module {
+  target = module.blog
+  outputs = {
+    bucket_name              = "blog.bottomuplabs.ai"
+    bucket_arn               = "arn:aws:s3:::blog.bottomuplabs.ai"
+    distribution_id          = "E000000000001"
+    distribution_arn         = "arn:aws:cloudfront::123456789012:distribution/E000000000001"
+    distribution_domain_name = "d000000000001.cloudfront.net"
+  }
+}
+
+override_module {
+  target = module.notebooks
+  outputs = {
+    bucket_name              = "notebooks.bottomuplabs.ai"
+    bucket_arn               = "arn:aws:s3:::notebooks.bottomuplabs.ai"
+    distribution_id          = "E000000000002"
+    distribution_arn         = "arn:aws:cloudfront::123456789012:distribution/E000000000002"
+    distribution_domain_name = "d000000000002.cloudfront.net"
+  }
+}
+
+override_module {
   target = module.organization_basic
   outputs = {
     github_oidc_role = "arn:aws:iam::665449637458:role/BottomUpAI-github-oidc"
@@ -214,5 +236,17 @@ run "github_pages_subdomains" {
   assert {
     condition     = aws_route53_record.github_pages_challenge["ndouglas"].name == "_github-pages-challenge-ndouglas.bottomuplabs.ai" && aws_route53_record.github_pages_challenge["BottomUpAI"].name == "_github-pages-challenge-bottomupai.bottomuplabs.ai"
     error_message = "GitHub Pages verification TXT records must exist for ndouglas and BottomUpAI."
+  }
+}
+
+run "blog_and_notebooks_hosts" {
+  command = plan
+
+  assert {
+    condition = (
+      output.blog_bucket_name == "blog.bottomuplabs.ai" && output.blog_distribution_id == "E000000000001" &&
+      output.notebooks_bucket_name == "notebooks.bottomuplabs.ai" && output.notebooks_distribution_id == "E000000000002"
+    )
+    error_message = "Each host's bucket and distribution are exported from its own module."
   }
 }
