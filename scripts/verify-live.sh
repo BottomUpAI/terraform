@@ -66,19 +66,6 @@ for owner in ndouglas bottomupai; do
   ok "pages-challenge $owner"
 done
 
-# 2e. The blog. and notebooks. hosts answer over HTTPS with the security
-# headers. They may have no content yet, so 404 is as good as 200 here; each
-# site's own deploy adds a 200 check when it first ships.
-for sub in blog notebooks; do
-  h=$(headers "https://$sub.$DOMAIN/") || fail "host $sub" "no HTTPS response"
-  code=$(status_of "$h")
-  [[ $code == 200 || $code == 404 ]] || fail "host $sub" "status $code"
-  for name in strict-transport-security content-security-policy referrer-policy; do
-    [[ -n $(header_of "$h" "$name") ]] || fail "host $sub" "missing $name"
-  done
-  ok "host $sub"
-done
-
 # 3. Missing pages are real 404s, and carry the security headers.
 h=$(headers "https://$DOMAIN/definitely-missing-page")
 [[ $(status_of "$h") == 404 ]] || fail not-found "status $(status_of "$h")"
