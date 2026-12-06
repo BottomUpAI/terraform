@@ -292,11 +292,14 @@ run "subdomain_deploy_roles" {
       {
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub" = "repo:BottomUpAI@345462692/notebooks@1446273547:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub" = [
+            "repo:BottomUpAI@345462692/notebooks@1446273547:ref:refs/heads/main",
+            "repo:BottomUpAI@345462692/site@1432185918:ref:refs/heads/main",
+          ]
         }
       }
     )
-    error_message = "The notebooks deploy role must trust exactly BottomUpAI/notebooks on main, by exact match."
+    error_message = "The notebooks deploy role must trust exactly BottomUpAI/notebooks and BottomUpAI/site, each on main, by exact match."
   }
 
   assert {
@@ -323,5 +326,19 @@ run "subdomain_deploy_roles" {
       github_actions_variable.notebooks_deploy_role.variable_name == "NOTEBOOKS_DEPLOY_ROLE"
     )
     error_message = "The notebooks repo gets NOTEBOOKS_BUCKET, NOTEBOOKS_DISTRIBUTION_ID and NOTEBOOKS_DEPLOY_ROLE."
+  }
+
+  assert {
+    condition = (
+      github_actions_variable.site_notebooks_bucket.repository == "site" &&
+      github_actions_variable.site_notebooks_bucket.variable_name == "NOTEBOOKS_BUCKET" &&
+      github_actions_variable.site_notebooks_bucket.value == "notebooks.bottomuplabs.ai" &&
+      github_actions_variable.site_notebooks_distribution_id.repository == "site" &&
+      github_actions_variable.site_notebooks_distribution_id.variable_name == "NOTEBOOKS_DISTRIBUTION_ID" &&
+      github_actions_variable.site_notebooks_distribution_id.value == "E000000000002" &&
+      github_actions_variable.site_notebooks_deploy_role.repository == "site" &&
+      github_actions_variable.site_notebooks_deploy_role.variable_name == "NOTEBOOKS_DEPLOY_ROLE"
+    )
+    error_message = "The site repo, which also publishes the notebooks site, gets the same three variables."
   }
 }
