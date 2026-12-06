@@ -45,6 +45,17 @@ override_module {
 }
 
 override_module {
+  target = module.wiki
+  outputs = {
+    bucket_name              = "wiki.bottomuplabs.ai"
+    bucket_arn               = "arn:aws:s3:::wiki.bottomuplabs.ai"
+    distribution_id          = "E000000000003"
+    distribution_arn         = "arn:aws:cloudfront::123456789012:distribution/E000000000003"
+    distribution_domain_name = "d000000000003.cloudfront.net"
+  }
+}
+
+override_module {
   target = module.organization_basic
   outputs = {
     github_oidc_role = "arn:aws:iam::665449637458:role/BottomUpAI-github-oidc"
@@ -222,7 +233,8 @@ run "blog_and_notebooks_hosts" {
   assert {
     condition = (
       output.blog_bucket_name == "blog.bottomuplabs.ai" && output.blog_distribution_id == "E000000000001" &&
-      output.notebooks_bucket_name == "notebooks.bottomuplabs.ai" && output.notebooks_distribution_id == "E000000000002"
+      output.notebooks_bucket_name == "notebooks.bottomuplabs.ai" && output.notebooks_distribution_id == "E000000000002" &&
+      output.wiki_bucket_name == "wiki.bottomuplabs.ai" && output.wiki_distribution_id == "E000000000003"
     )
     error_message = "Each host's bucket and distribution are exported from its own module."
   }
@@ -276,6 +288,53 @@ run "subdomain_deploy_roles" {
       github_actions_variable.blog_deploy_role.variable_name == "BLOG_DEPLOY_ROLE"
     )
     error_message = "The site repo gets BLOG_BUCKET, BLOG_DISTRIBUTION_ID and BLOG_DEPLOY_ROLE."
+  }
+
+  assert {
+    condition = (
+      one(jsondecode(aws_iam_role.wiki_deploy.assume_role_policy).Statement).Principal.Federated ==
+      "arn:aws:iam::665449637458:oidc-provider/token.actions.githubusercontent.com"
+    )
+    error_message = "Only the GitHub OIDC provider may assume the wiki deploy role."
+  }
+
+  assert {
+    condition = (
+      one(jsondecode(aws_iam_role.wiki_deploy.assume_role_policy).Statement).Condition ==
+      {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "repo:BottomUpAI@345462692/site@1432185918:ref:refs/heads/main"
+        }
+      }
+    )
+    error_message = "The wiki deploy role must trust exactly BottomUpAI/site on main, by exact match."
+  }
+
+  assert {
+    condition = toset([
+      for s in jsondecode(aws_iam_role_policy.wiki_deploy.policy).Statement : jsonencode([sort(s.Action), s.Resource])
+      ]) == toset([
+      jsonencode([["s3:ListBucket"], "arn:aws:s3:::wiki.bottomuplabs.ai"]),
+      jsonencode([["s3:DeleteObject", "s3:PutObject"], "arn:aws:s3:::wiki.bottomuplabs.ai/*"]),
+      jsonencode([["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"], "arn:aws:cloudfront::123456789012:distribution/E000000000003"]),
+    ])
+    error_message = "The wiki deploy role may only list/put/delete in its own bucket and invalidate its own distribution."
+  }
+
+  assert {
+    condition = (
+      aws_iam_role.wiki_deploy.name == "BottomUpAI-wiki-deploy" &&
+      github_actions_variable.wiki_bucket.repository == "site" &&
+      github_actions_variable.wiki_bucket.variable_name == "WIKI_BUCKET" &&
+      github_actions_variable.wiki_bucket.value == "wiki.bottomuplabs.ai" &&
+      github_actions_variable.wiki_distribution_id.repository == "site" &&
+      github_actions_variable.wiki_distribution_id.variable_name == "WIKI_DISTRIBUTION_ID" &&
+      github_actions_variable.wiki_distribution_id.value == "E000000000003" &&
+      github_actions_variable.wiki_deploy_role.repository == "site" &&
+      github_actions_variable.wiki_deploy_role.variable_name == "WIKI_DEPLOY_ROLE"
+    )
+    error_message = "The site repo gets WIKI_BUCKET, WIKI_DISTRIBUTION_ID and WIKI_DEPLOY_ROLE."
   }
 
   assert {

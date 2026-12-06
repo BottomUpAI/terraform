@@ -22,6 +22,14 @@ output "notebooks_distribution_id" {
   value = module.notebooks.distribution_id
 }
 
+output "wiki_bucket_name" {
+  value = module.wiki.bucket_name
+}
+
+output "wiki_distribution_id" {
+  value = module.wiki.distribution_id
+}
+
 output "github_oidc_role" {
   value = module.organization_basic.github_oidc_role
 }

@@ -1,9 +1,10 @@
-# The roles that deploy blog.bottomuplabs.ai and notebooks.bottomuplabs.ai,
+# The roles that deploy blog., wiki. and notebooks.bottomuplabs.ai,
 # shaped like the site's (site_deploy_role.tf): each can replace its own site's
 # files and invalidate its own distribution, and nothing else, and is trusted
 # only for a main branch, by exact match.
 #
 #   blog       <- BottomUpAI/site       (the blog is built there, beside the apex)
+#   wiki       <- BottomUpAI/site       (likewise)
 #   notebooks  <- BottomUpAI/notebooks  (a push there publishes)
 #              <- BottomUpAI/site       (a change to the site's code publishes too)
 #
@@ -81,6 +82,70 @@ resource "github_actions_variable" "blog_deploy_role" {
   repository    = "site"
   variable_name = "BLOG_DEPLOY_ROLE"
   value         = aws_iam_role.blog_deploy.arn
+}
+
+resource "aws_iam_role" "wiki_deploy" {
+  name        = "BottomUpAI-wiki-deploy"
+  description = "Deploys wiki.bottomuplabs.ai from BottomUpAI/site (main only)."
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = local.github_oidc_provider_arn }
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = local.site_deploy_subject
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "wiki_deploy" {
+  name = "deploy"
+  role = aws_iam_role.wiki_deploy.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = module.wiki.bucket_arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:DeleteObject"]
+        Resource = "${module.wiki.bucket_arn}/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"]
+        Resource = module.wiki.distribution_arn
+      },
+    ]
+  })
+}
+
+resource "github_actions_variable" "wiki_bucket" {
+  repository    = "site"
+  variable_name = "WIKI_BUCKET"
+  value         = module.wiki.bucket_name
+}
+
+resource "github_actions_variable" "wiki_distribution_id" {
+  repository    = "site"
+  variable_name = "WIKI_DISTRIBUTION_ID"
+  value         = module.wiki.distribution_id
+}
+
+resource "github_actions_variable" "wiki_deploy_role" {
+  repository    = "site"
+  variable_name = "WIKI_DEPLOY_ROLE"
+  value         = aws_iam_role.wiki_deploy.arn
 }
 
 resource "aws_iam_role" "notebooks_deploy" {

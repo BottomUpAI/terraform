@@ -35,6 +35,15 @@ module "blog" {
   content_security_policy = local.content_security_policy
 }
 
+module "wiki" {
+  source = "./modules/static_site"
+
+  domain_name             = "wiki.${local.domain_name}"
+  redirect_www            = false
+  zone_id                 = aws_route53_zone.this.zone_id
+  content_security_policy = local.content_security_policy
+}
+
 module "notebooks" {
   source = "./modules/static_site"
 
