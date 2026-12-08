@@ -66,18 +66,25 @@ for owner in ndouglas bottomupai; do
   ok "pages-challenge $owner"
 done
 
-# 2e. The notebooks site (BottomUpAI/notebooks publishes it) serves its pages
-# with the same security headers as the apex.
-for path in / /all/; do
-  h=$(headers "https://notebooks.$DOMAIN$path")
-  [[ $(status_of "$h") == 200 ]] || fail "notebooks $path" "status $(status_of "$h")"
-  for name in strict-transport-security content-security-policy referrer-policy; do
-    [[ -n $(header_of "$h" "$name") ]] || fail "notebooks $path" "missing $name"
+# 2e. The notebooks site (BottomUpAI/notebooks publishes it) and the blog
+# (BottomUpAI/site) serve their pages with the same security headers as the
+# apex.
+check_site() {
+  local host=$1 path h name
+  shift
+  for path in "$@"; do
+    h=$(headers "https://$host.$DOMAIN$path")
+    [[ $(status_of "$h") == 200 ]] || fail "$host $path" "status $(status_of "$h")"
+    for name in strict-transport-security content-security-policy referrer-policy; do
+      [[ -n $(header_of "$h" "$name") ]] || fail "$host $path" "missing $name"
+    done
+    [[ $(header_of "$h" x-content-type-options) == nosniff ]] || fail "$host $path" "x-content-type-options $(header_of "$h" x-content-type-options)"
+    [[ $(header_of "$h" x-frame-options) == deny ]] || fail "$host $path" "x-frame-options $(header_of "$h" x-frame-options)"
+    ok "$host $path"
   done
-  [[ $(header_of "$h" x-content-type-options) == nosniff ]] || fail "notebooks $path" "x-content-type-options $(header_of "$h" x-content-type-options)"
-  [[ $(header_of "$h" x-frame-options) == deny ]] || fail "notebooks $path" "x-frame-options $(header_of "$h" x-frame-options)"
-  ok "notebooks $path"
-done
+}
+check_site notebooks / /all/
+check_site blog /
 
 # 3. Missing pages are real 404s, and carry the security headers.
 h=$(headers "https://$DOMAIN/definitely-missing-page")
