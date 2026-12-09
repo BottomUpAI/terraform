@@ -66,7 +66,7 @@ for owner in ndouglas bottomupai; do
   ok "pages-challenge $owner"
 done
 
-# 2e. The notebooks site (BottomUpAI/notebooks publishes it) and the blog
+# 2e. The notebooks site (BottomUpAI/notebooks publishes it), the blog and the wiki
 # (BottomUpAI/site) serve their pages with the same security headers as the
 # apex.
 check_site() {
@@ -85,6 +85,7 @@ check_site() {
 }
 check_site notebooks / /all/
 check_site blog /
+check_site wiki /
 
 # 3. Missing pages are real 404s, and carry the security headers.
 h=$(headers "https://$DOMAIN/definitely-missing-page")
