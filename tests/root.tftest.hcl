@@ -71,7 +71,7 @@ run "email_records" {
   }
 
   assert {
-    condition     = toset(aws_route53_record.spf.records) == toset(["v=spf1 include:spf.messagingengine.com ?all"])
+    condition     = toset(aws_route53_record.spf.records) == toset(["v=spf1 include:spf.messagingengine.com ~all"])
     error_message = "SPF must include Fastmail."
   }
 
@@ -89,8 +89,8 @@ run "email_records" {
   }
 
   assert {
-    condition     = one(aws_route53_record.dmarc.records) == "v=DMARC1; p=quarantine; rua=mailto:dmarc@bottomuplabs.ai; adkim=r; aspf=r"
-    error_message = "DMARC must quarantine failing mail and send aggregate reports to dmarc@."
+    condition     = one(aws_route53_record.dmarc.records) == "v=DMARC1; p=quarantine; rua=mailto:dmarc-reports@tenesm.us; adkim=r; aspf=r; fo=1"
+    error_message = "DMARC must quarantine failing mail and send aggregate reports to the shared address."
   }
 }
 

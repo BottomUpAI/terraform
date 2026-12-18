@@ -116,7 +116,7 @@ ok nameservers
 mx=$(dig +short MX "$DOMAIN" | sort | xargs)
 [[ $mx == "10 us1-smtp.messagingengine.com. 20 us2-smtp.messagingengine.com." ]] || fail mx "got: $mx"
 ok mx
-dig +short TXT "$DOMAIN" | grep -qxF '"v=spf1 include:spf.messagingengine.com ?all"' || fail spf "no matching TXT record"
+dig +short TXT "$DOMAIN" | grep -qxF '"v=spf1 include:spf.messagingengine.com ~all"' || fail spf "no matching TXT record"
 ok spf
 dig +short TXT "_dmarc.$DOMAIN" | grep -q 'p=quarantine\|p=reject' || fail dmarc "policy is not quarantine or reject"
 ok dmarc

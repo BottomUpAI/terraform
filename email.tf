@@ -1,9 +1,9 @@
 # Fastmail, same records as Nathan's other Fastmail domains.
 
 variable "dmarc_policy" {
-  description = "DMARC TXT value. Quarantine since DKIM was verified; move to p=reject once the aggregate reports (to dmarc@, via the catch-all) stay clean."
+  description = "DMARC TXT value. Quarantine since DKIM was verified; move to p=reject once the aggregate reports stay clean. Reports go to the shared address on tenesm.us, which authorizes them with bottomuplabs.ai._report._dmarc.tenesm.us."
   type        = string
-  default     = "v=DMARC1; p=quarantine; rua=mailto:dmarc@bottomuplabs.ai; adkim=r; aspf=r"
+  default     = "v=DMARC1; p=quarantine; rua=mailto:dmarc-reports@tenesm.us; adkim=r; aspf=r; fo=1"
 }
 
 resource "aws_route53_record" "mx" {
@@ -22,7 +22,7 @@ resource "aws_route53_record" "spf" {
   name    = local.domain_name
   type    = "TXT"
   ttl     = local.default_ttl
-  records = ["v=spf1 include:spf.messagingengine.com ?all"]
+  records = ["v=spf1 include:spf.messagingengine.com ~all"]
 }
 
 resource "aws_route53_record" "dkim" {
