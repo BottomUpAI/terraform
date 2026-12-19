@@ -9,8 +9,9 @@
 #
 # The preview role is trusted only for pull_request runs of BottomUpAI/site,
 # by exact match. GitHub gives no OIDC token to fork or Dependabot pull
-# requests, and the workflow skips them too. It can write only pr-*/ in this
-# bucket and invalidate this distribution: never a live site.
+# requests, and the workflow skips them too. A same-repo branch author could
+# reach it by editing the workflow, so its reach is kept small: it can write
+# only pr-*/ in this bucket and invalidate this distribution, never a live site.
 locals {
   preview_domain  = "preview.${local.domain_name}"
   preview_subject = "repo:BottomUpAI@345462692/site@1432185918:pull_request"
@@ -39,6 +40,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "preview" {
 
     expiration {
       days = 30
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
     }
   }
 }
