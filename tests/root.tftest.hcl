@@ -1,6 +1,37 @@
 # Root-module assertions with mocked providers (nothing is created).
 
-mock_provider "aws" {}
+mock_provider "aws" {
+  # preview.tf: the real provider knows domain_validation_options at plan time.
+  mock_resource "aws_acm_certificate" {
+    override_during = plan
+    defaults = {
+      arn = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000009"
+      domain_validation_options = [{
+        domain_name           = "*.preview.bottomuplabs.ai"
+        resource_record_name  = "_p.preview.bottomuplabs.ai."
+        resource_record_type  = "CNAME"
+        resource_record_value = "_p.acm-validations.aws."
+      }]
+    }
+  }
+  mock_resource "aws_cloudfront_distribution" {
+    override_during = plan
+    defaults = {
+      arn            = "arn:aws:cloudfront::123456789012:distribution/E000000000009"
+      id             = "E000000000009"
+      domain_name    = "d000000000009.cloudfront.net"
+      hosted_zone_id = "Z2FDTNDATAQYW2"
+    }
+  }
+  mock_resource "aws_s3_bucket" {
+    override_during = plan
+    defaults = {
+      arn                         = "arn:aws:s3:::preview.bottomuplabs.ai"
+      bucket                      = "preview.bottomuplabs.ai"
+      bucket_regional_domain_name = "preview.bottomuplabs.ai.s3.us-east-1.amazonaws.com"
+    }
+  }
+}
 mock_provider "github" {}
 
 override_module {
@@ -399,5 +430,60 @@ run "subdomain_deploy_roles" {
       github_actions_variable.site_notebooks_deploy_role.variable_name == "NOTEBOOKS_DEPLOY_ROLE"
     )
     error_message = "The site repo, which also publishes the notebooks site, gets the same three variables."
+  }
+}
+
+run "pr_previews" {
+  command = plan
+
+  assert {
+    condition = (
+      one(jsondecode(aws_iam_role.site_preview.assume_role_policy).Statement).Condition ==
+      {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "repo:BottomUpAI@345462692/site@1432185918:pull_request"
+        }
+      }
+    )
+    error_message = "The preview role must trust exactly BottomUpAI/site's pull_request runs, by exact match."
+  }
+
+  assert {
+    condition = toset([
+      for s in jsondecode(aws_iam_role_policy.site_preview.policy).Statement : jsonencode([sort(s.Action), s.Resource])
+      ]) == toset([
+      jsonencode([["s3:ListBucket"], "arn:aws:s3:::preview.bottomuplabs.ai"]),
+      jsonencode([["s3:DeleteObject", "s3:PutObject"], "arn:aws:s3:::preview.bottomuplabs.ai/pr-*"]),
+      jsonencode([["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"], "arn:aws:cloudfront::123456789012:distribution/E000000000009"]),
+    ])
+    error_message = "The preview role may only write pr-* in the preview bucket and invalidate the preview distribution."
+  }
+
+  assert {
+    condition = (
+      aws_cloudfront_distribution.preview.aliases == toset(["*.preview.bottomuplabs.ai"]) &&
+      aws_acm_certificate.preview.domain_name == "*.preview.bottomuplabs.ai" &&
+      toset([for r in aws_route53_record.preview : r.name]) == toset(["*.preview.bottomuplabs.ai"])
+    )
+    error_message = "Previews are served only at *.preview.bottomuplabs.ai."
+  }
+
+  assert {
+    condition = anytrue([
+      for i in aws_cloudfront_response_headers_policy.preview.custom_headers_config[0].items :
+      i.header == "X-Robots-Tag" && i.value == "noindex, nofollow"
+    ])
+    error_message = "Every preview response must say noindex."
+  }
+
+  assert {
+    condition = (
+      github_actions_variable.preview_bucket.repository == "site" &&
+      github_actions_variable.preview_bucket.variable_name == "PREVIEW_BUCKET" &&
+      github_actions_variable.preview_distribution_id.variable_name == "PREVIEW_DISTRIBUTION_ID" &&
+      github_actions_variable.preview_deploy_role.variable_name == "PREVIEW_DEPLOY_ROLE"
+    )
+    error_message = "The site repo gets PREVIEW_BUCKET, PREVIEW_DISTRIBUTION_ID and PREVIEW_DEPLOY_ROLE."
   }
 }

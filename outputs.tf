@@ -33,3 +33,11 @@ output "wiki_distribution_id" {
 output "github_oidc_role" {
   value = module.organization_basic.github_oidc_role
 }
+
+output "preview_bucket_name" {
+  value = aws_s3_bucket.preview.bucket
+}
+
+output "preview_distribution_id" {
+  value = aws_cloudfront_distribution.preview.id
+}

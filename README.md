@@ -15,6 +15,7 @@ Infrastructure for [bottomuplabs.ai](https://bottomuplabs.ai) and the `BottomUpA
   | `blog.bottomuplabs.ai` | `BottomUpAI-blog-deploy` | `BottomUpAI/site` | `BLOG_*` |
   | `wiki.bottomuplabs.ai` | `BottomUpAI-wiki-deploy` | `BottomUpAI/site` | `WIKI_*` |
   | `notebooks.bottomuplabs.ai` | `BottomUpAI-notebooks-deploy` | `BottomUpAI/notebooks` and `BottomUpAI/site` | `NOTEBOOKS_*` |
+- PR previews for `BottomUpAI/site` (`preview.tf`): one private bucket, one distribution with a `*.preview.bottomuplabs.ai` certificate and wildcard record, and a viewer-request function that maps `pr-<N>[-blog|-wiki|-notebooks].preview.bottomuplabs.ai` to the prefix `pr-<N>/<site>/`. Every response carries `X-Robots-Tag: noindex, nofollow`; objects expire after 30 days. The role `BottomUpAI-site-preview` is trusted only for the site repo's `pull_request` runs and can write only `pr-*` there (variables `PREVIEW_*`).
 - Fastmail mail records and the GitHub Pages subdomain (`resume.`).
 
 ## Tests
