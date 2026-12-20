@@ -9,11 +9,22 @@
 # record. Design: small-council plans/build-bot.md.
 #
 # Every response says noindex: a build is public to anyone with its link but
-# not indexed. The CSP leaves scripts alone (builds may use CDN libraries) and
-# only stops forms posting anywhere, framing, plugins and <base> tricks.
+# not indexed. The CSP leaves scripts and fetch alone (builds may use CDN
+# libraries and public APIs) and stops form posts, framing, plugins and <base>
+# tricks. It does not stop a script sending what a page collects, so the line
+# against credential-collecting pages is the builder's prompt and its checks
+# (no password fields, no off-site forms), not this header.
+#
+# Builds share the registrable domain with the live sites, so a build's script
+# could set a cookie for .bottomuplabs.ai. None of the live sites uses cookies
+# (they are static), so nothing reads one; a separate domain for builds is the
+# fix if that ever changes.
 #
 # The deploy role is trusted only for pushes to BottomUpAI/builds main, by
-# exact match. The workflow there copies files and runs nothing from the repo.
+# exact match. The workflow there copies files and runs nothing from the repo,
+# but whoever can push to that main (the builder's deploy key) could change the
+# workflow, so the real bound is this role's policy: the build bucket and an
+# invalidation of the build distribution.
 locals {
   build_domain         = "build.${local.domain_name}"
   build_deploy_subject = "repo:BottomUpAI@345462692/builds@1504658334:ref:refs/heads/main"
