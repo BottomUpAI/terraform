@@ -16,6 +16,7 @@ Infrastructure for [bottomuplabs.ai](https://bottomuplabs.ai) and the `BottomUpA
   | `wiki.bottomuplabs.ai` | `BottomUpAI-wiki-deploy` | `BottomUpAI/site` | `WIKI_*` |
   | `notebooks.bottomuplabs.ai` | `BottomUpAI-notebooks-deploy` | `BottomUpAI/notebooks` and `BottomUpAI/site` | `NOTEBOOKS_*` |
 - PR previews for `BottomUpAI/site` (`preview.tf`): one private bucket, one distribution with a `*.preview.bottomuplabs.ai` certificate and wildcard record, and a viewer-request function that maps `pr-<N>[-blog|-wiki|-notebooks].preview.bottomuplabs.ai` to the prefix `pr-<N>/<site>/`. Every response carries `X-Robots-Tag: noindex, nofollow`; objects expire after 30 days. The role `BottomUpAI-site-preview` is trusted only for the site repo's `pull_request` runs and can write only `pr-*` there (variables `PREVIEW_*`).
+- Build bot sites (`build.tf`): the preview pattern for `<name>.build.bitterbridge.net` (agent-made work stays off bottomuplabs.ai, Nathan's own voice), mapped to the prefix `<name>/` in the private bucket `build.bitterbridge.net`; records in the registrar-made `bitterbridge.net` zone, read as data. Noindex, and a CSP that stops form posts. The role `BottomUpAI-builds-deploy` is trusted only for `BottomUpAI/builds` main and can write only that bucket (variables `BUILD_*` there). Design: small-council `plans/build-bot.md`.
 - Fastmail mail records and the GitHub Pages subdomain (`resume.`).
 
 ## Tests
