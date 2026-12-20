@@ -103,7 +103,8 @@ resource "aws_route53_record" "build_acm_validation" {
     }
   }
 
-  allow_overwrite = true
+  # The zone isn't terraform's: never overwrite a record someone else made.
+  allow_overwrite = false
   zone_id         = data.aws_route53_zone.build.zone_id
   name            = each.value.name
   type            = each.value.type
