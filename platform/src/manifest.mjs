@@ -112,7 +112,7 @@ function recipeProblems(name, r, uses, out) {
 /** Check a parsed app.json. `rawBytesLength` is the byte length of the file it came from. */
 export function validateManifest(data, rawBytesLength) {
   const problems = [];
-  if (!(rawBytesLength <= MAX_MANIFEST_BYTES)) problems.push("it is over 32 KB");
+  if (!Number.isInteger(rawBytesLength) || rawBytesLength < 0 || rawBytesLength > MAX_MANIFEST_BYTES) problems.push("it is over 32 KB");
   if (!isObject(data)) return { ok: false, problems: [...problems, "it isn't a JSON object"] };
   const extra = Object.keys(data).filter((k) => !MANIFEST_KEYS.has(k));
   if (extra.length) problems.push(`unknown keys: ${shown(extra)}`);

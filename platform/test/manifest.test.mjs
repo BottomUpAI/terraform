@@ -203,3 +203,11 @@ test("a recipe named like an object prototype member is kept as data", () => {
   assert.deepEqual(Object.keys(m.recipes), ["__proto__"]);
   assert.equal(Object.getPrototypeOf(m.recipes), Object.prototype);
 });
+
+test("a missing or malformed byte length fails closed", () => {
+  const { obj, len } = load(1);
+  assert.equal(validateManifest(obj, len).ok, true);
+  for (const bad of [undefined, null, NaN, -1, "10", "", 1.5, [], true]) {
+    assert.equal(validateManifest(obj, bad).ok, false, String(bad));
+  }
+});
