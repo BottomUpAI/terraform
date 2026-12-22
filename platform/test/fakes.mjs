@@ -1,0 +1,112 @@
+// Test stand-ins for the platform's dependencies. None of them needs the AWS
+// SDK or the network. The SSM and S3 fakes have the same small interfaces as
+// the adapters in src/handler.mjs: ssm.getParameter(name) -> string and
+// s3.getObject(bucket, key) -> Buffer, both throwing on any failure.
+import { readFileSync } from "node:fs";
+import { memoryDb } from "../src/db.mjs";
+import { createPlatform, sessionPk } from "../src/app.mjs";
+
+export const DOMAIN = "build.bitterbridge.net";
+export const BUCKET = "apps.build.bitterbridge.net";
+export const ORIGIN_SECRET = "test-origin-secret-0123456789";
+export const APP = "night-shift";
+// Obviously fake DIDs: did:plc: and 24 of a-z, 2-7.
+export const DID_A = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+export const DID_B = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+
+export const ENV = {
+  TABLE: "apps-platform",
+  BUCKET,
+  DOMAIN,
+  CONFIG_PARAM: "/apps/config",
+  ORIGIN_SECRET_PARAM: "/apps/origin-secret",
+  OPENAI_KEY_PARAM: "/apps/openai-api-key",
+  REF_SECRET_PARAM: "/apps/ref-secret",
+  KEYS_PREFIX: "/apps/keys/",
+};
+
+export const NIGHT_SHIFT_MANIFEST = readFileSync(new URL("./fixtures/manifests/case-1-valid.json", import.meta.url));
+
+export function fixedClock(t = 1_800_000_000) {
+  let now = t;
+  return { now: () => now, set: (s) => { now = s; }, advance: (s) => { now += s; } };
+}
+
+// params: { name: string }. A name that is missing, or whose value is an Error, throws.
+export function fakeSsm(params = {}) {
+  const ssm = {
+    params: { ...params },
+    calls: 0,
+    async getParameter(name) {
+      ssm.calls++;
+      const v = ssm.params[name];
+      if (v instanceof Error) throw v;
+      if (typeof v !== "string") throw Object.assign(new Error("parameter not found"), { name: "ParameterNotFound" });
+      return v;
+    },
+  };
+  return ssm;
+}
+
+// objects: { "<bucket>/<key>": Buffer | string }. A missing object, or an Error, throws.
+export function fakeS3(objects = {}) {
+  const s3 = {
+    objects: { ...objects },
+    calls: 0,
+    async getObject(bucket, key) {
+      s3.calls++;
+      const v = s3.objects[`${bucket}/${key}`];
+      if (v instanceof Error) throw v;
+      if (v === undefined) throw Object.assign(new Error("no such key"), { name: "NoSuchKey" });
+      return Buffer.from(v);
+    },
+  };
+  return s3;
+}
+
+export function testConfig(over = {}) {
+  return {
+    platform_enabled: true,
+    apps: {
+      [APP]: { enabled: true, allowlist_dids: [DID_A, DID_B], caps: { ai_usd_per_app_month: 10, ai_usd_per_player_day: 1 } },
+    },
+    ceilings: { month_usd: 50, app_month_usd: 20, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 },
+    ...over,
+  };
+}
+
+// A platform on fakes: night-shift is registered, enabled and configured.
+// `create` is createPlatform from src (the default) or from the bundle.
+export function testPlatform({ config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform } = {}) {
+  const clock = fixedClock();
+  const db = memoryDb({ clock });
+  const ssm = fakeSsm({
+    [ENV.CONFIG_PARAM]: typeof config === "string" ? config : JSON.stringify(config),
+    [ENV.ORIGIN_SECRET_PARAM]: ORIGIN_SECRET,
+  });
+  const s3 = fakeS3(manifest === null ? {} : { [`${BUCKET}/registry/${APP}.json`]: manifest });
+  const deps = { db, s3, ssm, lambda: null, openai: null, bsky: null, oauth: null, clock, random: null, env };
+  return { platform: create(deps), ...deps };
+}
+
+// A request as CloudFront forwards it for night-shift: origin secret and app set.
+export function request({ method = "GET", path = "/_platform/v1/me", query = {}, headers = {}, cookies = {}, body = "", ip = "192.0.2.10" } = {}) {
+  return {
+    method,
+    path,
+    query,
+    headers: { "x-origin-verify": ORIGIN_SECRET, "x-akmon-app": APP, ...headers },
+    cookies,
+    body: Buffer.from(body),
+    ip,
+  };
+}
+
+// Headers a page on night-shift sends with a state-changing call.
+export const SAME_SITE = { origin: `https://${APP}.${DOMAIN}`, "x-platform": "1" };
+
+// Stores a session the way the sign-in callback does; returns the cookie jar.
+export async function signIn(db, clock, { cookie = "cookie-value-1", app = APP, did = DID_A, handle = "player-a.test", ttl = 7 * 86400 } = {}) {
+  await db.put({ pk: sessionPk(cookie), sk: "session", app, did, handle, expires_at: clock.now() + ttl });
+  return { "__Host-akmon_session": cookie };
+}

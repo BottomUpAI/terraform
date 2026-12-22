@@ -1,0 +1,99 @@
+// The platform's config (SSM /apps/config) and the app registry
+// (registry/<name>.json in the apps bucket). Both are cached for 60 s per warm
+// Lambda. A read that fails, or a value with the wrong shape, is null and is
+// never cached, so every caller fails closed and the next request tries again.
+//
+// ssm.getParameter(name) -> string and s3.getObject(bucket, key) -> Buffer are
+// the small adapters handler.mjs builds over the AWS SDK; both throw on failure.
+import { MAX_MANIFEST_BYTES, validateManifest } from "./manifest.mjs";
+
+// The public, fixed ceilings (the same as apps_ceilings in apps.tf). Config can
+// lower a cap, never raise it past these.
+export const CEILINGS = Object.freeze({ month_usd: 50, app_month_usd: 20, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 });
+
+export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
+const CACHE_SECONDS = 60;
+const systemClock = { now: () => Math.floor(Date.now() / 1000) };
+
+const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// Cached values are shared by every request, so no caller may change one.
+function deepFreeze(v) {
+  if (typeof v === "object" && v !== null && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const x of Object.values(v)) deepFreeze(x);
+  }
+  return v;
+}
+
+// One cache per client, so each warm Lambda (one client) keeps its own and
+// tests (a fresh fake each) never share one.
+const caches = new WeakMap();
+async function cached(client, key, clock, read) {
+  let cache = caches.get(client);
+  if (!cache) caches.set(client, (cache = new Map()));
+  const now = clock.now();
+  const hit = cache.get(key);
+  if (hit && now - hit.at < CACHE_SECONDS) return hit.value;
+  let value = null;
+  try {
+    value = await read();
+  } catch {
+    value = null;
+  }
+  if (value === null) cache.delete(key);
+  else cache.set(key, { value: deepFreeze(value), at: now });
+  return value;
+}
+
+function checkConfig(c) {
+  if (!isObject(c) || typeof c.platform_enabled !== "boolean" || !isObject(c.apps)) return null;
+  const apps = {};
+  for (const [name, a] of Object.entries(c.apps)) {
+    if (!NAME_RE.test(name) || !isObject(a) || typeof a.enabled !== "boolean") return null;
+    if (!Array.isArray(a.allowlist_dids) || !a.allowlist_dids.every((d) => typeof d === "string")) return null;
+    if (a.caps !== undefined && (!isObject(a.caps) || !Object.values(a.caps).every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0))) {
+      return null;
+    }
+    apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...(a.caps ?? {}) } };
+  }
+  return { platform_enabled: c.platform_enabled, apps };
+}
+
+/** The config, or null when it can't be read or has the wrong shape. */
+export async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
+  return cached(ssm, `config:${param}`, clock, async () => {
+    if (!param) return null;
+    return checkConfig(JSON.parse(await ssm.getParameter(param)));
+  });
+}
+
+const capOf = (caps, key, ceiling) => {
+  const v = caps?.[key];
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(v, ceiling) : 0;
+};
+
+/** One app's settings. An app the config doesn't name is on, invites no one and may spend nothing. */
+export function appSettings(config, name) {
+  const a = Object.hasOwn(config.apps, name) ? config.apps[name] : null;
+  return {
+    enabled: a ? a.enabled === true : true,
+    allowlist: new Set(a?.allowlist_dids ?? []),
+    caps: {
+      app_month_usd: capOf(a?.caps, "ai_usd_per_app_month", CEILINGS.app_month_usd),
+      player_day_usd: capOf(a?.caps, "ai_usd_per_player_day", CEILINGS.player_day_usd),
+    },
+  };
+}
+
+/** The app's validated manifest from the registry, or null (not an app, unreadable or invalid). */
+export async function loadManifest(s3, name, clock = systemClock, bucket = process.env.BUCKET) {
+  if (typeof name !== "string" || !NAME_RE.test(name)) return null;
+  return cached(s3, `registry:${bucket}/${name}`, clock, async () => {
+    if (!bucket) return null;
+    const raw = await s3.getObject(bucket, `registry/${name}.json`);
+    if (!Buffer.isBuffer(raw) || raw.length > MAX_MANIFEST_BYTES) return null;
+    const r = validateManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)), raw.length);
+    return r.ok ? r.manifest : null;
+  });
+}

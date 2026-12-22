@@ -2,7 +2,7 @@
 
 The Lambda behind `/_platform/*` on every `<name>.build.bitterbridge.net` build. Terraform for it is in `../apps.tf` and `../build.tf`.
 
-Stage 1 starts as a stub: every request answers 503 `{"error":"platform off"}`.
+`src/handler.mjs` turns each function URL request into a platform request for `src/app.mjs`, the request core. Every request passes the same checks, in order, before any call runs: the origin secret (`X-Origin-Verify`; the function URL is public), the config and platform flag, the app's registry entry (the app is `x-akmon-app`, which CloudFront sets from the host), the app's on switch, `Origin` and `X-Platform: 1` on state-changing calls, the session on signed-in calls, and the rate limits. Anything that can't be read (SSM, S3, the table) refuses the request. Calls register with `platform.route(method, pattern, fn, { auth, mutating })`. The SDK clients are built only in `handler.mjs`; the rest sees small adapters, and the tests use the fakes in `test/fakes.mjs`.
 
 The data layer is `src/db.mjs` (`dynamoDb` and `memoryDb`). `test/db.contract.mjs` is the one contract both must meet. Set `DDB_ENDPOINT` (for example `http://localhost:8000`, with `docker run -p 8000:8000 amazon/dynamodb-local`) to run it on a real DynamoDB API as well; CI does. Without it, the DynamoDB adapter runs only against an in-memory stand-in client, which is not a DynamoDB.
 

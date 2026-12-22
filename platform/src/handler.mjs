@@ -1,10 +1,66 @@
-// The app platform's Lambda entry point (function URL behind CloudFront at
-// /_platform/*). Stage 1 starts with a stub: every request is 503 until the
-// request core lands.
-export async function handler(_event) {
+// The app platform's Lambda entry point. Two kinds of event arrive:
+//   - function URL requests (payload 2.0) from CloudFront at /_platform/*
+//     -> platform.handle
+//   - { worker: "<name>", ... } events the platform invokes itself with
+//     (AI jobs) -> platform.work
+// A function URL event always has requestContext.http and is never treated
+// as a worker event, so no one on the internet can start a worker.
+//
+// The real dependencies (AWS SDK v3 clients, provided by the Lambda runtime
+// and left out of the bundle) are built here and only here; everything else
+// sees small adapters that tests replace with fakes (test/fakes.mjs).
+import { randomBytes } from "node:crypto";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
+import { createPlatform } from "./app.mjs";
+import { dynamoDb } from "./db.mjs";
+import { fromUrlEvent, toUrlResult } from "./http.mjs";
+
+export { createPlatform };
+
+const systemClock = { now: () => Math.floor(Date.now() / 1000) };
+
+function awsDeps(env) {
+  const ssmClient = new SSMClient({});
+  const s3Client = new S3Client({});
+  const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
   return {
-    statusCode: 503,
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ error: "platform off" }),
+    db: dynamoDb({ client: docClient, table: env.TABLE, clock: systemClock }),
+    ssm: {
+      async getParameter(name) {
+        const r = await ssmClient.send(new GetParameterCommand({ Name: name, WithDecryption: true }));
+        const value = r.Parameter?.Value;
+        if (typeof value !== "string") throw new Error("parameter has no value");
+        return value;
+      },
+    },
+    s3: {
+      async getObject(bucket, key) {
+        const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+        return Buffer.from(await r.Body.transformToByteArray());
+      },
+    },
+    // Added by the tasks that use them (AI jobs, OpenAI, Bluesky, OAuth).
+    lambda: null,
+    openai: null,
+    bsky: null,
+    oauth: null,
+    clock: systemClock,
+    random: (n) => randomBytes(n),
+    env,
   };
 }
+
+/** A Lambda handler over the platform makePlatform() builds on first use. */
+export function createHandler(makePlatform) {
+  let platform;
+  return async function handler(event) {
+    platform ??= makePlatform();
+    if (event?.requestContext?.http) return toUrlResult(await platform.handle(fromUrlEvent(event)));
+    if (typeof event?.worker === "string") await platform.work(event);
+  };
+}
+
+export const handler = createHandler(() => createPlatform(awsDeps(process.env)));
