@@ -25,8 +25,15 @@
 //
 // At login (auth.mjs's callback):
 //   1. { ids, truncated, profiles } = await candidateMoots(deps.bsky, did)
-//   2. blockedDids = await blockedMoots(deps.bsky, did, ids)   (getRelationships, 30 a call)
+//   2. at once:
+//      blockedDids = await blockedMoots(deps.bsky, did, ids)   (getRelationships, 30 a call)
+//      { ids, profiles } = await closeness(deps.repos, did, ...)   (closeness.mjs: closest first)
 //   3. await refreshMoots(deps, { app, did, candidates: ids, truncated, profiles, blockedDids })
+// Closeness only orders the candidates, from the player's own public records
+// (likes, reposts, replies, quotes, mentions); ties keep the follows order,
+// and when it can't read them the order is the follows order. It never fails
+// the login, and no score is kept. So the stored list is the 50 closest that
+// can be shown, and GET /bsky/moots answers them closest first.
 // The profiles are the follows answer's own profile views (handle, display
 // name, avatar, labels); nothing else is read for them. An AppView answer
 // that isn't the expected shape is an error, never an empty list:
@@ -211,7 +218,7 @@ const text = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 /**
  * The moot list: at most 50, without anyone blocked either way, not found,
  * hidden by the player, without a profile or a valid handle, or labeled
- * !no-unauthenticated. With `candidates`, the order is theirs and a candidate
+ * !no-unauthenticated. With `candidates` (at login, closest first), the order is theirs and a candidate
  * with no profile is left out; without it, the order is the profiles'.
  */
 export function buildMootList({ candidates, profiles, blockedDids = [], hiddenDids = [] }, refSecret, app) {

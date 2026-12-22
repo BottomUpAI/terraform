@@ -30,8 +30,9 @@
 // for no data permission. The token is used for nothing else. The callback
 // checks the DID that actually signed in against the allowlist again; the
 // moots and their blocks, either way, are read from the public AppView with
-// no token (bsky.mjs: candidateMoots, blockedMoots) and go to refreshMoots,
-// and blocks are never stored. Mutes are private and never read. The token
+// no token (bsky.mjs: candidateMoots, blockedMoots), put closest first from
+// the player's own public records (closeness.mjs, read meanwhile, never
+// failing the login) and go to refreshMoots, and blocks are never stored. Mutes are private and never read. The token
 // is then signed out (revoked, and the oauth session item deleted), whatever
 // happened: the platform keeps no Bluesky credential past the callback, and
 // asks for no refresh token.
@@ -48,9 +49,9 @@
 //   deps.handles.resolve(handle) -> did | null
 //
 // The whole callback has one deadline, CALLBACK_DEADLINE_MS. Its signal goes
-// to the OAuth client (every fetch it makes until signOut) and to each
-// AppView read (bsky.get(nsid, params, { signal })), and is checked between
-// steps. Past it the answer is 503 with
+// to the OAuth client (every fetch it makes until signOut), to each
+// AppView read (bsky.get(nsid, params, { signal })) and to the closeness
+// reads (which also have their own 15 s), and is checked between steps. Past it the answer is 503 with
 // no session written, and the token is still signed out. CloudFront waits up
 // to 60 s for the platform origin (build.tf), so the player gets the 503.
 //
@@ -68,6 +69,7 @@ import {
 } from "@atproto/oauth-client-node";
 import { SESSION_COOKIE, playerPk, sessionPk } from "./app.mjs";
 import { blockedMoots, candidateMoots, refreshMoots } from "./bsky.mjs";
+import { closeness } from "./closeness.mjs";
 import { sessionPointer } from "./erase.mjs";
 import { failure } from "./http.mjs";
 import { KEY_ALG, getOrCreateKey } from "./keys.mjs";
@@ -177,6 +179,10 @@ export function callbackReason(err) {
 
 function logReason(deps, req, reason) {
   log({ at: new Date(deps.clock.now() * 1000).toISOString(), app: req.app, call: "GET /_platform/v1/auth/callback", outcome: "error", reason });
+}
+
+function logClosenessFallback(deps, req) {
+  log({ at: new Date(deps.clock.now() * 1000).toISOString(), app: req.app, call: "closeness", outcome: "fallback", reason: "closeness_unavailable" });
 }
 
 const keyName = (env, app) => `${env.KEYS_PREFIX}${app}`;
@@ -328,15 +334,28 @@ async function callbackSteps(req, deps, signal) {
       signal.throwIfAborted();
       if (uses(req, "bsky.moots")) {
         const found = await candidateMoots(bsky, did);
-        // Blocks either way, directly or by a list, for every candidate: public, no token.
-        const blockedDids = await blockedMoots(bsky, did, found.ids, { signal });
+        // Closeness runs while the blocks are read, under its own budget, and
+        // is stopped if they fail. It never throws.
+        const stop = new AbortController();
+        const close = deps.repos && found.ids.length > 0 ? closeness(deps.repos, did, found, { now: clock.now(), signal: AbortSignal.any([signal, stop.signal]) }) : null;
+        let blockedDids;
+        try {
+          // Blocks either way, directly or by a list, for every candidate: public, no token.
+          blockedDids = await blockedMoots(bsky, did, found.ids, { signal });
+        } catch (err) {
+          stop.abort();
+          throw err;
+        }
+        const order = close ? await close : found;
         signal.throwIfAborted();
+        // One line, with no DID, handle, host or score; the order is the follows order then, or what was read.
+        if (close && !order.complete) logClosenessFallback(deps, req);
         await refreshMoots(deps, {
           app: req.app,
           did,
-          candidates: found.ids,
+          candidates: order.ids,
           truncated: found.truncated,
-          profiles: found.profiles,
+          profiles: order.profiles,
           blockedDids,
         }).catch((err) => {
           throw tagged(err, "store_failed");

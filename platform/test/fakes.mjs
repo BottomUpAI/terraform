@@ -122,11 +122,11 @@ export function testConfig(over = {}) {
 
 // A platform on fakes: night-shift is registered, enabled and configured.
 // `create` is createPlatform from src (the default) or from the bundle.
-// `bsky` is the public AppView, `oauth` the OAuth client factory and `handles`
+// `bsky` is the public AppView, `repos` the player's own records (closeness), `oauth` the OAuth client factory and `handles`
 // the handle resolver, `openai` the OpenAI client, `lambda` the self-invoker and
 // `avatars` the avatar reader (fakes from the test), null by default. `makeDb`
 // builds the Db from the clock (memoryDb by default).
-export function testPlatform({ makeDb = (clock) => memoryDb({ clock }), config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform, bsky = null, oauth = null, handles = null, openai = null, lambda = null, avatars = null } = {}) {
+export function testPlatform({ makeDb = (clock) => memoryDb({ clock }), config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform, bsky = null, repos = null, oauth = null, handles = null, openai = null, lambda = null, avatars = null } = {}) {
   const clock = fixedClock();
   const db = makeDb(clock);
   const ssm = fakeSsm({
@@ -134,7 +134,7 @@ export function testPlatform({ makeDb = (clock) => memoryDb({ clock }), config =
     [ENV.ORIGIN_SECRET_PARAM]: ORIGIN_SECRET,
   });
   const s3 = fakeS3(manifest === null ? {} : { [`${BUCKET}/registry/${APP}.json`]: manifest });
-  const deps = { db, s3, ssm, lambda, openai, avatars, bsky, oauth, handles, clock, random: null, env };
+  const deps = { db, s3, ssm, lambda, openai, avatars, bsky, repos, oauth, handles, clock, random: null, env };
   return { platform: create(deps), deps, ...deps };
 }
 
@@ -160,4 +160,40 @@ export async function signIn(db, clock, { cookie = "cookie-value-1", app = APP, 
   await db.put({ pk: playerPk(app, did), sk: sessionPk(cookie), expires_at: clock.now() + ttl });
   await db.put({ pk: sessionPk(cookie), sk: "session", app, did, handle, expires_at: clock.now() + ttl });
   return { "__Host-akmon_session": cookie };
+}
+
+// The player's PDS, standing in for deps.repos (closeness.mjs): a DID
+// document, then listRecords over `records` ({ collection: [value] }, newest
+// first) in pages of `limit` with a numeric cursor. `answer(url, signal)`, when
+// it returns something, answers instead (a hang, a throw, a malformed page).
+// Records every URL asked for.
+export const PDS = "https://pds.example.com";
+export const didDoc = (did, endpoint = PDS, over = {}) => ({
+  id: did,
+  service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint: endpoint }],
+  ...over,
+});
+export function fakeRepos({ did = DID_A, doc = didDoc(did), records = {}, answer } = {}) {
+  const r = {
+    calls: [],
+    signals: [],
+    pages: (collection) => r.calls.filter((u) => u.searchParams.get("collection") === collection).length,
+    async get(url, { signal } = {}) {
+      const u = new URL(url);
+      r.calls.push(u);
+      r.signals.push(signal);
+      if (answer) {
+        const a = await answer(u, signal);
+        if (a !== undefined) return a;
+      }
+      if (u.pathname !== "/xrpc/com.atproto.repo.listRecords") return doc;
+      const collection = u.searchParams.get("collection");
+      const all = records[collection] ?? [];
+      const start = Number(u.searchParams.get("cursor") ?? 0);
+      const limit = Number(u.searchParams.get("limit"));
+      const slice = all.slice(start, start + limit).map((value, i) => ({ uri: `at://${did}/${collection}/${start + i}`, cid: "bafy", value }));
+      return { records: slice, ...(start + limit < all.length ? { cursor: String(start + limit) } : {}) };
+    },
+  };
+  return r;
 }

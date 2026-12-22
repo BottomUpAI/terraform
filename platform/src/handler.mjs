@@ -18,6 +18,7 @@ import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/cl
 import { createPlatform } from "./app.mjs";
 import { atprotoHandles, atprotoOAuth } from "./auth.mjs";
 import { publicAppView } from "./bsky.mjs";
+import { publicRepos } from "./closeness.mjs";
 import { dynamoDb } from "./db.mjs";
 import { fromUrlEvent, toUrlResult } from "./http.mjs";
 import { avatarReader } from "./media.mjs";
@@ -79,6 +80,9 @@ function awsDeps(env) {
     },
     // The public Bluesky AppView, no token (bsky.mjs).
     bsky: publicAppView(),
+    // The player's own public records, no token (closeness.mjs): their DID
+    // document (plc.directory or did:web) and listRecords on their PDS, through the SSRF guard.
+    repos: publicRepos(),
     // Bluesky login (auth.mjs): the per-app OAuth client and handle resolution.
     oauth: atprotoOAuth(),
     handles: atprotoHandles(),

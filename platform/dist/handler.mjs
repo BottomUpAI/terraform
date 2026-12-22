@@ -20517,6 +20517,8 @@ var REASONS = /* @__PURE__ */ new Set([
   // an AppView answer wasn't the expected shape
   "relationships_failed",
   // a public getRelationships read (blocks) failed
+  "closeness_unavailable",
+  // the player's own records couldn't all be read; the moot list kept the follows order, or what was read
   "store_failed",
   // a table or bucket write failed
   "revoke_failed",
@@ -31215,11 +31217,11 @@ var DidWebMethod = class {
     this.allowHttp = allowHttp;
   }
   async resolve(did, options) {
-    const didDocumentUrl = buildDidWebDocumentUrl(did);
-    if (!this.allowHttp && didDocumentUrl.protocol === "http:") {
+    const didDocumentUrl2 = buildDidWebDocumentUrl(did);
+    if (!this.allowHttp && didDocumentUrl2.protocol === "http:") {
       throw new DidError(did, 'Resolution of "http" did:web is not allowed', "did-web-http-not-allowed");
     }
-    return this.fetch(didDocumentUrl, {
+    return this.fetch(didDocumentUrl2, {
       redirect: "error",
       headers: { accept: "application/did+ld+json,application/json" },
       signal: options?.signal
@@ -34114,6 +34116,193 @@ var NodeOAuthClient = class extends OAuthClient {
   }
 };
 
+// src/closeness.mjs
+var PLC = "https://plc.directory/";
+var COLLECTIONS = /* @__PURE__ */ new Set(["app.bsky.feed.like", "app.bsky.feed.repost", "app.bsky.feed.post"]);
+var CLOSENESS_PAGES = 10;
+var CLOSENESS_BUDGET_MS = 15e3;
+var PAGE2 = 100;
+var WINDOW_DAYS = 180;
+var FUTURE_SKEW_SECONDS = 600;
+var REQUEST_TIMEOUT_MS = 5e3;
+var MAX_ANSWER_BYTES3 = 4 * 1024 * 1024;
+var DAY = 86400;
+var LIST_RECORDS = "/xrpc/com.atproto.repo.listRecords";
+var DID_DOC = "/.well-known/did.json";
+var PLC_RE = /^did:plc:[a-z2-7]{24}$/;
+var WEB_RE = /^did:web:([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+var DID_RE2 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
+var DATE_RE = /^\d{4}-\d{2}-\d{2}T/;
+var isObject7 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+function allowedUrl(url) {
+  if (!(url instanceof URL) || url.protocol !== "https:" || url.username || url.password || url.hash) return false;
+  if (url.origin === new URL(PLC).origin) return PLC_RE.test(url.pathname.slice(1)) && url.search === "";
+  if (url.pathname === DID_DOC) return url.search === "";
+  if (url.pathname === LIST_RECORDS) {
+    const q = url.searchParams;
+    return COLLECTIONS.has(q.get("collection")) && DID_RE2.test(q.get("repo") ?? "") && !q.has("reverse");
+  }
+  return false;
+}
+function guardedRepoFetch() {
+  return createSafeFetch({
+    ssrfProtection: true,
+    allowImplicitRedirect: false,
+    timeout: REQUEST_TIMEOUT_MS,
+    responseMaxSize: MAX_ANSWER_BYTES3
+  });
+}
+function publicRepos({ fetch = guardedRepoFetch(), timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  return {
+    async get(input, { signal } = {}) {
+      const url = new URL(input);
+      if (!allowedUrl(url)) throw new Error("not an allowed repo read");
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const res = await fetch(url, {
+        method: "GET",
+        headers: { accept: "application/json, application/did+ld+json" },
+        redirect: "error",
+        signal: signal ? AbortSignal.any([timeout, signal]) : timeout
+      });
+      if (!res.ok) throw new Error(`repo read answered ${res.status}`);
+      const text3 = await res.text();
+      if (text3.length > MAX_ANSWER_BYTES3) throw new Error("repo answer too large");
+      return JSON.parse(text3);
+    }
+  };
+}
+function didDocumentUrl(did) {
+  if (typeof did !== "string") return null;
+  if (PLC_RE.test(did)) return new URL(`${PLC}${did}`);
+  if (WEB_RE.test(did)) return new URL(`https://${did.slice("did:web:".length)}${DID_DOC}`);
+  return null;
+}
+function pdsEndpoint(doc, did) {
+  if (!isObject7(doc) || doc.id !== did || !Array.isArray(doc.service)) return null;
+  const s = doc.service.find((x) => isObject7(x) && (x.id === "#atproto_pds" || x.id === `${did}#atproto_pds`) && x.type === "AtprotoPersonalDataServer");
+  if (typeof s?.serviceEndpoint !== "string") return null;
+  let url;
+  try {
+    url = new URL(s.serviceEndpoint);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password) return null;
+  return url.origin;
+}
+function uriDid(uri) {
+  if (typeof uri !== "string" || !uri.startsWith("at://")) return null;
+  const rest = uri.slice(5);
+  const end = rest.indexOf("/");
+  const authority = end === -1 ? rest : rest.slice(0, end);
+  return DID_RE2.test(authority) ? authority : null;
+}
+function recency(createdAt, now2) {
+  if (typeof createdAt !== "string" || !DATE_RE.test(createdAt)) return 0;
+  const t = Date.parse(createdAt);
+  if (!Number.isFinite(t)) return 0;
+  const age = now2 - t / 1e3;
+  if (age < -FUTURE_SKEW_SECONDS) return 0;
+  if (age <= 30 * DAY) return 1;
+  if (age <= 90 * DAY) return 0.5;
+  if (age <= WINDOW_DAYS * DAY) return 0.25;
+  return 0;
+}
+function weights(collection, v) {
+  const out = [];
+  if (collection === "app.bsky.feed.like") out.push([uriDid(v.subject?.uri), 1]);
+  else if (collection === "app.bsky.feed.repost") out.push([uriDid(v.subject?.uri), 2]);
+  else if (collection === "app.bsky.feed.post") {
+    if (isObject7(v.reply)) {
+      const parent = uriDid(v.reply.parent?.uri);
+      const root = uriDid(v.reply.root?.uri);
+      out.push([parent, 3]);
+      if (root !== parent) out.push([root, 1]);
+    }
+    if (isObject7(v.embed)) {
+      if (v.embed.$type === "app.bsky.embed.record") out.push([uriDid(v.embed.record?.uri), 2]);
+      else if (v.embed.$type === "app.bsky.embed.recordWithMedia") out.push([uriDid(v.embed.record?.record?.uri), 2]);
+    }
+    if (Array.isArray(v.facets)) {
+      const mentioned = /* @__PURE__ */ new Set();
+      for (const f of v.facets) {
+        if (!isObject7(f) || !Array.isArray(f.features)) continue;
+        for (const x of f.features) {
+          if (isObject7(x) && x.$type === "app.bsky.richtext.facet#mention" && typeof x.did === "string" && DID_RE2.test(x.did)) mentioned.add(x.did);
+        }
+      }
+      for (const d of mentioned) out.push([d, 3]);
+    }
+  }
+  return out;
+}
+async function readCollection(repos, pds, did, collection, now2, add, signal) {
+  let cursor;
+  for (let i = 0; i < CLOSENESS_PAGES; i++) {
+    if (signal.aborted) return false;
+    const url = new URL(LIST_RECORDS, pds);
+    url.searchParams.set("repo", did);
+    url.searchParams.set("collection", collection);
+    url.searchParams.set("limit", String(PAGE2));
+    if (cursor) url.searchParams.set("cursor", cursor);
+    let r;
+    try {
+      r = await repos.get(url, { signal });
+    } catch {
+      return false;
+    }
+    if (!isObject7(r) || !Array.isArray(r.records) || r.cursor != null && typeof r.cursor !== "string") return false;
+    let inWindow = false;
+    for (const rec of r.records) {
+      const v = isObject7(rec) ? rec.value : null;
+      if (!isObject7(v)) continue;
+      const w = recency(v.createdAt, now2);
+      if (w === 0) continue;
+      inWindow = true;
+      for (const [d, n] of weights(collection, v)) add(d, n * w);
+    }
+    cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
+    if (!inWindow || !cursor) return true;
+  }
+  return true;
+}
+async function closenessScores(repos, did, candidates, { now: now2, signal }) {
+  const scores = /* @__PURE__ */ new Map();
+  const mutuals = new Set(candidates);
+  mutuals.delete(did);
+  const add = (d, n) => {
+    if (d && d !== did && mutuals.has(d)) scores.set(d, (scores.get(d) ?? 0) + n);
+  };
+  try {
+    const docUrl = didDocumentUrl(did);
+    if (!docUrl || mutuals.size === 0) return { scores, complete: Boolean(docUrl) };
+    const pds = pdsEndpoint(await repos.get(docUrl, { signal }), did);
+    if (!pds) return { scores, complete: false };
+    const done = await Promise.all([...COLLECTIONS].map((c) => readCollection(repos, pds, did, c, now2, add, signal)));
+    return { scores, complete: done.every(Boolean) && !signal.aborted };
+  } catch {
+    return { scores, complete: false };
+  }
+}
+function closestFirst({ ids, profiles }, scores) {
+  const byDid = /* @__PURE__ */ new Map();
+  for (const p of Array.isArray(profiles) ? profiles : []) if (p && typeof p.did === "string" && !byDid.has(p.did)) byDid.set(p.did, p);
+  const sorted = ids.map((d, i) => [d, i]).sort((a, b) => (scores.get(b[0]) ?? 0) - (scores.get(a[0]) ?? 0) || a[1] - b[1]).map(([d]) => d);
+  return { ids: sorted, profiles: sorted.map((d) => byDid.get(d)).filter(Boolean) };
+}
+async function closeness(repos, did, found, { now: now2, signal, budgetMs = CLOSENESS_BUDGET_MS }) {
+  const budget = new AbortController();
+  const timer = setTimeout(() => budget.abort(new Error("closeness budget")), budgetMs);
+  try {
+    const { scores, complete } = await closenessScores(repos, did, found.ids, { now: now2, signal: signal ? AbortSignal.any([signal, budget.signal]) : budget.signal });
+    return { ...closestFirst(found, scores), complete };
+  } catch {
+    return { ids: found.ids, profiles: found.profiles, complete: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // src/erase.mjs
 var SESSION_PTR_PREFIX = "session#";
 var clearCookie = () => `${SESSION_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
@@ -34360,11 +34549,11 @@ var AUTHORIZE_TIMEOUT_MS = 1e4;
 var OAUTH_FETCH_TIMEOUT_MS = 1e4;
 var SIGN_OUT_MS = 5e3;
 var CALLBACK_DEADLINE_MS = 5e4;
-var MAX_ANSWER_BYTES3 = 4 * 1024 * 1024;
+var MAX_ANSWER_BYTES4 = 4 * 1024 * 1024;
 var HANDLE_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 var BAD_TLDS = /* @__PURE__ */ new Set(["alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion"]);
-var DID_RE2 = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
-var isDid2 = (v) => typeof v === "string" && DID_RE2.test(v);
+var DID_RE3 = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
+var isDid2 = (v) => typeof v === "string" && DID_RE3.test(v);
 var usesAuth = (req) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes("auth");
 var uses4 = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
 var notFound = () => failure(404, "not found");
@@ -34423,6 +34612,9 @@ function callbackReason(err) {
 }
 function logReason(deps, req, reason) {
   log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: req.app, call: "GET /_platform/v1/auth/callback", outcome: "error", reason });
+}
+function logClosenessFallback(deps, req) {
+  log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: req.app, call: "closeness", outcome: "fallback", reason: "closeness_unavailable" });
 }
 var keyName = (env, app) => `${env.KEYS_PREFIX}${app}`;
 var ready = (deps) => Boolean(deps.oauth && deps.env?.DOMAIN && deps.env?.KEYS_PREFIX);
@@ -34483,11 +34675,11 @@ async function loginRoute(req, deps) {
   if (!url.startsWith("https://")) return because(failure(502, "bluesky unavailable"), "par_failed");
   return { status: 302, headers: { location: url }, cookies: [loginCookie(nonce, LOGIN_COOKIE_SECONDS)] };
 }
-var isObject7 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isObject8 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 function appState(state) {
   try {
     const s = JSON.parse(state);
-    return isObject7(s) ? s : null;
+    return isObject8(s) ? s : null;
   } catch {
     return null;
   }
@@ -34551,14 +34743,24 @@ async function callbackSteps(req, deps, signal) {
       signal.throwIfAborted();
       if (uses4(req, "bsky.moots")) {
         const found = await candidateMoots(bsky, did);
-        const blockedDids = await blockedMoots(bsky, did, found.ids, { signal });
+        const stop = new AbortController();
+        const close = deps.repos && found.ids.length > 0 ? closeness(deps.repos, did, found, { now: clock.now(), signal: AbortSignal.any([signal, stop.signal]) }) : null;
+        let blockedDids;
+        try {
+          blockedDids = await blockedMoots(bsky, did, found.ids, { signal });
+        } catch (err) {
+          stop.abort();
+          throw err;
+        }
+        const order = close ? await close : found;
         signal.throwIfAborted();
+        if (close && !order.complete) logClosenessFallback(deps, req);
         await refreshMoots(deps, {
           app: req.app,
           did,
-          candidates: found.ids,
+          candidates: order.ids,
           truncated: found.truncated,
-          profiles: found.profiles,
+          profiles: order.profiles,
           blockedDids
         }).catch((err) => {
           throw tagged(err, "store_failed");
@@ -34647,7 +34849,7 @@ function guardedFetch() {
     ssrfProtection: true,
     allowImplicitRedirect: true,
     timeout: OAUTH_FETCH_TIMEOUT_MS,
-    responseMaxSize: MAX_ANSWER_BYTES3
+    responseMaxSize: MAX_ANSWER_BYTES4
   });
 }
 function boundFetch(fetch, bound) {
@@ -35154,6 +35356,9 @@ function awsDeps(env) {
     },
     // The public Bluesky AppView, no token (bsky.mjs).
     bsky: publicAppView(),
+    // The player's own public records, no token (closeness.mjs): their DID
+    // document (plc.directory or did:web) and listRecords on their PDS, through the SSRF guard.
+    repos: publicRepos(),
     // Bluesky login (auth.mjs): the per-app OAuth client and handle resolution.
     oauth: atprotoOAuth(),
     handles: atprotoHandles(),
