@@ -4,17 +4,21 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { playerPk } from "../src/app.mjs";
+import { purgeApp } from "../scripts/purge-app.mjs";
 import {
+  MAX_HIDDEN,
   MOOTS_SK,
   POSTS_SK,
+  blockedMoots,
   buildMootList,
   candidateMoots,
   dropStale,
+  mootRef,
   publicAppView,
   refreshMoots,
   resolveRef,
 } from "../src/bsky.mjs";
-import { APP, BUCKET, DID_A, ENV, request, signIn, testPlatform } from "./fakes.mjs";
+import { APP, BUCKET, DID_A, DID_B, ENV, SAME_SITE, request, signIn, testPlatform } from "./fakes.mjs";
 
 const REF_SECRET = "test-ref-secret-0123456789";
 const DAY = 86400;
@@ -38,7 +42,7 @@ const profile = (n, over = {}) => ({
   ...over,
 });
 
-const lists = (over = {}) => ({ mutedDids: [], blockedByDids: [], blockingDids: [], ...over });
+const lists = (over = {}) => ({ blockedDids: [], ...over });
 
 // A public AppView over fixed data: follows and followers of the player (as
 // DIDs, in order), the player's feed, and profiles. Pages of `limit`, with a
@@ -81,10 +85,12 @@ function bskyPlatform({ appView = fakeAppView(), refSecret = REF_SECRET } = {}) 
 test("moots are mutuals only", async () => {
   const follows = [1, 2, 3, 4, 5].map(fakeDid);
   const followers = [5, 3, 9, 1].map(fakeDid);
-  const { ids, truncated } = await candidateMoots(fakeAppView({ follows, followers }), DID_A);
+  const { ids, truncated, profiles } = await candidateMoots(fakeAppView({ follows, followers }), DID_A);
   // The intersection, in the player's follows order.
   assert.deepEqual(ids, [1, 3, 5].map(fakeDid));
   assert.equal(truncated, false);
+  // With the follows answer's own profile views, for the moot list's names.
+  assert.deepEqual(profiles, [1, 3, 5].map((n) => ({ did: fakeDid(n), handle: "x.test" })));
 
   // A profile that came back for someone not in the candidates is not a moot.
   const list = buildMootList(
@@ -95,23 +101,12 @@ test("moots are mutuals only", async () => {
   assert.deepEqual(list.map((m) => m.did), [1, 3, 5].map(fakeDid));
 });
 
-test("muted, blocking and blocked-by are left out", () => {
-  const candidates = [1, 2, 3, 4, 5, 6].map(fakeDid);
-  const profiles = [
-    profile(1),
-    profile(2),
-    profile(3),
-    profile(4),
-    profile(5, { viewer: { blockedBy: true } }),
-    profile(6, { viewer: { blocking: "at://did:plc:fake/app.bsky.graph.block/x" } }),
-  ];
-  const list = buildMootList(
-    { candidates, profiles, mutedDids: [fakeDid(2)], blockedByDids: [fakeDid(3)], blockingDids: [fakeDid(4)] },
-    REF_SECRET,
-    APP,
-  );
-  // 2 muted, 3 blocks the player, 4 blocked by the player, and the viewer flags on 5 and 6 count too.
-  assert.deepEqual(list.map((m) => m.did), [fakeDid(1)]);
+test("blocked and hidden are left out", () => {
+  const candidates = [1, 2, 3, 4, 5].map(fakeDid);
+  const profiles = candidates.map((_, i) => profile(i + 1));
+  const list = buildMootList({ candidates, profiles, blockedDids: [fakeDid(2), fakeDid(3)], hiddenDids: [fakeDid(4)] }, REF_SECRET, APP);
+  // 2 and 3 blocked (either way), 4 hidden by the player.
+  assert.deepEqual(list.map((m) => m.did), [fakeDid(1), fakeDid(5)]);
 });
 
 test("no-unauthenticated label is left out", () => {
@@ -280,7 +275,7 @@ test("creatures of dropped moots are deleted at login", async () => {
   const first = await refreshMoots(deps, { app: APP, did: DID_A, candidates: n.map(fakeDid), profiles: n.map((i) => profile(i)), ...lists() });
   assert.equal(first, 3);
   const moots = (await db.get(pk, MOOTS_SK)).moots;
-  const [keep, muted, gone] = moots;
+  const [keep, blocked, gone] = moots;
 
   // What Task 9 makes for each moot: motifs, a generated creature, its media.
   const dir = `media/${APP}/${hash16(DID_A)}`;
@@ -295,7 +290,7 @@ test("creatures of dropped moots are deleted at login", async () => {
   await db.put({ pk, sk: "media#room", ref: "-", key: `${dir}/room.png` });
   s3.objects[`${BUCKET}/${dir}/room.png`] = Buffer.from("png");
 
-  // Next login, a day later: 2 is muted now and 3 is no longer a mutual.
+  // Next login, a day later: 2 is blocked now and 3 is no longer a mutual.
   clock.advance(DAY + 60);
   assert.equal(await db.get(pk, MOOTS_SK), null);
   const second = await refreshMoots(deps, {
@@ -303,7 +298,7 @@ test("creatures of dropped moots are deleted at login", async () => {
     did: DID_A,
     candidates: [1, 2].map(fakeDid),
     profiles: [1, 2].map((i) => profile(i)),
-    ...lists({ mutedDids: [fakeDid(2)] }),
+    ...lists({ blockedDids: [fakeDid(2)] }),
   });
   assert.equal(second, 1);
 
@@ -313,9 +308,9 @@ test("creatures of dropped moots are deleted at login", async () => {
     [MOOTS_SK, "gen#creature#tmplhash#" + keep.ref + "#p16p16p16p16p16p", "gen#room#tmplhash#-#p16p16p16p16p16p", "media#m0", "media#room", `motif#${hash16(keep.did)}`].sort(),
   );
   assert.deepEqual(Object.keys(s3.objects).filter((k) => k.includes("/media/")).sort(), [`${BUCKET}/${dir}/m0.png`, `${BUCKET}/${dir}/room.png`].sort());
-  assert.ok(!sks.some((sk) => sk.includes(muted.ref) || sk.includes(gone.ref)));
+  assert.ok(!sks.some((sk) => sk.includes(blocked.ref) || sk.includes(gone.ref)));
 
-  // Mute and block lists are never stored: no item holds the muted DID except as nothing at all.
+  // Blocks are never stored: no item holds the blocked DID.
   const everything = JSON.stringify(await db.query(pk));
   assert.ok(!everything.includes(fakeDid(2)));
   assert.ok(!everything.includes(fakeDid(3)));
@@ -337,7 +332,7 @@ const hasCreature = async (db, s3, pk, m, i) =>
       s3.objects[`${BUCKET}/media/${APP}/${hash16(DID_A)}/m${i}.png`],
   );
 
-test("a truncated list keeps absent moots' creatures and still drops muted or blocked ones", async () => {
+test("a truncated list keeps absent moots' creatures and still drops blocked ones", async () => {
   const { deps, db, s3 } = bskyPlatform();
   const pk = playerPk(APP, DID_A);
   const n = [1, 2, 3, 4, 5, 6];
@@ -346,15 +341,14 @@ test("a truncated list keeps absent moots' creatures and still drops muted or bl
   for (const [i, m] of moots.entries()) await seedCreature(db, s3, pk, m, i);
 
   // The next login's lists were cut at the page bound: 3 and 4 fell out of the
-  // window, 2 is muted in the player's own view, 5 blocks the player, 6 is
-  // blocked through the lists the callback passes.
+  // window, and 2, 5 and 6 are blocked (either way, or not found).
   await refreshMoots(deps, {
     app: APP,
     did: DID_A,
     candidates: [1, 2, 5, 6].map(fakeDid),
     truncated: true,
-    profiles: [profile(1, { viewer: { muted: false, blockedBy: false } }), profile(2, { viewer: { muted: true, blockedBy: false } }), profile(5, { viewer: { muted: false, blockedBy: true } }), profile(6)],
-    ...lists({ blockingDids: [fakeDid(6)] }),
+    profiles: [1, 2, 5, 6].map((i) => profile(i)),
+    ...lists({ blockedDids: [2, 5, 6].map(fakeDid) }),
   });
   const kept = [];
   for (const [i, m] of moots.entries()) if (await hasCreature(db, s3, pk, m, i)) kept.push(i + 1);
@@ -383,7 +377,7 @@ test("still-mutual moots past the 50 cap keep their creatures", async () => {
   for (const [i, m] of moots.entries()) assert.ok(await hasCreature(db, s3, pk, m, i), `moot ${i + 1} kept`);
 });
 
-test("a moot with no profile keeps its creature; a muted one loses it", async () => {
+test("a moot with no profile keeps its creature; a blocked one loses it", async () => {
   const { deps, db, s3 } = bskyPlatform();
   const pk = playerPk(APP, DID_A);
   const n = [1, 2, 3];
@@ -391,13 +385,13 @@ test("a moot with no profile keeps its creature; a muted one loses it", async ()
   const moots = (await db.get(pk, MOOTS_SK)).moots;
   for (const [i, m] of moots.entries()) await seedCreature(db, s3, pk, m, i);
 
-  // 2 has no profile now (deactivated); 3 is muted (through the profile's viewer flag).
+  // 2 has no profile now; 3 is blocked.
   const count = await refreshMoots(deps, {
     app: APP,
     did: DID_A,
     candidates: n.map(fakeDid),
-    profiles: [profile(1), profile(3, { viewer: { muted: true } })],
-    ...lists(),
+    profiles: [profile(1), profile(3)],
+    ...lists({ blockedDids: [fakeDid(3)] }),
   });
   assert.equal(count, 1);
   assert.ok(await hasCreature(db, s3, pk, moots[0], 0));
@@ -426,6 +420,305 @@ test("dropStale drops a dropped moot's jobs, text ones included", async () => {
   await db.put({ pk, sk: "job#cccc", ref: "-", kind: "text", status: "done", text: "a room" });
   await dropStale(db, s3, APP, DID_A, [kept], BUCKET);
   assert.deepEqual((await db.query(pk, { skPrefix: "job#" })).map((i) => i.sk), ["job#bbbb", "job#cccc"]);
+});
+
+test("blockedMoots bounds every call with its own signal", async () => {
+  const calls = [];
+  const bsky = {
+    async get(nsid, params, opts) {
+      calls.push(opts?.signal);
+      return { actor: DID_A, relationships: params.others.map((did) => ({ did })) };
+    },
+  };
+  const deadline = new AbortController();
+  const candidates = Array.from({ length: 65 }, (_, i) => fakeDid(i + 1));
+  assert.deepEqual(await blockedMoots(bsky, DID_A, candidates, { signal: deadline.signal }), []);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((s) => s === deadline.signal), "each call gets the signal");
+  // Once it has fired, no further round starts.
+  deadline.abort(new Error("deadline"));
+  await assert.rejects(blockedMoots(bsky, DID_A, candidates, { signal: deadline.signal }), /deadline/);
+  assert.equal(calls.length, 3);
+});
+
+// --- Hiding a moot -------------------------------------------------------------------
+
+const HIDE = (ref) => `/_platform/v1/bsky/moots/${ref}/hide`;
+const HIDDEN = "/_platform/v1/bsky/moots/hidden";
+
+// A signed-in player with moots 1..n stored and a creature seeded for each.
+async function hidePlatform(n = 3, opts = {}) {
+  const p = bskyPlatform(opts);
+  const cookies = await signIn(p.db, p.clock);
+  const pk = playerPk(APP, DID_A);
+  const ids = Array.from({ length: n }, (_, i) => i + 1);
+  await refreshMoots(p.deps, { app: APP, did: DID_A, candidates: ids.map(fakeDid), profiles: ids.map((i) => profile(i)), ...lists() });
+  const moots = (await p.db.get(pk, MOOTS_SK)).moots;
+  for (const [i, m] of moots.entries()) await seedCreature(p.db, p.s3, pk, m, i);
+  const hide = (ref, { headers = SAME_SITE, jar = cookies } = {}) => p.platform.handle(request({ method: "POST", path: HIDE(ref), headers, cookies: jar }));
+  const unhide = ({ headers = SAME_SITE, jar = cookies } = {}) => p.platform.handle(request({ method: "DELETE", path: HIDDEN, headers, cookies: jar }));
+  const listed = async () => body(await p.platform.handle(request({ path: "/_platform/v1/bsky/moots", cookies }))).map((m) => m.ref);
+  return { ...p, cookies, pk, ids, moots, hide, unhide, listed };
+}
+
+test("hide takes the moot off the list at once and deletes only its creatures", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  const [one, two, three] = h.moots;
+  const r = await h.hide(two.ref);
+  assert.equal(r.status, 204);
+  assert.equal(r.body, "");
+  assert.deepEqual(await h.listed(), [one.ref, three.ref]);
+  assert.ok(await hasCreature(h.db, h.s3, h.pk, one, 0));
+  assert.ok(await hasCreature(h.db, h.s3, h.pk, three, 2));
+  assert.equal(await h.db.get(h.pk, `motif#${hash16(two.did)}`), null);
+  assert.equal(await h.db.get(h.pk, `gen#creature#tmplhash#${two.ref}#p16p16p16p16p16p`), null);
+  assert.equal(await h.db.get(h.pk, "media#m1"), null);
+  assert.equal(h.s3.objects[`${BUCKET}/media/${APP}/${hash16(DID_A)}/m1.png`], undefined);
+  // An AI run can't name it any more.
+  assert.equal(await resolveRef(h.db, h.pk, two.ref), null);
+  // Kept by ref only, with no expiry: no DID and no hash of one.
+  const item = await h.db.get(h.pk, `hidden#${two.ref}`);
+  assert.deepEqual(Object.keys(item).sort(), ["hidden_at", "pk", "sk"]);
+  assert.equal(item.expires_at, undefined);
+  assert.ok(!JSON.stringify(item).includes(two.did));
+  assert.ok(!JSON.stringify(item).includes(hash16(two.did)));
+  // Hiding it again is 204, and the list stays as it is.
+  assert.equal((await h.hide(two.ref)).status, 204);
+  assert.deepEqual(await h.listed(), [one.ref, three.ref]);
+  assert.equal((await h.db.query(h.pk, { skPrefix: "hidden#" })).length, 1);
+});
+
+test("two hides at once both stay hidden", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(4);
+  const [one, two, three, four] = h.moots;
+  const rs = await Promise.all([h.hide(one.ref), h.hide(two.ref), h.hide(three.ref)]);
+  assert.deepEqual(rs.map((r) => r.status), [204, 204, 204]);
+  assert.deepEqual(await h.listed(), [four.ref]);
+  for (const m of [one, two, three]) assert.equal(await resolveRef(h.db, h.pk, m.ref), null, m.handle);
+  assert.deepEqual(await resolveRef(h.db, h.pk, four.ref), four);
+  for (const [i, m] of [one, two, three].entries()) assert.ok(!(await hasCreature(h.db, h.s3, h.pk, m, i)), m.handle);
+  assert.ok(await hasCreature(h.db, h.s3, h.pk, four, 3));
+});
+
+test("a hidden ref is never listed or resolved, whatever the stored list says", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  const [one, two] = h.moots;
+  // A stale write: the list still holds a moot whose hidden item exists.
+  await h.db.put({ pk: h.pk, sk: `hidden#${two.ref}`, hidden_at: 1 });
+  assert.ok((await h.db.get(h.pk, MOOTS_SK)).moots.some((m) => m.ref === two.ref));
+  assert.ok(!(await h.listed()).includes(two.ref));
+  assert.equal(await resolveRef(h.db, h.pk, two.ref), null);
+  assert.deepEqual(await resolveRef(h.db, h.pk, one.ref), one);
+  // ?limit= counts what is shown.
+  const r = await h.platform.handle(request({ path: "/_platform/v1/bsky/moots", query: { limit: "2" }, cookies: h.cookies }));
+  assert.deepEqual(body(r).map((m) => m.ref), [one.ref, h.moots[2].ref]);
+});
+
+test("a login that races a hide can't bring the hidden moot back", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  const two = h.moots[1];
+  // The login reads the hidden list first; the whole hide runs right after that read,
+  // and the login then writes its list, made without the new hidden item.
+  const query = h.db.query.bind(h.db);
+  let raced = false;
+  h.db.query = async (pk, opts) => {
+    const out = await query(pk, opts);
+    if (!raced && opts?.skPrefix === "hidden#") {
+      raced = true;
+      assert.equal((await h.hide(two.ref)).status, 204);
+    }
+    return out;
+  };
+  h.clock.advance(60);
+  await refreshMoots(h.deps, { app: APP, did: DID_A, candidates: h.ids.map(fakeDid), profiles: h.ids.map((i) => profile(i)), ...lists() });
+  assert.ok(raced, "the hide ran inside the login");
+  assert.ok((await h.db.get(h.pk, MOOTS_SK)).moots.some((m) => m.ref === two.ref), "the login's stale list holds it");
+  assert.ok(!(await h.listed()).includes(two.ref));
+  assert.equal(await resolveRef(h.db, h.pk, two.ref), null);
+  // An AI run can't name it either.
+  const run = await h.platform.handle(request({ method: "POST", path: "/_platform/v1/ai/run", headers: SAME_SITE, cookies: h.cookies, body: JSON.stringify({ recipe: "creature", ref: two.ref, params: {} }) }));
+  assert.equal(run.status, 404);
+  assert.deepEqual(body(run), { error: "unknown ref" });
+});
+
+test("a hide never puts back a moot that a login running meanwhile dropped as blocked", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  const [one, two, three] = h.moots;
+  // The hide of 1 has read the stored list; a whole login, in which 3 now
+  // blocks the player, runs inside its read of hidden#<ref>.
+  const get = h.db.get.bind(h.db);
+  let raced = false;
+  h.db.get = async (pk, sk) => {
+    if (!raced && sk === `hidden#${one.ref}`) {
+      raced = true;
+      h.clock.advance(60);
+      await refreshMoots(h.deps, { app: APP, did: DID_A, candidates: h.ids.map(fakeDid), profiles: h.ids.map((i) => profile(i)), ...lists({ blockedDids: [fakeDid(3)] }) });
+    }
+    return get(pk, sk);
+  };
+  assert.equal((await h.hide(one.ref)).status, 204);
+  assert.ok(raced, "the login ran inside the hide");
+  assert.deepEqual((await h.db.get(h.pk, MOOTS_SK)).moots.map((m) => m.ref), [one.ref, two.ref], "the login's list stands");
+  assert.deepEqual(await h.listed(), [two.ref]);
+  assert.equal(await resolveRef(h.db, h.pk, three.ref), null, "the blocked moot stays out");
+  assert.equal(await resolveRef(h.db, h.pk, one.ref), null, "the hidden moot stays out");
+  assert.ok(!(await hasCreature(h.db, h.s3, h.pk, three, 2)));
+  assert.ok(!(await hasCreature(h.db, h.s3, h.pk, one, 0)));
+  assert.ok(await hasCreature(h.db, h.s3, h.pk, two, 1));
+});
+
+test("a re-hide deletes a motif written after the first hide", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(2);
+  const [one] = h.moots;
+  assert.equal((await h.hide(one.ref)).status, 204);
+  // A job that died before taking back its write left the motif.
+  await h.db.put({ pk: h.pk, sk: `motif#${hash16(one.did)}`, motifs: "late" });
+  assert.equal((await h.hide(one.ref)).status, 204);
+  assert.equal(await h.db.get(h.pk, `motif#${hash16(one.did)}`), null);
+});
+
+test("a hidden moot stays out of later logins until unhide-all", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  const [, two] = h.moots;
+  assert.equal((await h.hide(two.ref)).status, 204);
+  // Its creature is made again somehow (an old job), then the next login, cache expired.
+  await seedCreature(h.db, h.s3, h.pk, two, 1);
+  h.clock.advance(DAY + 60);
+  const again = { app: APP, did: DID_A, candidates: h.ids.map(fakeDid), profiles: h.ids.map((i) => profile(i)), ...lists() };
+  assert.equal(await refreshMoots(h.deps, again), 2);
+  assert.ok(!(await h.listed()).includes(two.ref));
+  assert.equal(await h.db.get(h.pk, `motif#${hash16(two.did)}`), null, "a hidden moot's creatures go at login too");
+  // With lists cut at the page bound too.
+  await seedCreature(h.db, h.s3, h.pk, two, 1);
+  assert.equal(await refreshMoots(h.deps, { ...again, truncated: true }), 2);
+  assert.equal(await h.db.get(h.pk, `motif#${hash16(two.did)}`), null);
+  // Unhide-all: the list is unchanged until the next login, which brings it back.
+  const r = await h.unhide();
+  assert.equal(r.status, 204);
+  assert.equal(r.body, "");
+  assert.deepEqual(await h.db.query(h.pk, { skPrefix: "hidden#" }), []);
+  assert.ok(!(await h.listed()).includes(two.ref));
+  assert.equal(await refreshMoots(h.deps, again), 3);
+  assert.ok((await h.listed()).includes(two.ref));
+  // Unhide-all with nothing hidden is 204 too.
+  assert.equal((await h.unhide()).status, 204);
+});
+
+test("a hidden moot past the 50 is kept out before the 50 are picked", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  assert.equal((await h.hide(h.moots[0].ref)).status, 204);
+  const n = Array.from({ length: 60 }, (_, i) => i + 1);
+  assert.equal(await refreshMoots(h.deps, { app: APP, did: DID_A, candidates: n.map(fakeDid), profiles: n.map((i) => profile(i)), ...lists() }), 50);
+  const stored = (await h.db.get(h.pk, MOOTS_SK)).moots;
+  assert.deepEqual(stored.map((m) => m.did), n.slice(1, 51).map(fakeDid));
+});
+
+test("hide answers: unknown ref, relogin, the cap, forbidden, not signed in, failures", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  // Not in the list and not hidden; or not a ref at all.
+  for (const ref of ["AAAAAAAAAAAAAAAA", "short", "x".repeat(17), mootRef(REF_SECRET, APP, fakeDid(99))]) {
+    const r = await h.hide(ref);
+    assert.equal(r.status, 404, ref);
+    assert.deepEqual(body(r), { error: "unknown ref" }, ref);
+  }
+  // Not from the app's own page: refused before anything else.
+  for (const headers of [{}, { origin: SAME_SITE.origin }, { "x-platform": "1" }, { origin: "https://evil.test", "x-platform": "1" }]) {
+    assert.equal((await h.hide(h.moots[0].ref, { headers })).status, 403);
+    assert.equal((await h.unhide({ headers })).status, 403);
+  }
+  // Not signed in.
+  for (const r of [await h.hide(h.moots[0].ref, { jar: {} }), await h.unhide({ jar: {} })]) {
+    assert.equal(r.status, 401);
+    assert.deepEqual(body(r), { error: "not signed in" });
+  }
+  // The wrong method on either path.
+  assert.equal((await h.platform.handle(request({ path: HIDE(h.moots[0].ref), cookies: h.cookies }))).status, 405);
+  assert.equal((await h.platform.handle(request({ method: "POST", path: HIDDEN, headers: SAME_SITE, cookies: h.cookies }))).status, 405);
+  assert.deepEqual(await h.listed(), h.moots.map((m) => m.ref), "nothing hidden yet");
+  // The list expired: log in again.
+  h.clock.advance(DAY);
+  const r = await h.hide(h.moots[0].ref);
+  assert.equal(r.status, 401);
+  assert.deepEqual(body(r), { relogin: true });
+  assert.equal(await h.db.get(h.pk, `hidden#${h.moots[0].ref}`), null);
+});
+
+test("hide refuses the 2001st hidden moot", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  assert.equal(MAX_HIDDEN, 2000);
+  for (let i = 0; i < MAX_HIDDEN - 1; i++) await h.db.put({ pk: h.pk, sk: `hidden#${String(i).padStart(16, "0")}`, hidden_at: 1 });
+  assert.equal((await h.hide(h.moots[0].ref)).status, 204, "the 2000th");
+  const r = await h.hide(h.moots[1].ref);
+  assert.equal(r.status, 409);
+  assert.deepEqual(body(r), { error: "too many hidden" });
+  assert.ok((await h.listed()).includes(h.moots[1].ref), "still listed");
+  assert.ok(await hasCreature(h.db, h.s3, h.pk, h.moots[1], 1), "nothing deleted");
+  // Already hidden is not a new one: still 204 at the cap.
+  assert.equal((await h.hide(h.moots[0].ref)).status, 204);
+});
+
+test("an app that doesn't use bsky.moots can't hide or unhide", async (t) => {
+  quietly(t);
+  const manifest = JSON.stringify({ platform: 1, title: "Plain", uses: ["auth", "bsky.posts"] });
+  const p = testPlatform({ manifest, bsky: fakeAppView() });
+  const cookies = await signIn(p.db, p.clock);
+  for (const [method, path] of [["GET", "/_platform/v1/bsky/moots"], ["POST", HIDE("AAAAAAAAAAAAAAAA")], ["DELETE", HIDDEN]]) {
+    const r = await p.platform.handle(request({ method, path, headers: SAME_SITE, cookies }));
+    assert.equal(r.status, 403, `${method} ${path}`);
+    assert.deepEqual(body(r), { error: "forbidden" }, `${method} ${path}`);
+  }
+});
+
+test("a failing table or bucket is 503 for hide and unhide", async (t) => {
+  quietly(t);
+  // Only the route's own calls, in the player's partition, fail; the session and rate limit still work.
+  const inPartition = (h, name) => {
+    const real = h.db[name].bind(h.db);
+    h.db[name] = async (...args) => {
+      const pk = typeof args[0] === "string" ? args[0] : args[0]?.pk;
+      if (pk === h.pk) throw new Error("db down");
+      return real(...args);
+    };
+  };
+  for (const [name, breakIt, call] of [
+    ["db get", (h) => inPartition(h, "get"), (h) => h.hide(h.moots[0].ref)],
+    ["db put", (h) => inPartition(h, "put"), (h) => h.hide(h.moots[0].ref)],
+    ["db query", (h) => inPartition(h, "query"), (h) => h.hide(h.moots[0].ref)],
+    ["s3 delete", (h) => (h.s3.deleteObject = async () => { throw new Error("s3 down"); }), (h) => h.hide(h.moots[0].ref)],
+    ["unhide query", (h) => inPartition(h, "query"), (h) => h.unhide()],
+    ["unhide delete", (h) => inPartition(h, "delete"), (h) => h.unhide()],
+  ]) {
+    const h = await hidePlatform(2);
+    // Something hidden, for unhide to fail on.
+    await h.db.put({ pk: h.pk, sk: "hidden#BBBBBBBBBBBBBBBB", hidden_at: 1 });
+    breakIt(h);
+    const r = await call(h);
+    assert.equal(r.status, 503, name);
+    assert.deepEqual(body(r), { error: "platform unavailable" }, name);
+  }
+});
+
+test("DELETE /me and purge-app remove the hidden list", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(2);
+  assert.equal((await h.hide(h.moots[0].ref)).status, 204);
+  assert.equal((await h.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: h.cookies }))).status, 204);
+  assert.deepEqual(await h.db.query(h.pk, { skPrefix: "hidden#" }), []);
+  // Another player's hidden item in the same app goes with a purge.
+  const other = playerPk(APP, DID_B);
+  await h.db.put({ pk: other, sk: "hidden#CCCCCCCCCCCCCCCC", hidden_at: 1 });
+  await purgeApp({ db: h.db, s3: h.s3, bucket: BUCKET, print: () => {} }, APP);
+  assert.deepEqual(await h.db.query(other), []);
 });
 
 // --- GET /bsky/posts ---------------------------------------------------------------
@@ -549,6 +842,12 @@ test("the AppView client asks only for known calls, with a timeout, and throws o
   // Array params repeat, as XRPC expects.
   await appView.get("app.bsky.actor.getProfiles", { actors: [fakeDid(1), fakeDid(2)] });
   assert.equal(new URL(seen.at(-1).url).searchParams.getAll("actors").length, 2);
+  // The block read, unauthenticated: no authorization header, ever.
+  await appView.get("app.bsky.graph.getRelationships", { actor: DID_A, others: [fakeDid(1), fakeDid(2)] });
+  const rel = new URL(seen.at(-1).url);
+  assert.equal(rel.pathname, "/xrpc/app.bsky.graph.getRelationships");
+  assert.deepEqual(rel.searchParams.getAll("others"), [fakeDid(1), fakeDid(2)]);
+  assert.ok(seen.every((c) => !Object.keys(c.init.headers).some((h) => h.toLowerCase() === "authorization")));
 
   // A call that hangs is cut off.
   // (The timeout's timer is unref'd, as a real fetch's socket keeps the loop alive; this one holds a timer instead.)

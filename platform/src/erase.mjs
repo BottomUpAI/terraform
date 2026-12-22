@@ -3,8 +3,8 @@
 //
 // eraseAll deletes, in this order:
 //   1. every object under the player's media/<app>/<sha256(did)[:16]>/
-//   2. the player's partition (playerPk): store values, account, moots, posts,
-//      jobs, gens, motifs, media items and the session pointers
+//   2. the player's partition (playerPk): store values, account, moots, hidden
+//      moots, posts, jobs, gens, motifs, media items and the session pointers
 //   3. every session of this player in this app, found by those pointers
 //      (sk session#<sha256(cookie)>, written at login next to the session)
 // Sessions go last, so a failure part way leaves the player signed in to try

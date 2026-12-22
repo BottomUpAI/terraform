@@ -40,7 +40,9 @@
 // The claim and the end apply only to a job item that is still there: when
 // DELETE /me or dropStale deleted it while the job ran, the job is settled
 // (the money was spent), and the worker deletes every item and object it wrote
-// (motif, posts cache, media, gen), so nothing comes back.
+// (motif, posts cache, media, gen), so nothing comes back. The same holds
+// when the job's moot was hidden while it ran (a hidden#<ref> item after the
+// end): it deletes what it wrote and the job item.
 //
 // The settle uses the cost OpenAI reported: tokens times PRICES for each call
 // made. A call that failed, or any usage that is missing or malformed, keeps
@@ -59,7 +61,7 @@
 // post or avatar.
 import { createHash, randomBytes } from "node:crypto";
 import { playerPk } from "./app.mjs";
-import { playerPosts, resolveRef } from "./bsky.mjs";
+import { HIDDEN_PREFIX, playerPosts, resolveRef } from "./bsky.mjs";
 import { NAME_RE, loadManifest } from "./config.mjs";
 import { failure } from "./http.mjs";
 import { log } from "./log.mjs";
@@ -499,6 +501,8 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
   return { gone };
 }
 
+const isMootRef = (ref) => typeof ref === "string" && ref !== "-" && ref !== "";
+
 /** The "ai" worker: { worker: "ai", app, did, job }. */
 export async function aiWorker(event, deps) {
   const { app, did, job: id } = event ?? {};
@@ -538,10 +542,14 @@ export async function aiWorker(event, deps) {
     app,
     did,
   });
-  if (end.gone) {
-    // Erased while it ran: nothing it made stays.
+  // Its moot hidden while it ran (bsky.mjs hideMoot): the hide may have
+  // looked before these writes landed, so they are taken back here, the job too.
+  const hidden = !end.gone && isMootRef(job.ref) && Boolean(await db.get(pk, `${HIDDEN_PREFIX}${job.ref}`));
+  if (end.gone || hidden) {
+    // Erased or hidden while it ran: nothing it made stays.
     for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key);
     for (const sk of wrote.sks) await db.delete(pk, sk);
+    if (hidden) await db.delete(pk, jobSk(id));
   }
 }
 

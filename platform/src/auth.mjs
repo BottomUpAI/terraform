@@ -1,6 +1,6 @@
 // Bluesky login. Each app is its own confidential OAuth client, run by the
 // platform (backend-for-frontend): the client ID is the app's own
-// /_platform/oauth/client-metadata.json, so the consent screen names the app,
+// /_platform/oauth/client-metadata.json, so the sign-in screen names the app,
 // and the app's ES256 signing key is in SSM (keys.mjs). The page never sees a
 // token; it gets a session cookie and /v1/me.
 //
@@ -26,15 +26,15 @@
 // nothing written (login CSRF), and the token is still signed out. Every
 // callback answer clears the pre-login cookie.
 //
-// The callback checks the DID that actually signed in against the allowlist
-// again. It then reads, once, what only the player's token can read: the
-// viewer's own state on each candidate moot (getProfiles, through the PDS to
-// the AppView): muted directly or by a list, blocking directly or by a list,
-// blocked by. Those go to refreshMoots and are never stored. An answer without
-// the viewer's state (an unauthenticated-looking read) fails the login closed.
-// The token is then signed out (revoked, and the oauth session item deleted),
-// whatever happened: the platform keeps no Bluesky credential past the
-// callback, and asks for no refresh token.
+// The scope is `atproto` alone: the login proves who the player is and asks
+// for no data permission. The token is used for nothing else. The callback
+// checks the DID that actually signed in against the allowlist again; the
+// moots and their blocks, either way, are read from the public AppView with
+// no token (bsky.mjs: candidateMoots, blockedMoots) and go to refreshMoots,
+// and blocks are never stored. Mutes are private and never read. The token
+// is then signed out (revoked, and the oauth session item deleted), whatever
+// happened: the platform keeps no Bluesky credential past the callback, and
+// asks for no refresh token.
 //
 // Every failure the routes catch is logged as a code from log.mjs's REASONS,
 // derived from the error's class or the step that failed, never its text.
@@ -43,14 +43,14 @@
 //
 //   deps.oauth.client({ app, metadata, key, stateStore, sessionStore, signal }) -> {
 //     authorize(did, { scope, state }) -> authorization URL
-//     callback(URLSearchParams) -> { did, state, session: { get(nsid, params, { signal }), signOut() } }
+//     callback(URLSearchParams) -> { did, state, session: { signOut() } }
 //   }
 //   deps.handles.resolve(handle) -> did | null
 //
 // The whole callback has one deadline, CALLBACK_DEADLINE_MS. Its signal goes
-// to the OAuth client (every fetch it makes until signOut), to each
-// authenticated read and to each AppView read (bsky.get(nsid, params,
-// { signal })), and is checked between steps. Past it the answer is 503 with
+// to the OAuth client (every fetch it makes until signOut) and to each
+// AppView read (bsky.get(nsid, params, { signal })), and is checked between
+// steps. Past it the answer is 503 with
 // no session written, and the token is still signed out. CloudFront waits up
 // to 60 s for the platform origin (build.tf), so the player gets the 503.
 //
@@ -67,7 +67,7 @@ import {
   requestLocalLock,
 } from "@atproto/oauth-client-node";
 import { SESSION_COOKIE, playerPk, sessionPk } from "./app.mjs";
-import { candidateMoots, refreshMoots } from "./bsky.mjs";
+import { blockedMoots, candidateMoots, refreshMoots } from "./bsky.mjs";
 import { sessionPointer } from "./erase.mjs";
 import { failure } from "./http.mjs";
 import { KEY_ALG, getOrCreateKey } from "./keys.mjs";
@@ -75,22 +75,16 @@ import { REASONS, log } from "./log.mjs";
 import { sessionStore, stateStore } from "./oauth-stores.mjs";
 import { dataVersion } from "./store.mjs";
 
-// Identity, plus one read-only AppView method through the PDS.
-// Syntax: atproto permission spec (https://atproto.com/specs/permission),
-// rpc:<lxm>?aud=<service DID>%23<service id>.
-export const APPVIEW_SERVICE = "did:web:api.bsky.app#bsky_appview";
-export const SCOPE = "atproto rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview";
+// Identity only: no data permission (everything else is public).
+export const SCOPE = "atproto";
 export const SESSION_SECONDS = 7 * 86400;
 export const ACCOUNT_SK = "account";
 // The pre-login cookie: a per-login nonce, for as long as the OAuth state lives.
 export const LOGIN_COOKIE = "__Host-akmon_login";
 export const LOGIN_COOKIE_SECONDS = 600;
-const AUTHED_CALLS = new Set(["app.bsky.actor.getProfiles"]);
-const PROFILES_PER_CALL = 25; // getProfiles' own limit
-const PROFILE_CALLS_AT_ONCE = 4;
 const TIMEOUT_MS = 5000;
 const AUTHORIZE_TIMEOUT_MS = 10000;
-// The OAuth client's own fetches (DID documents, server metadata, PAR, token, revocation, reads).
+// The OAuth client's own fetches (DID documents, server metadata, PAR, token, revocation).
 const OAUTH_FETCH_TIMEOUT_MS = 10000;
 const SIGN_OUT_MS = 5000;
 // One bound for the whole callback, under CloudFront's 60 s origin read timeout (build.tf).
@@ -254,48 +248,6 @@ async function loginRoute(req, deps) {
 
 const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/**
- * The viewer's own state on one profile, as an authenticated read gives it:
- * `muted` and `blockedBy` are always booleans then, and `blocking`,
- * `mutedByList` and `blockingByList` are there only when set. Without them
- * the read looks unauthenticated, and nobody muted or blocking could be told
- * apart: that throws, so the login fails closed.
- */
-function checkViewer(p) {
-  if (!isObject(p) || typeof p.did !== "string") throw tagged(null, "appview_malformed");
-  const v = p.viewer;
-  if (!isObject(v) || typeof v.muted !== "boolean" || typeof v.blockedBy !== "boolean") throw tagged(null, "profiles_unauthenticated");
-  if (v.blocking !== undefined && typeof v.blocking !== "string") throw tagged(null, "appview_malformed");
-  if (v.mutedByList !== undefined && !isObject(v.mutedByList)) throw tagged(null, "appview_malformed");
-  if (v.blockingByList !== undefined && !isObject(v.blockingByList)) throw tagged(null, "appview_malformed");
-}
-
-/** Every candidate's profile as the player sees it (viewer.muted, mutedByList, blockedBy, blocking, blockingByList), 25 a call. */
-async function viewerProfiles(session, dids, signal) {
-  const batches = [];
-  for (let i = 0; i < dids.length; i += PROFILES_PER_CALL) batches.push(dids.slice(i, i + PROFILES_PER_CALL));
-  const out = [];
-  for (let i = 0; i < batches.length; i += PROFILE_CALLS_AT_ONCE) {
-    signal.throwIfAborted();
-    let answers;
-    try {
-      answers = await Promise.all(batches.slice(i, i + PROFILE_CALLS_AT_ONCE).map((actors) => session.get("app.bsky.actor.getProfiles", { actors }, { signal })));
-    } catch (err) {
-      throw tagged(err, signal.aborted ? "deadline" : "profiles_failed");
-    }
-    for (const r of answers) {
-      if (!Array.isArray(r?.profiles)) throw tagged(null, "appview_malformed");
-      for (const p of r.profiles) checkViewer(p);
-      out.push(...r.profiles);
-    }
-  }
-  return out;
-}
-
-// The candidates the player's own view marks: muted directly or by a list, or blocked directly or by a list.
-const viewerDids = (profiles, ...flags) =>
-  profiles.filter((p) => typeof p?.did === "string" && flags.some((f) => p.viewer?.[f])).map((p) => p.did);
-
 // The app state login wrote: { did, handle, browser }, or null.
 function appState(state) {
   try {
@@ -376,18 +328,16 @@ async function callbackSteps(req, deps, signal) {
       signal.throwIfAborted();
       if (uses(req, "bsky.moots")) {
         const found = await candidateMoots(bsky, did);
-        const profiles = await viewerProfiles(session, found.ids, signal);
+        // Blocks either way, directly or by a list, for every candidate: public, no token.
+        const blockedDids = await blockedMoots(bsky, did, found.ids, { signal });
         signal.throwIfAborted();
         await refreshMoots(deps, {
           app: req.app,
           did,
           candidates: found.ids,
           truncated: found.truncated,
-          profiles,
-          // The player's own view of each candidate: muted directly or by a list, blocking directly or by a list.
-          mutedDids: viewerDids(profiles, "muted", "mutedByList"),
-          blockedByDids: viewerDids(profiles, "blockedBy"),
-          blockingDids: viewerDids(profiles, "blocking", "blockingByList"),
+          profiles: found.profiles,
+          blockedDids,
         }).catch((err) => {
           throw tagged(err, "store_failed");
         });
@@ -484,32 +434,6 @@ export function registerAuth(platform) {
 
 // --- The real clients (handler.mjs) ------------------------------------------------
 
-/** One authenticated read, through the player's PDS to the AppView, bounded by a timeout, the caller's signal and a size limit. */
-async function authedGet(session, nsid, params = {}, { signal } = {}) {
-  if (!AUTHED_CALLS.has(nsid)) throw new Error("not an allowed authenticated call");
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v === undefined || v === null) continue;
-    for (const one of Array.isArray(v) ? v : [v]) qs.append(k, String(one));
-  }
-  const res = await session.fetchHandler(`/xrpc/${nsid}?${qs}`, {
-    method: "GET",
-    headers: { accept: "application/json", "atproto-proxy": APPVIEW_SERVICE },
-    redirect: "error",
-    signal: signal ? AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), signal]) : AbortSignal.timeout(TIMEOUT_MS),
-  });
-  // A missing or refused permission is 401 or 403 from the PDS.
-  if (res.status === 401 || res.status === 403) throw tagged(null, "scope_refused");
-  if (!res.ok) throw tagged(null, "profiles_failed");
-  const body = await res.text();
-  if (body.length > MAX_ANSWER_BYTES) throw tagged(null, "profiles_failed");
-  try {
-    return JSON.parse(body);
-  } catch {
-    throw tagged(null, "appview_malformed");
-  }
-}
-
 /**
  * The fetch the OAuth client uses: every URL it fetches comes from the
  * player's DID document or their servers' metadata, so it goes through the
@@ -563,7 +487,6 @@ export function atprotoOAuth({ fetch = guardedFetch() } = {}) {
             did: session.did,
             state,
             session: {
-              get: (nsid, p, opts) => authedGet(session, nsid, p, opts),
               signOut: () => {
                 bound = AbortSignal.timeout(SIGN_OUT_MS);
                 return session.signOut();
