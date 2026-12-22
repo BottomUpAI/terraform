@@ -4,11 +4,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { playerPk } from "../src/app.mjs";
 import { dynamoDb } from "../src/db.mjs";
 import { fakeDocClient } from "./fake-doc-client.mjs";
 import { MOOTS_SK, POSTS_SK } from "../src/bsky.mjs";
-import { LOCK_SK, MOTIF_INSTRUCTION, SAFETY_RULES, THEMES_INSTRUCTION } from "../src/ai.mjs";
+import { FUNCTION_TIMEOUT_SECONDS, LOCK_SECONDS, LOCK_SK, MOTIF_INSTRUCTION, SAFETY_RULES, START_BY_SECONDS, THEMES_INSTRUCTION } from "../src/ai.mjs";
 import { avatarReader } from "../src/media.mjs";
 import { openaiApi, openaiKey } from "../src/openai.mjs";
 import { TRIPPED_KEY } from "../src/meter.mjs";
@@ -273,37 +274,43 @@ test("reuse within 30 days costs nothing", async (t) => {
   assert.equal((await p.run(ask)).status, 200);
   p.ssm.params[ENV.OPENAI_KEY_PARAM] = "sk-test-not-a-real-key";
 
-  // 25 days on, a use refreshes the 30-day clock and copies the object onto itself.
-  p.clock.advance(25 * DAY);
+  // 10 days on, a use refreshes the 30-day clock and copies the object onto itself
+  // (any use of an object older than a day does), so the bucket's 31-day expiry
+  // restarts too.
+  p.clock.advance(10 * DAY);
   await p.seed();
-  const c25 = await signIn(p.db, p.clock, { cookie: "cookie-later" });
-  const later = await p.run(ask, c25);
+  const c10 = await signIn(p.db, p.clock, { cookie: "cookie-later" });
+  const later = await p.run(ask, c10);
   assert.deepEqual(body(later), { job });
   assert.equal(later.status, 200);
   const key = `media/${APP}/${hash16(DID_A)}/${job}.png`;
   assert.deepEqual(p.s3.copies, [key]);
   const media = await p.db.get(p.pk, `media#${job}`);
   assert.equal(media.expires_at, p.clock.now() + 30 * DAY);
+  assert.equal(media.stored_at, p.clock.now());
   assert.equal(media.key, key);
   assert.equal(media.ref, MOOT.ref);
-  // 3 more days: the object is 3 days old, no copy.
-  p.clock.advance(3 * DAY);
+  // 12 hours more: the object is under a day old, no copy.
+  p.clock.advance(DAY / 2);
   await p.seed();
-  const c28 = await signIn(p.db, p.clock, { cookie: "cookie-28" });
-  assert.deepEqual(body(await p.run(ask, c28)), { job });
+  const c10h = await signIn(p.db, p.clock, { cookie: "cookie-10h" });
+  assert.deepEqual(body(await p.run(ask, c10h)), { job });
   assert.equal(p.s3.copies.length, 1);
-  // 26 more days (54 from the start): still the same creature, and the object is copied again.
-  p.clock.advance(26 * DAY);
+  // Day 35 (past the 31 days from creation, within 31 of the day-10 copy): still
+  // the same creature, free, and copied again.
+  p.clock.advance(25 * DAY - DAY / 2);
   await p.seed();
-  const c54 = await signIn(p.db, p.clock, { cookie: "cookie-latest" });
-  assert.deepEqual(body(await p.run(ask, c54)), { job });
-  assert.equal(p.s3.copies.length, 2);
+  const c35 = await signIn(p.db, p.clock, { cookie: "cookie-latest" });
+  const day35 = await p.run(ask, c35);
+  assert.equal(day35.status, 200);
+  assert.deepEqual(body(day35), { job });
+  assert.deepEqual(p.s3.copies, [key, key]);
   assert.equal(p.openai.calls.length, calls);
   // Past 30 days without a use it is made again.
   p.clock.advance(31 * DAY);
   await p.seed();
-  const c85 = await signIn(p.db, p.clock, { cookie: "cookie-last" });
-  const fresh = await p.run(ask, c85);
+  const c66 = await signIn(p.db, p.clock, { cookie: "cookie-last" });
+  const fresh = await p.run(ask, c66);
   assert.equal(fresh.status, 202);
   assert.notEqual(body(fresh).job, job);
 });
@@ -556,6 +563,76 @@ test("a stuck job reads as failed once its lock time is over", async (t) => {
   p.clock.advance(601);
   assert.deepEqual(body(await p.get(`/_platform/v1/ai/jobs/${job}`)), { status: "failed" });
   assert.equal((await p.run({ recipe: "sign" })).status, 202);
+});
+
+test("a job that starts too late to finish within its lock fails and is refunded", async (t) => {
+  quietly(t);
+  // The worker's limit is the lock time less the function's timeout in apps.tf.
+  const tf = readFileSync(new URL("../../apps.tf", import.meta.url), "utf8");
+  const fn = tf.slice(tf.indexOf('resource "aws_lambda_function" "apps_platform"'));
+  assert.equal(Number(fn.match(/^\s*timeout\s*=\s*(\d+)\s*$/m)[1]), FUNCTION_TIMEOUT_SECONDS);
+  assert.equal(START_BY_SECONDS, LOCK_SECONDS - FUNCTION_TIMEOUT_SECONDS);
+  const p = await aiPlatform();
+  const job = body(await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
+  assert.ok((await p.spent()) > 0);
+  p.clock.advance(START_BY_SECONDS + 1);
+  await p.drain();
+  assert.equal(p.openai.calls.length, 0);
+  assert.deepEqual(p.avatars.calls, []);
+  assert.deepEqual(body(await p.get(`/_platform/v1/ai/jobs/${job}`)), { status: "failed" });
+  assert.equal(await p.spent(), 0);
+  assert.equal(await p.db.get(p.pk, LOCK_SK), null);
+  // One that starts right at the limit runs.
+  const next = body(await p.run({ recipe: "sign" })).job;
+  p.clock.advance(START_BY_SECONDS);
+  await p.drain();
+  assert.equal(body(await p.get(`/_platform/v1/ai/jobs/${next}`)).status, "done");
+});
+
+test("a moot recipe without {{moot.motifs}} reads no avatar and makes no vision call", async (t) => {
+  quietly(t);
+  const withMotifs = await aiPlatform();
+  const full = body(await withMotifs.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
+  const fullReserve = (await withMotifs.db.get(withMotifs.pk, `job#${full}`)).reservation.reserved_micro;
+
+  const manifest = structuredClone(MANIFEST);
+  manifest.recipes.creature.template = "A night-vision camera still of a creature named for {{moot.display_name}}, mood {{params.mood}}.";
+  const p = await aiPlatform({ manifest });
+  // A motif already cached for the moot isn't read either.
+  await p.db.put({ pk: p.pk, sk: `motif#${hash16(MOOT_DID)}`, motifs: ANIMAL, expires_at: p.clock.now() + DAY });
+  const job = body(await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
+  const stored = await p.db.get(p.pk, `job#${job}`);
+  assert.equal(stored.vision, false);
+  // The reserve leaves out the vision call that won't happen.
+  assert.ok(stored.reservation.reserved_micro < fullReserve, `${stored.reservation.reserved_micro} < ${fullReserve}`);
+  await p.drain();
+  assert.deepEqual(p.avatars.calls, []);
+  assert.equal(responsesCalls(p.openai).length, 0);
+  const [image] = imageCalls(p.openai);
+  assert.ok(image.body.prompt.includes('"Moot One"'));
+  for (const word of ["teal", "spiral", "lantern"]) assert.ok(!image.body.prompt.includes(word), word);
+  assert.equal(body(await p.get(`/_platform/v1/ai/jobs/${job}`)).status, "done");
+  assert.equal((await p.db.get(p.pk, `motif#${hash16(MOOT_DID)}`)).expires_at, p.clock.now() + DAY);
+});
+
+test("a posts recipe without {{posts.themes}} makes no themes call", async (t) => {
+  quietly(t);
+  const withThemes = await aiPlatform();
+  const full = body(await withThemes.run({ recipe: "room" })).job;
+  const fullReserve = (await withThemes.db.get(withThemes.pk, `job#${full}`)).reservation.reserved_micro;
+
+  const manifest = structuredClone(MANIFEST);
+  manifest.recipes.room.template = "Describe an observation room on the night shift.";
+  const p = await aiPlatform({ manifest });
+  const job = body(await p.run({ recipe: "room" })).job;
+  assert.ok((await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro < fullReserve);
+  await p.drain();
+  const calls = responsesCalls(p.openai);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.text?.format, undefined);
+  assert.ok(!JSON.stringify(p.openai.calls).includes("Lisbon"));
+  assert.ok(!JSON.stringify(p.openai.calls).includes(THEMES_INSTRUCTION.slice(0, 30)));
+  assert.deepEqual(body(await p.get(`/_platform/v1/ai/jobs/${job}`)), { status: "done", text: "A quiet room with humming monitors." });
 });
 
 test("an app that doesn't use ai gets 403", async (t) => {

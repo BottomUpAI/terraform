@@ -17,15 +17,19 @@
 //
 // The worker claims the job once (queued -> running is an addWithCaps on a
 // `runs` counter capped at 1), so a repeated or retried event never runs it
-// twice. It then fills the recipe:
-//   - input "moot": the moot's motifs, cached 30 days at motif#<sha256(did)[:16]>.
-//     To make them, the avatar (media.mjs avatarReader) goes to TEXT_MODEL with
-//     MOTIF_INSTRUCTION. For a person or a child (or any subject that isn't
-//     animal, object or abstract) only the palette is kept, in code. No avatar
-//     means no motifs and no vision call.
-//   - input "player.posts": the posts (bsky.mjs playerPosts) go to TEXT_MODEL
-//     with THEMES_INSTRUCTION, and only the themes (at most 8) go on. The
-//     recipe call never sees a post.
+// twice. A job more than START_BY_SECONDS old (the lock time less the
+// function's timeout) fails at once with its reserve given back, so no worker
+// runs past its lock. It then fills the recipe:
+//   - input "moot", with {{moot.motifs}} in the template: the moot's motifs,
+//     cached 30 days at motif#<sha256(did)[:16]>. To make them, the avatar
+//     (media.mjs avatarReader) goes to TEXT_MODEL with MOTIF_INSTRUCTION. For
+//     a person or a child (or any subject that isn't animal, object or
+//     abstract) only the palette is kept, in code. No avatar means no motifs
+//     and no vision call.
+//   - input "player.posts", with {{posts.themes}} in the template: the posts
+//     (bsky.mjs playerPosts) go to TEXT_MODEL with THEMES_INSTRUCTION, and
+//     only the themes (at most 8) go on. The recipe call never sees a post.
+// A template without that slot skips the step: no avatar, no posts, no call.
 // Every slot value has control characters taken out, is cut (64 for handle and
 // display name, 80 for a param, 400 for motifs and themes) and is quoted, and
 // SAFETY_RULES always ends the prompt. An image recipe goes to
@@ -80,6 +84,10 @@ export const THEMES_INSTRUCTION =
 
 export const LOCK_SK = "lock#ai";
 export const LOCK_SECONDS = 600;
+// The function's timeout in apps.tf, the longest one invocation of the worker runs.
+export const FUNCTION_TIMEOUT_SECONDS = 300;
+// The oldest job a worker starts: one that starts later could outrun its lock.
+export const START_BY_SECONDS = LOCK_SECONDS - FUNCTION_TIMEOUT_SECONDS;
 export const RETAIN_SECONDS = 30 * 86400;
 const QUEUED_TTL_SECONDS = 86400;
 const MOTIF_MAX_TOKENS = 300;
@@ -118,6 +126,12 @@ const THEMES_SCHEMA = {
 
 const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const sha16 = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+// True when the template has {{slot}} (as buildPrompt reads slots).
+const hasSlot = (template, slot) => [...template.matchAll(SLOT_RE)].some((m) => m[1] === slot);
+// The motif and themes steps run only for a template that uses what they make,
+// so an avatar or posts never go to OpenAI for nothing.
+const needsMotifs = (recipe) => recipe.input === "moot" && hasSlot(recipe.template, "moot.motifs");
+const needsThemes = (recipe) => recipe.input === "player.posts" && hasSlot(recipe.template, "posts.themes");
 const uses = (manifest, what) => Array.isArray(manifest?.uses) && manifest.uses.includes(what);
 const jobSk = (id) => `job#${id}`;
 const motifSk = (did) => `motif#${sha16(did)}`;
@@ -171,16 +185,17 @@ function checkParams(recipe, raw) {
 const paramsHash = (params) => sha16(JSON.stringify(Object.keys(params).sort().map((k) => [k, params[k]])));
 export const genSk = (recipe, templateHash, ref, params) => `gen#${recipe}#${templateHash}#${ref}#${paramsHash(params)}`;
 
-// The most the job can cost, in dollars: the recipe call plus the motif or themes step.
+// The most the job can cost, in dollars: the recipe call plus the motif or themes
+// step, when the template has the slot that step fills.
 function jobUsd(recipe, { moot, params }, { prices, quality }) {
   const late = [...recipe.template.matchAll(SLOT_RE)].filter((m) => LATE_SLOTS.has(m[1])).length;
   const promptChars = Buffer.byteLength(buildPrompt(recipe.template, { moot, params })) + late * SLOT_MAX["moot.motifs"] * 4;
   let usd = recipe.kind === "image"
     ? reserveUsd("image", { promptChars, quality, prices })
     : reserveUsd("text", { promptChars: promptChars + Buffer.byteLength(TEXT_INPUT), maxTokens: recipe.max_tokens, prices });
-  if (recipe.input === "moot" && moot?.avatar) {
+  if (needsMotifs(recipe) && moot?.avatar) {
     usd += reserveUsd("text", { promptChars: Buffer.byteLength(MOTIF_INSTRUCTION) + 2048, maxTokens: MOTIF_MAX_TOKENS, prices });
-  } else if (recipe.input === "player.posts") {
+  } else if (needsThemes(recipe)) {
     usd += reserveUsd("text", { promptChars: Buffer.byteLength(THEMES_INSTRUCTION) + THEMES_INPUT_MAX_BYTES + 1024, maxTokens: THEMES_MAX_TOKENS, prices });
   }
   return usd;
@@ -283,7 +298,7 @@ async function runRecipe(req, deps) {
       params,
       gen,
       // Whether the reserve covers a vision call: the worker makes one only if it does.
-      vision: recipe.input === "moot" && Boolean(moot.avatar),
+      vision: needsMotifs(recipe) && Boolean(moot.avatar),
       reservation: r.reservation,
       created_at: t,
       expires_at: t + QUEUED_TTL_SECONDS,
@@ -401,7 +416,8 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
 // The job's work, after the claim. Returns { text } or { media }; throws when it fails.
 async function runJob(deps, { app, did, pk, id, job, cost }) {
   const { s3, clock, env } = deps;
-  if (now(deps) - job.created_at > LOCK_SECONDS) throw new Error("job too old");
+  // Started this late, the job could still be running when its lock runs out.
+  if (now(deps) - job.created_at > START_BY_SECONDS) throw new Error("job too old");
   const key = await openaiKey(deps.ssm, env.OPENAI_KEY_PARAM);
   if (!key || !deps.openai) throw new Error("AI is off");
   const prices = loadPrices(env);
@@ -415,8 +431,8 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
     const moot = await resolveRef(deps.db, pk, job.ref);
     if (!moot) throw new Error("moot gone");
     values.moot = moot;
-    values.motifs = motifWords(await motifsFor(deps, { pk, moot, vision: job.vision === true, key, prices, cost }));
-  } else if (recipe.input === "player.posts") {
+    if (needsMotifs(recipe)) values.motifs = motifWords(await motifsFor(deps, { pk, moot, vision: job.vision === true, key, prices, cost }));
+  } else if (needsThemes(recipe)) {
     values.themes = await themesFor(deps, { pk, did, key, prices, cost });
   }
   const prompt = buildPrompt(recipe.template, values);

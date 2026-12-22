@@ -13,8 +13,10 @@
 // `ref` is the moot's ref, or "-" for a recipe whose input isn't a moot
 // (bsky.mjs dropStale deletes a dropped moot's media by it). The item lives
 // 30 days from last use. The bucket's lifecycle deletes media/ objects 31 days
-// after they were written, so a use that finds the object older than 20 days
-// copies it onto itself to restart that clock.
+// after they were written, so a use that finds the object older than a day
+// copies it onto itself to restart that clock: the object then outlives the
+// item (31 days from at most a day before the use, against 30 from the use).
+// That is at most one copy per object per day.
 //
 // GET /_platform/v1/media/<id> answers the PNG, only to the player whose
 // partition holds media#<id> in this app; anything else is 404.
@@ -26,7 +28,7 @@ export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 // A Lambda function URL answer is at most 6 MB, and base64 adds a third.
 export const MAX_MEDIA_BYTES = 4 * 1024 * 1024;
 export const MEDIA_RETAIN_SECONDS = 30 * 86400;
-export const MEDIA_COPY_AFTER_SECONDS = 20 * 86400;
+export const MEDIA_COPY_AFTER_SECONDS = 86400;
 export const MEDIA_ID_RE = /^[0-9a-f]{32}$/;
 const AVATAR_TIMEOUT_MS = 10_000;
 const MAX_HOPS = 3;
@@ -102,7 +104,7 @@ export async function storeMedia({ db, s3, clock, env }, { app, did, pk, id, ref
 
 /**
  * A use of stored media: its item lives until `until`, and an object older
- * than 20 days is copied onto itself. false when the item or the object is
+ * than a day is copied onto itself. false when the item or the object is
  * gone (the caller makes it again); any other failure throws.
  */
 export async function refreshMedia({ db, s3, clock, env }, pk, id, until) {
