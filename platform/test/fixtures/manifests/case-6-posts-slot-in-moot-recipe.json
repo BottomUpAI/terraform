@@ -1,0 +1,30 @@
+{
+  "platform": 1,
+  "title": "Night Shift",
+  "uses": [
+    "auth",
+    "bsky.moots",
+    "bsky.posts",
+    "ai",
+    "store"
+  ],
+  "recipes": {
+    "creature": {
+      "kind": "image",
+      "input": "moot",
+      "size": "1024x1024",
+      "template": "A creature from {{posts.themes}}"
+    },
+    "room": {
+      "kind": "text",
+      "input": "player.posts",
+      "max_tokens": 600,
+      "template": "Describe an observation room built from these themes: {{posts.themes}} ..."
+    }
+  },
+  "store_version": 1,
+  "store_since": 1,
+  "caps": {
+    "ai_usd_per_player_day": 1
+  }
+}
