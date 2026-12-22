@@ -570,3 +570,21 @@ run "build_sites" {
     error_message = "The builds repo gets BUILD_BUCKET, BUILD_DISTRIBUTION_ID and BUILD_DEPLOY_ROLE."
   }
 }
+
+run "live_feed_writer" {
+  command = plan
+
+  assert {
+    condition = (
+      length(jsondecode(aws_iam_user_policy.live_feed_writer.policy).Statement) == 1 &&
+      one(jsondecode(aws_iam_user_policy.live_feed_writer.policy).Statement).Effect == "Allow" &&
+      jsonencode(one(jsondecode(aws_iam_user_policy.live_feed_writer.policy).Statement).Action) == jsonencode(["s3:PutObject"])
+    )
+    error_message = "live_feed_writer_policy_is_put_only: the policy must be one Allow statement with only s3:PutObject."
+  }
+
+  assert {
+    condition     = one(jsondecode(aws_iam_user_policy.live_feed_writer.policy).Statement).Resource == "arn:aws:s3:::bottomuplabs.ai/live/v1/*"
+    error_message = "live_feed_writer_resource_is_live_v1: the writer may only put under live/v1/ in the apex bucket."
+  }
+}
