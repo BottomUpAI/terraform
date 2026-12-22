@@ -106,8 +106,24 @@ test("invalid registry manifest is 404", async (t) => {
     assert.equal(r.status, 404);
   }
   const { platform, s3 } = withRoutes();
-  s3.objects[`${BUCKET}/registry/${APP}.json`] = new Error("slow down");
-  assert.equal((await platform.handle(request({ path: "/_platform/v1/ping" }))).status, 404);
+  delete s3.objects[`${BUCKET}/registry/${APP}.json`];
+  const r = await platform.handle(request({ path: "/_platform/v1/ping" }));
+  assert.equal(r.status, 404);
+  assert.deepEqual(body(r), { error: "not found" });
+});
+
+test("registry read error is 503", async (t) => {
+  quietly(t);
+  const { platform, s3 } = withRoutes();
+  const key = `${BUCKET}/registry/${APP}.json`;
+  const good = s3.objects[key];
+  s3.objects[key] = Object.assign(new Error("slow down"), { name: "SlowDown", $metadata: { httpStatusCode: 503 } });
+  const r = await platform.handle(request({ path: "/_platform/v1/ping" }));
+  assert.equal(r.status, 503);
+  assert.deepEqual(body(r), { error: "platform unavailable" });
+  // The failure is not cached: the next request reads again and succeeds.
+  s3.objects[key] = good;
+  assert.equal((await platform.handle(request({ path: "/_platform/v1/ping" }))).status, 200);
 });
 
 test("disabled app is 410", async (t) => {

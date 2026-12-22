@@ -1,7 +1,9 @@
 // The platform's config (SSM /apps/config) and the app registry
 // (registry/<name>.json in the apps bucket). Both are cached for 60 s per warm
-// Lambda. A read that fails, or a value with the wrong shape, is null and is
-// never cached, so every caller fails closed and the next request tries again.
+// Lambda. A config that can't be read or has the wrong shape is null. A
+// registry entry that is missing or invalid is null; any other failed registry
+// read throws. Neither a null nor a failure is cached, so every caller fails
+// closed and the next request tries again.
 //
 // ssm.getParameter(name) -> string and s3.getObject(bucket, key) -> Buffer are
 // the small adapters handler.mjs builds over the AWS SDK; both throw on failure.
@@ -35,11 +37,12 @@ async function cached(client, key, clock, read) {
   const now = clock.now();
   const hit = cache.get(key);
   if (hit && now - hit.at < CACHE_SECONDS) return hit.value;
-  let value = null;
+  let value;
   try {
     value = await read();
-  } catch {
-    value = null;
+  } catch (err) {
+    cache.delete(key);
+    throw err;
   }
   if (value === null) cache.delete(key);
   else cache.set(key, { value: deepFreeze(value), at: now });
@@ -64,7 +67,11 @@ function checkConfig(c) {
 export async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
   return cached(ssm, `config:${param}`, clock, async () => {
     if (!param) return null;
-    return checkConfig(JSON.parse(await ssm.getParameter(param)));
+    try {
+      return checkConfig(JSON.parse(await ssm.getParameter(param)));
+    } catch {
+      return null;
+    }
   });
 }
 
@@ -86,14 +93,32 @@ export function appSettings(config, name) {
   };
 }
 
-/** The app's validated manifest from the registry, or null (not an app, unreadable or invalid). */
+// S3 says NoSuchKey (404) for a key that isn't there, since the role may list the bucket.
+const isMissing = (err) => err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404;
+
+/**
+ * The app's validated manifest from the registry, or null when the app has no
+ * entry (NoSuchKey) or its entry is oversize, unparseable or invalid (404).
+ * Any other read failure (throttle, outage, access denied) throws, so the
+ * caller answers 503; a failure is never cached.
+ */
 export async function loadManifest(s3, name, clock = systemClock, bucket = process.env.BUCKET) {
   if (typeof name !== "string" || !NAME_RE.test(name)) return null;
   return cached(s3, `registry:${bucket}/${name}`, clock, async () => {
     if (!bucket) return null;
-    const raw = await s3.getObject(bucket, `registry/${name}.json`);
+    let raw;
+    try {
+      raw = await s3.getObject(bucket, `registry/${name}.json`);
+    } catch (err) {
+      if (isMissing(err)) return null;
+      throw err;
+    }
     if (!Buffer.isBuffer(raw) || raw.length > MAX_MANIFEST_BYTES) return null;
-    const r = validateManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)), raw.length);
-    return r.ok ? r.manifest : null;
+    try {
+      const r = validateManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)), raw.length);
+      return r.ok ? r.manifest : null;
+    } catch {
+      return null;
+    }
   });
 }

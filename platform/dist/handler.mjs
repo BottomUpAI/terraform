@@ -192,11 +192,12 @@ async function cached(client, key, clock, read) {
   const now = clock.now();
   const hit = cache.get(key);
   if (hit && now - hit.at < CACHE_SECONDS) return hit.value;
-  let value = null;
+  let value;
   try {
     value = await read();
-  } catch {
-    value = null;
+  } catch (err) {
+    cache.delete(key);
+    throw err;
   }
   if (value === null) cache.delete(key);
   else cache.set(key, { value: deepFreeze(value), at: now });
@@ -218,7 +219,11 @@ function checkConfig(c) {
 async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
   return cached(ssm, `config:${param}`, clock, async () => {
     if (!param) return null;
-    return checkConfig(JSON.parse(await ssm.getParameter(param)));
+    try {
+      return checkConfig(JSON.parse(await ssm.getParameter(param)));
+    } catch {
+      return null;
+    }
   });
 }
 var capOf = (caps, key, ceiling) => {
@@ -236,14 +241,25 @@ function appSettings(config, name) {
     }
   };
 }
+var isMissing = (err) => err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404;
 async function loadManifest(s3, name, clock = systemClock, bucket = process.env.BUCKET) {
   if (typeof name !== "string" || !NAME_RE.test(name)) return null;
   return cached(s3, `registry:${bucket}/${name}`, clock, async () => {
     if (!bucket) return null;
-    const raw = await s3.getObject(bucket, `registry/${name}.json`);
+    let raw;
+    try {
+      raw = await s3.getObject(bucket, `registry/${name}.json`);
+    } catch (err) {
+      if (isMissing(err)) return null;
+      throw err;
+    }
     if (!Buffer.isBuffer(raw) || raw.length > MAX_MANIFEST_BYTES) return null;
-    const r = validateManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)), raw.length);
-    return r.ok ? r.manifest : null;
+    try {
+      const r = validateManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)), raw.length);
+      return r.ok ? r.manifest : null;
+    } catch {
+      return null;
+    }
   });
 }
 
@@ -406,7 +422,12 @@ function createPlatform(deps) {
     if (!config.platform_enabled) return failure(503, "closed");
     const app = req.headers["x-akmon-app"];
     if (typeof app !== "string" || !NAME_RE.test(app)) return failure(404, "not found");
-    const manifest = await loadManifest(s3, app, clock, env.BUCKET);
+    let manifest;
+    try {
+      manifest = await loadManifest(s3, app, clock, env.BUCKET);
+    } catch {
+      return failure(503, "platform unavailable");
+    }
     if (!manifest) return failure(404, "not found");
     entry.app = app;
     const settings = appSettings(config, app);

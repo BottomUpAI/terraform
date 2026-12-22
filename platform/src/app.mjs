@@ -120,7 +120,12 @@ export function createPlatform(deps) {
 
     const app = req.headers["x-akmon-app"];
     if (typeof app !== "string" || !NAME_RE.test(app)) return failure(404, "not found");
-    const manifest = await loadManifest(s3, app, clock, env.BUCKET);
+    let manifest;
+    try {
+      manifest = await loadManifest(s3, app, clock, env.BUCKET);
+    } catch {
+      return failure(503, "platform unavailable");
+    }
     if (!manifest) return failure(404, "not found");
     entry.app = app;
 
