@@ -19,6 +19,7 @@ export const REASONS = new Set([
   "appview_failed", // a public AppView read failed
   "appview_malformed", // an AppView answer wasn't the expected shape
   "relationships_failed", // a public getRelationships read (blocks) failed
+  "closeness_unavailable", // the player's own records couldn't all be read; the moot list kept the follows order, or what was read
   "store_failed", // a table or bucket write failed
   "revoke_failed", // signing the token out failed (best effort)
   "internal",

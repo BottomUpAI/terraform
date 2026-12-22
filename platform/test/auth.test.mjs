@@ -1,6 +1,6 @@
 // Login: the per-app confidential client's documents, the signing key, the
 // DID allowlist, the pre-login cookie, the one-time public block read, the
-// session cookie, the reason codes, /me and logout. OAuth, handle resolution and Bluesky are fakes; nothing here touches
+// closest-first order, the session cookie, the reason codes, /me and logout. OAuth, handle resolution and Bluesky are fakes; nothing here touches
 // the network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -10,9 +10,9 @@ import { playerPk, sessionPk } from "../src/app.mjs";
 import { CALLBACK_DEADLINE_MS, LOGIN_COOKIE, SCOPE, atprotoOAuth, authorizeReason, boundFetch, callbackReason, clientMetadata } from "../src/auth.mjs";
 import { memoryDb } from "../src/db.mjs";
 import { sessionStore, stateStore } from "../src/oauth-stores.mjs";
-import { MOOTS_SK } from "../src/bsky.mjs";
+import { MOOTS_SK, mootRef } from "../src/bsky.mjs";
 import { getOrCreateKey } from "../src/keys.mjs";
-import { APP, DID_A, DID_B, DOMAIN, ENV, SAME_SITE, fakeSsm, fixedClock, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
+import { APP, DID_A, DID_B, DOMAIN, ENV, PDS, SAME_SITE, didDoc, fakeRepos, fakeSsm, fixedClock, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
 
 const ORIGIN = `https://${APP}.${DOMAIN}`;
 const REF_SECRET = "test-ref-secret-0123456789";
@@ -136,8 +136,8 @@ function fakeOAuth({ did = DID_A } = {}) {
 }
 
 // A platform where night-shift has DID_A and DID_B invited, with fakes for all of Bluesky.
-function authPlatform({ config, manifest, oauth = fakeOAuth(), handles = fakeHandles(), appView = fakeAppView() } = {}) {
-  const p = testPlatform({ config, manifest, oauth, handles, bsky: appView });
+function authPlatform({ config, manifest, oauth = fakeOAuth(), handles = fakeHandles(), appView = fakeAppView(), repos = null } = {}) {
+  const p = testPlatform({ config, manifest, oauth, handles, bsky: appView, repos });
   p.ssm.params[ENV.REF_SECRET_PARAM] = REF_SECRET;
   return { ...p, oauth, handles };
 }
@@ -827,6 +827,240 @@ test("every callback answer clears the pre-login cookie", async (t) => {
   const err = await s.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(ok).value } }));
   assert.equal(err.status, 500);
   assert.ok(clearsLogin(err));
+});
+
+// --- Closest first -------------------------------------------------------------------
+
+const DAY = 86400;
+// A like of one of `did`'s posts, `days` before the fixed clock's now.
+const likeOf = (did, days = 1) => ({ $type: "app.bsky.feed.like", subject: { uri: `at://${did}/app.bsky.feed.post/3k`, cid: "bafy" }, createdAt: new Date((fixedClock().now() - days * DAY) * 1000).toISOString() });
+const likes = (did, n) => Array.from({ length: n }, () => likeOf(did));
+// The closeness reads' fallback lines.
+const fallbacks = (lines) => lines.filter((l) => l.reason === "closeness_unavailable");
+
+test("the moot list comes closest first, picked after blocks and hides", async (t) => {
+  const lines = logLines(t);
+  const follows = Array.from({ length: 60 }, (_, i) => fakeDid(i + 1));
+  // The closest are past the first 50 in follows order: 58 most, then 57, 56, 55.
+  // 59 is blocked and 60 hidden; both are close, and both stay out.
+  const records = {
+    "app.bsky.feed.like": [...likes(fakeDid(55), 1), ...likes(fakeDid(56), 2), ...likes(fakeDid(57), 3), ...likes(fakeDid(59), 9), ...likes(fakeDid(60), 9)],
+    // Two posts that mention 58: 3 each.
+    "app.bsky.feed.post": [1, 2].map(() => ({ $type: "app.bsky.feed.post", text: "hi", createdAt: likeOf(DID_A).createdAt, facets: [{ features: [{ $type: "app.bsky.richtext.facet#mention", did: fakeDid(58) }] }] })),
+  };
+  const repos = fakeRepos({ records });
+  const appView = fakeAppView({ follows, followers: follows, rels: { [fakeDid(59)]: { blocking: BLOCK } } });
+  const p = authPlatform({ appView, repos });
+  const pk = playerPk(APP, DID_A);
+  await p.db.put({ pk, sk: `hidden#${mootRef(REF_SECRET, APP, fakeDid(60))}`, hidden_at: 1 });
+  const sha16 = (d) => createHash("sha256").update(d).digest("hex").slice(0, 16);
+  // Mutuals the 50 leave out keep what they have.
+  for (const n of [1, 50, 54]) await p.db.put({ pk, sk: `motif#${sha16(fakeDid(n))}`, motifs: "x" });
+  const cb = await loginAndCallback(p);
+  assert.equal(cb.status, 302);
+  const item = await p.db.get(pk, MOOTS_SK);
+  const want = [58, 57, 56, 55, ...Array.from({ length: 46 }, (_, i) => i + 1)].map(fakeDid);
+  assert.deepEqual(item.moots.map((m) => m.did), want);
+  for (const n of [1, 50, 54]) assert.ok(await p.db.get(pk, `motif#${sha16(fakeDid(n))}`), `${n} keeps its motif`);
+  // The page sees the same order, and nothing of the scores.
+  const got = await p.platform.handle(request({ path: "/_platform/v1/bsky/moots", cookies: { "__Host-akmon_session": sessionCookie(cb) } }));
+  assert.equal(got.status, 200);
+  assert.deepEqual(body(got).map((m) => m.handle), want.map((d) => view(d).handle));
+  assert.ok(body(got).every((m) => Object.keys(m).join() === "ref,handle,display_name"));
+  assert.ok(item.moots.every((m) => Object.keys(m).join() === "ref,did,handle,display_name,avatar"));
+  assert.deepEqual(Object.keys(item).sort(), ["expires_at", "moots", "pk", "sk"]);
+  // Nothing in the partition or the logs says how close anyone is.
+  const stored = JSON.stringify(await p.db.query(pk));
+  for (const word of ["score", "closeness", "app.bsky.feed"]) assert.ok(!stored.includes(word), word);
+  assert.deepEqual(fallbacks(lines), []);
+  // The reads were the player's own records, unauthenticated, under the login's deadline.
+  assert.equal(repos.calls[0].href, `https://plc.directory/${DID_A}`);
+  assert.ok(repos.calls.slice(1).every((u) => u.origin === PDS && u.searchParams.get("repo") === DID_A));
+  assert.ok(repos.signals.every((s) => s instanceof AbortSignal));
+  assert.equal(p.oauth.authCalls.length, 0);
+});
+
+test("closeness that can't be read never fails the login: one line, no names, the follows order or what was read", async (t) => {
+  const follows = [1, 2, 3, 4].map(fakeDid);
+  const listing = (u) => u.pathname === "/xrpc/com.atproto.repo.listRecords";
+  // Likes for 4 on pages 1 and 2, for 2 on page 3.
+  const paged = { "app.bsky.feed.like": [...likes(fakeDid(4), 200), ...likes(fakeDid(2), 300)] };
+  const cases = [
+    ["PLC failing", { answer: async (u) => { if (!listing(u)) throw new Error(`plc 500 for ${DID_A}`); } }, follows],
+    ["a document without a PDS", { doc: { id: DID_A, service: [] } }, follows],
+    ["an http: PDS", { doc: didDoc(DID_A, "http://pds.example.com") }, follows],
+    ["a document for another DID", { doc: didDoc(DID_B) }, follows],
+    ["listRecords failing on page 1", { records: paged, answer: async (u) => { if (listing(u)) throw new Error(`pds.example.com 502 ${DID_A}`); } }, follows],
+    ["a malformed page 3", { records: paged, answer: async (u) => (listing(u) && u.searchParams.get("cursor") === "200" ? { records: "x" } : undefined) }, [4, 1, 2, 3].map(fakeDid)],
+  ];
+  for (const [name, opts, want] of cases) {
+    const lines = logLines(t);
+    const repos = fakeRepos(opts);
+    const p = authPlatform({ appView: fakeAppView({ follows, followers: follows }), repos });
+    const cb = await loginAndCallback(p);
+    assert.equal(cb.status, 302, name);
+    assert.ok(sessionCookie(cb), name);
+    assert.deepEqual((await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots.map((m) => m.did), want, name);
+    const fb = fallbacks(lines);
+    assert.equal(fb.length, 1, name);
+    assert.deepEqual(Object.keys(fb[0]).sort(), ["app", "at", "call", "outcome", "reason"], name);
+    assert.deepEqual({ call: fb[0].call, outcome: fb[0].outcome }, { call: "closeness", outcome: "fallback" }, name);
+    const all = lines.map((l) => JSON.stringify(l)).join("\n");
+    for (const secret of [DID_A, ...follows, "player-a.test", "pds.example.com", "plc.directory", "500", "502"]) assert.ok(!all.includes(secret), `${name}: ${secret}`);
+    t.mock.restoreAll();
+  }
+});
+
+test("closeness stops at its own 15 s budget, and the login goes on", async (t) => {
+  const lines = logLines(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const follows = [1, 2, 3].map(fakeDid);
+  let reached;
+  const hanging = new Promise((r) => (reached = r));
+  const repos = fakeRepos({
+    answer: (u, signal) => {
+      if (u.pathname !== "/xrpc/com.atproto.repo.listRecords") return undefined;
+      reached();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  const p = authPlatform({ appView: fakeAppView({ follows, followers: follows }), repos });
+  const started = await login(p.platform);
+  const pending = p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(started).value } }));
+  await hanging;
+  t.mock.timers.tick(14_999);
+  assert.ok(repos.signals.slice(1).every((s) => !s.aborted), "not before 15 s");
+  t.mock.timers.tick(1);
+  const cb = await pending;
+  assert.equal(cb.status, 302);
+  assert.deepEqual((await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots.map((m) => m.did), follows);
+  assert.equal(fallbacks(lines).length, 1);
+  t.mock.timers.reset();
+});
+
+test("closeness's budget is cut to leave 10 s of the deadline, or skipped, and the login goes on", async (t) => {
+  for (const [slowMs, budgetMs] of [[36_000, 4_000], [41_000, 0]]) {
+    const lines = logLines(t);
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const follows = [1, 2, 3].map(fakeDid);
+    // The follows read takes slowMs (the AppView is slow), so little of the 50 s is left.
+    const appView = fakeAppView({ follows, followers: follows });
+    const real = appView.get;
+    let slowed;
+    const slow = new Promise((r) => (slowed = r));
+    appView.get = async (n, params) => {
+      if (n === "app.bsky.graph.getFollows") {
+        await new Promise((res) => {
+          setTimeout(res, slowMs);
+          slowed();
+        });
+      }
+      return real(n, params);
+    };
+    let reached;
+    const hanging = new Promise((r) => (reached = r));
+    const repos = fakeRepos({
+      answer: (u, signal) => {
+        if (u.pathname !== "/xrpc/com.atproto.repo.listRecords") return undefined;
+        reached();
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      },
+    });
+    const p = authPlatform({ appView, repos });
+    const started = await login(p.platform);
+    const pending = p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(started).value } }));
+    await slow;
+    t.mock.timers.tick(slowMs);
+    if (budgetMs > 0) {
+      await hanging;
+      t.mock.timers.tick(budgetMs - 1);
+      assert.ok(repos.signals.every((s) => !s.aborted), `${slowMs}: not before ${budgetMs} ms`);
+      t.mock.timers.tick(1);
+    }
+    const cb = await pending;
+    assert.equal(cb.status, 302, String(slowMs));
+    assert.ok(sessionCookie(cb), String(slowMs));
+    assert.deepEqual((await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots.map((m) => m.did), follows, String(slowMs));
+    assert.equal(fallbacks(lines).length, 1, String(slowMs));
+    if (budgetMs === 0) assert.equal(repos.calls.length, 0, "no time left: nothing read");
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+  }
+});
+
+test("past the login's deadline during closeness, the login fails as before", async (t) => {
+  const lines = logLines(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const follows = [1, 2].map(fakeDid);
+  let reached;
+  const hanging = new Promise((r) => (reached = r));
+  const repos = fakeRepos({
+    answer: (u, signal) => {
+      if (u.pathname !== "/xrpc/com.atproto.repo.listRecords") return undefined;
+      reached();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  const oauth = fakeOAuth();
+  const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }), repos });
+  // The OAuth callback takes 40 s, so the deadline comes before closeness's own 15 s.
+  let slowed;
+  const slow = new Promise((r) => (slowed = r));
+  const client = p.oauth.client.bind(p.oauth);
+  p.oauth.client = (o) => {
+    const c = client(o);
+    const cb = c.callback;
+    c.callback = async (params) => {
+      const r = await cb(params);
+      await new Promise((res) => {
+        setTimeout(res, 40_000);
+        slowed();
+      });
+      return r;
+    };
+    return c;
+  };
+  const started = await login(p.platform);
+  const pending = p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(started).value } }));
+  await slow;
+  t.mock.timers.tick(40_000);
+  await hanging;
+  t.mock.timers.tick(CALLBACK_DEADLINE_MS - 40_000);
+  const cb = await pending;
+  assert.equal(cb.status, 503);
+  assert.equal(sessionCookie(cb), null);
+  assert.equal(await p.db.get(playerPk(APP, DID_A), MOOTS_SK), null);
+  assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, "deadline");
+  assert.deepEqual(fallbacks(lines), []);
+  assert.equal(oauth.signOuts, 1);
+  t.mock.timers.reset();
+});
+
+test("a failed block read stops closeness, and logs no fallback", async (t) => {
+  const lines = logLines(t);
+  const follows = [1, 2].map(fakeDid);
+  const appView = fakeAppView({ follows, followers: follows });
+  const real = appView.get;
+  let release;
+  const gate = new Promise((r) => (release = r));
+  appView.get = async (n, params) => {
+    if (n !== "app.bsky.graph.getRelationships") return real(n, params);
+    await gate;
+    throw new Error("appview 500");
+  };
+  const repos = fakeRepos({
+    answer: (u, signal) => {
+      if (u.pathname !== "/xrpc/com.atproto.repo.listRecords") return undefined;
+      release();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  const p = authPlatform({ appView, repos });
+  const cb = await loginAndCallback(p);
+  assert.equal(cb.status, 503);
+  assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, "relationships_failed");
+  assert.ok(repos.signals.length > 1 && repos.signals.every((s) => s.aborted), "its reads were cut off");
+  assert.deepEqual(fallbacks(lines), []);
 });
 
 // --- Reason codes --------------------------------------------------------------------

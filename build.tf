@@ -181,6 +181,14 @@ resource "aws_cloudfront_response_headers_policy" "build" {
       value    = "noindex, nofollow"
       override = true
     }
+
+    # Browsers check with the CDN on every load, so a link to a new version
+    # never opens an old copy. Revalidation is cheap: S3 answers with an ETag.
+    items {
+      header   = "Cache-Control"
+      value    = "no-cache"
+      override = false
+    }
   }
 }
 
