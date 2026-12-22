@@ -34109,11 +34109,11 @@ async function read2({ db, clock }, pk, win, key) {
     if (!id || typeof it.value !== "string") continue;
     const item = { ...it, ...id };
     all.push(item);
-    if (id.version > win.version) {
+    if (id.version > win.version || id.version < win.since) {
       if (!(typeof it.expires_at === "number" && it.expires_at <= now2 + HIDDEN_SECONDS)) {
         await db.addWithCaps([{ pk, sk: it.sk, set: { expires_at: now2 + HIDDEN_SECONDS }, exists: true }]);
       }
-    } else if (id.version >= win.since) {
+    } else {
       const best = visible.get(id.key);
       if (!best || id.version > best.version) visible.set(id.key, item);
     }
@@ -34189,10 +34189,8 @@ async function putOne(req, deps, win) {
 }
 async function deleteOne(req, deps, win) {
   const pk = req.player.pk;
-  const { all } = await read2(deps, pk, win, req.params.key);
-  for (const it of all) {
-    if (it.key === req.params.key && it.version >= win.since && it.version <= win.version) await deps.db.delete(pk, it.sk);
-  }
+  const item = (await read2(deps, pk, win, req.params.key)).visible.get(req.params.key);
+  if (item) await deps.db.delete(pk, item.sk);
   return { status: 204 };
 }
 function registerStore(platform) {

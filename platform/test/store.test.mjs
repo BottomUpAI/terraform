@@ -148,10 +148,22 @@ test("reset hides older versions", async (t) => {
   p.publish(manifest({ store_version: 2, store_since: 2, store_change: "reset" }));
   assert.equal((await p.call("GET", "store/save")).status, 404);
   assert.deepEqual(body(await p.call("GET", "store")), {});
-  // Hidden, not deleted.
-  assert.notEqual(await p.db.get(p.pk, "store#save#v0001"), null);
+  // Hidden, not deleted, and kept only 30 days from the read that saw it.
+  const hidden = await p.db.get(p.pk, "store#save#v0001");
+  assert.notEqual(hidden, null);
+  assert.ok(hidden.expires_at <= p.clock.now() + 30 * DAY);
   assert.equal((await p.call("PUT", "store/save", { b: "v2 value" })).status, 200);
   assert.equal(body(await p.call("GET", "store/save")), "v2 value");
+  // A later read never raises it.
+  const lowered = (await p.db.get(p.pk, "store#save#v0001")).expires_at;
+  p.clock.advance(DAY);
+  assert.equal((await p.call("GET", "store")).status, 200);
+  assert.equal((await p.db.get(p.pk, "store#save#v0001")).expires_at, lowered);
+  // Rolled back to since 1 within 30 days: the v1 value is visible again, for 90 days.
+  p.clock.advance(10 * DAY);
+  p.publish(manifest());
+  assert.equal(body(await p.call("GET", "store/save")), "v1 value");
+  assert.equal((await p.db.get(p.pk, "store#save#v0001")).expires_at, p.clock.now() + 90 * DAY);
 });
 
 test("migrate keeps older versions readable", async (t) => {
@@ -165,9 +177,13 @@ test("migrate keeps older versions readable", async (t) => {
   assert.deepEqual((await p.db.get(p.pk, "store#save#v0001")).value, JSON.stringify({ old: true }));
   assert.deepEqual(body(await p.call("GET", "store/save")), { shape: 2 });
   assert.deepEqual(body(await p.call("GET", "store")), { save: { shape: 2 } });
-  // DELETE takes the key away at every visible version, so the old one does not come back.
+  // DELETE removes the visible version only: the v1 value shows through, and a second DELETE removes it.
+  assert.equal((await p.call("DELETE", "store/save")).status, 204);
+  assert.equal(await p.db.get(p.pk, "store#save#v0002"), null);
+  assert.deepEqual(body(await p.call("GET", "store/save")), { old: true });
   assert.equal((await p.call("DELETE", "store/save")).status, 204);
   assert.equal((await p.call("GET", "store/save")).status, 404);
+  assert.equal(await p.db.get(p.pk, "store#save#v0001"), null);
 });
 
 test("rollback across a bump hides newer values for 30 days", async (t) => {

@@ -12,13 +12,13 @@
 // NNNN the store_version that wrote it, zero-padded. Keys are KEY_RE.
 //
 // Visible: the highest version v with store_since <= v <= store_version (the
-// manifest's). A PUT writes at store_version. A DELETE removes every visible
-// version of the key, so an older one never shows through. A version below
-// store_since (a `reset`) stays hidden until it expires; a version above
-// store_version (a rollback across a bump) is hidden too, and any read that
-// sees one lowers its expiry to 30 days from then, so rolling forward within
-// 30 days brings it back. A visible value read or written lives 90 days more
-// (refreshed at most once a day).
+// manifest's). A PUT writes at store_version. A DELETE removes the visible
+// version only, so under `migrate` an older value in the window shows through
+// again. A version outside the window is hidden: below store_since (a `reset`)
+// or above store_version (a rollback across a bump). Any read that sees a
+// hidden one lowers its expiry to 30 days from then (never raises it), so
+// moving the window back within 30 days brings it back. A visible value read
+// or written lives 90 days more (refreshed at most once a day).
 //
 // Limits: KEY_RE (400), 64 KB a value (413), 200 keys and 1 MB per player per
 // app (413), counted from the player's store# items on every PUT, at every
@@ -59,7 +59,7 @@ function windowOf(manifest) {
 
 /**
  * The player's store items (all of them, or one key's), each with its key and
- * version. Items above the window have their expiry lowered to 30 days; the
+ * version. Items outside the window have their expiry lowered to 30 days; the
  * visible ones are returned as a Map key -> item.
  */
 async function read({ db, clock }, pk, win, key) {
@@ -72,11 +72,11 @@ async function read({ db, clock }, pk, win, key) {
     if (!id || typeof it.value !== "string") continue;
     const item = { ...it, ...id };
     all.push(item);
-    if (id.version > win.version) {
+    if (id.version > win.version || id.version < win.since) {
       if (!(typeof it.expires_at === "number" && it.expires_at <= now + HIDDEN_SECONDS)) {
         await db.addWithCaps([{ pk, sk: it.sk, set: { expires_at: now + HIDDEN_SECONDS }, exists: true }]);
       }
-    } else if (id.version >= win.since) {
+    } else {
       const best = visible.get(id.key);
       if (!best || id.version > best.version) visible.set(id.key, item);
     }
@@ -165,10 +165,8 @@ async function putOne(req, deps, win) {
 
 async function deleteOne(req, deps, win) {
   const pk = req.player.pk;
-  const { all } = await read(deps, pk, win, req.params.key);
-  for (const it of all) {
-    if (it.key === req.params.key && it.version >= win.since && it.version <= win.version) await deps.db.delete(pk, it.sk);
-  }
+  const item = (await read(deps, pk, win, req.params.key)).visible.get(req.params.key);
+  if (item) await deps.db.delete(pk, item.sk);
   return { status: 204 };
 }
 
