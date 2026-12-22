@@ -250,7 +250,7 @@ test("creatures of dropped moots are deleted at login", async () => {
   }
   // Something not tied to a moot stays.
   await db.put({ pk, sk: "gen#room#tmplhash#-#p16p16p16p16p16p", text: "room" });
-  await db.put({ pk, sk: "media#room", key: `${dir}/room.png` });
+  await db.put({ pk, sk: "media#room", ref: "-", key: `${dir}/room.png` });
   s3.objects[`${BUCKET}/${dir}/room.png`] = Buffer.from("png");
 
   // Next login, a day later: 2 is muted now and 3 is no longer a mutual.
@@ -277,6 +277,63 @@ test("creatures of dropped moots are deleted at login", async () => {
   const everything = JSON.stringify(await db.query(pk));
   assert.ok(!everything.includes(fakeDid(2)));
   assert.ok(!everything.includes(fakeDid(3)));
+});
+
+// What Task 9 makes for a moot, with its media object.
+async function seedCreature(db, s3, pk, m, i) {
+  const dir = `media/${APP}/${hash16(DID_A)}`;
+  await db.put({ pk, sk: `motif#${hash16(m.did)}`, motifs: "palette" });
+  await db.put({ pk, sk: `gen#creature#tmplhash#${m.ref}#p16p16p16p16p16p`, media: `m${i}` });
+  await db.put({ pk, sk: `media#m${i}`, ref: m.ref, key: `${dir}/m${i}.png` });
+  s3.objects[`${BUCKET}/${dir}/m${i}.png`] = Buffer.from("png");
+}
+const hasCreature = async (db, s3, pk, m, i) =>
+  Boolean(
+    (await db.get(pk, `motif#${hash16(m.did)}`)) &&
+      (await db.get(pk, `gen#creature#tmplhash#${m.ref}#p16p16p16p16p16p`)) &&
+      (await db.get(pk, `media#m${i}`)) &&
+      s3.objects[`${BUCKET}/media/${APP}/${hash16(DID_A)}/m${i}.png`],
+  );
+
+test("still-mutual moots past the 50 cap keep their creatures", async () => {
+  const { deps, db, s3 } = bskyPlatform();
+  const pk = playerPk(APP, DID_A);
+  const n = Array.from({ length: 50 }, (_, i) => i + 1);
+  await refreshMoots(deps, { app: APP, did: DID_A, candidates: n.map(fakeDid), profiles: n.map((i) => profile(i)), ...lists() });
+  const moots = (await db.get(pk, MOOTS_SK)).moots;
+  for (const [i, m] of moots.entries()) await seedCreature(db, s3, pk, m, i);
+
+  // A new mutual comes first and pushes the 50th past the cap.
+  const m2 = [100, ...n];
+  const count = await refreshMoots(deps, { app: APP, did: DID_A, candidates: m2.map(fakeDid), profiles: m2.map((i) => profile(i)), ...lists() });
+  assert.equal(count, 50);
+  const listed = (await db.get(pk, MOOTS_SK)).moots;
+  assert.ok(!listed.some((m) => m.did === fakeDid(50)));
+  for (const [i, m] of moots.entries()) assert.ok(await hasCreature(db, s3, pk, m, i), `moot ${i + 1} kept`);
+});
+
+test("a moot with no profile keeps its creature; a muted one loses it", async () => {
+  const { deps, db, s3 } = bskyPlatform();
+  const pk = playerPk(APP, DID_A);
+  const n = [1, 2, 3];
+  await refreshMoots(deps, { app: APP, did: DID_A, candidates: n.map(fakeDid), profiles: n.map((i) => profile(i)), ...lists() });
+  const moots = (await db.get(pk, MOOTS_SK)).moots;
+  for (const [i, m] of moots.entries()) await seedCreature(db, s3, pk, m, i);
+
+  // 2 has no profile now (deactivated); 3 is muted (through the profile's viewer flag).
+  const count = await refreshMoots(deps, {
+    app: APP,
+    did: DID_A,
+    candidates: n.map(fakeDid),
+    profiles: [profile(1), profile(3, { viewer: { muted: true } })],
+    ...lists(),
+  });
+  assert.equal(count, 1);
+  assert.ok(await hasCreature(db, s3, pk, moots[0], 0));
+  assert.ok(await hasCreature(db, s3, pk, moots[1], 1));
+  assert.equal(await db.get(pk, `motif#${hash16(moots[2].did)}`), null);
+  assert.equal(await db.get(pk, "media#m2"), null);
+  assert.equal(s3.objects[`${BUCKET}/media/${APP}/${hash16(DID_A)}/m2.png`], undefined);
 });
 
 test("dropStale only deletes media objects under the player's own prefix", async () => {

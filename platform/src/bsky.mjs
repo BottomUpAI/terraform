@@ -137,6 +137,33 @@ export function buildMootList({ candidates, profiles, mutedDids = [], blockedByD
   return out;
 }
 
+/**
+ * Whose creatures stay at login: every mutual (each of `candidates`, or each
+ * profile without it) that is not muted, blocking or blocked by the player.
+ * Being past the 50-cap, or left out of the list for any other reason (no
+ * profile, a label, an invalid handle), does not drop creatures. Returns
+ * [{ ref, did }] for dropStale.
+ */
+export function keptMoots({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret, app) {
+  if (typeof refSecret !== "string" || refSecret === "") throw new Error("no ref secret");
+  const excluded = new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
+  const byDid = new Map();
+  for (const p of Array.isArray(profiles) ? profiles : []) {
+    if (p && typeof p.did === "string" && !byDid.has(p.did)) byDid.set(p.did, p);
+  }
+  const order = Array.isArray(candidates) ? candidates : [...byDid.keys()];
+  const out = [];
+  const seen = new Set();
+  for (const did of order) {
+    if (typeof did !== "string" || !DID_RE.test(did) || seen.has(did) || excluded.has(did)) continue;
+    seen.add(did);
+    const v = byDid.get(did)?.viewer;
+    if (v?.muted || v?.blockedBy || v?.blocking) continue;
+    out.push({ ref: mootRef(refSecret, app, did), did });
+  }
+  return out;
+}
+
 // The ref secret, read once per warm Lambda (per SSM client). A failed read is not kept.
 const refSecrets = new WeakMap();
 export async function refSecret(ssm, param) {
@@ -150,9 +177,9 @@ export async function refSecret(ssm, param) {
 }
 
 /**
- * Deletes what the player has for moots no longer in `kept` (the new list,
- * [{ ref, did }]): motif#<sha256(did)[:16]> items, gen#<recipe>#<hash>#<ref>#<p16>
- * items, and media#<id> items with a `ref`, with their S3 objects. It works
+ * Deletes what the player has for moots not in `kept` ([{ ref, did }], from
+ * keptMoots: still a mutual, not muted or blocked): motif#<sha256(did)[:16]> items, gen#<recipe>#<hash>#<ref>#<p16>
+ * items, and media#<id> items with a moot `ref` (not "-"), with their S3 objects. It works
  * from what is in the partition, not from the old list, so it holds even when
  * the old list has expired. Media objects are deleted only under the player's
  * own media/<app>/<sha256(did)[:16]>/ prefix.
@@ -172,7 +199,7 @@ export async function dropStale(db, s3, app, did, kept, bucket) {
     if (ref !== "-" && !keptRefs.has(ref)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "media#" })) {
-    if (typeof it.ref !== "string" || keptRefs.has(it.ref)) continue;
+    if (typeof it.ref !== "string" || it.ref === "-" || keptRefs.has(it.ref)) continue;
     // The object first, so a failure leaves the item to find again next login.
     if (typeof it.key === "string" && it.key.startsWith(mediaDir) && !it.key.includes("..")) {
       if (!bucket) throw new Error("no bucket");
@@ -183,15 +210,16 @@ export async function dropStale(db, s3, app, did, kept, bucket) {
 }
 
 /**
- * The login step: builds the moot list, drops what belonged to moots no
- * longer in it, then stores it at bsky#moots for 24 h. Returns how many moots
+ * The login step: builds the moot list, drops what belonged to moots that
+ * are no longer mutuals or are now muted or blocked (keptMoots), then stores it at bsky#moots for 24 h. Returns how many moots
  * it kept. Throws when any part fails.
  */
 export async function refreshMoots(deps, { app, did, candidates, profiles, mutedDids, blockedByDids, blockingDids }) {
   const { db, s3, ssm, clock, env } = deps;
   const secret = await refSecret(ssm, env.REF_SECRET_PARAM);
   const moots = buildMootList({ candidates, profiles, mutedDids, blockedByDids, blockingDids }, secret, app);
-  await dropStale(db, s3, app, did, moots, env.BUCKET);
+  const kept = keptMoots({ candidates, profiles, mutedDids, blockedByDids, blockingDids }, secret, app);
+  await dropStale(db, s3, app, did, kept, env.BUCKET);
   await db.put({ pk: playerPk(app, did), sk: MOOTS_SK, moots, expires_at: clock.now() + CACHE_SECONDS });
   return moots.length;
 }
