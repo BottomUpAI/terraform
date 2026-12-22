@@ -6,7 +6,8 @@
 //   3. x-akmon-app names an app with a valid registry entry   else 404
 //   4. the app is enabled                                     else 410
 //   5. a state-changing call comes from the app's own page    else 403
-//   6. an auth route has a live session for this app          else 401
+//   6. an auth route has a live session for this app, and its
+//      DID is still on the app's allowlist                     else 401
 //   7. 120 requests a minute per player; 10 logins per IP     else 429
 //
 // The function URL is reachable without CloudFront, so nothing in the request
@@ -15,7 +16,8 @@
 // be made (SSM, S3 or the Db failing) refuses the request.
 //
 // The platform's own calls are registered at the end of createPlatform
-// (bsky.mjs: GET /v1/bsky/moots and /v1/bsky/posts). Later tasks add calls with .route(method, pattern, fn, { auth, mutating })
+// (auth.mjs: the OAuth documents, login, callback, /v1/me and logout;
+// bsky.mjs: GET /v1/bsky/moots and /v1/bsky/posts). Later tasks add calls with .route(method, pattern, fn, { auth, mutating })
 // and AI job workers with .worker(name, fn). A route gets
 // fn(req, deps) with req = { method, path, query, headers, cookies, body, ip,
 // app, manifest, settings, config, player, params } (player is { did, pk,
@@ -24,6 +26,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { NAME_RE, appSettings, loadConfig, loadManifest } from "./config.mjs";
+import { registerAuth } from "./auth.mjs";
 import { registerBsky } from "./bsky.mjs";
 import { failure, respond } from "./http.mjs";
 import { log } from "./log.mjs";
@@ -100,13 +103,16 @@ export function createPlatform(deps) {
     return pathKnown ? { wrongMethod: true } : null;
   }
 
-  async function session(req, app) {
+  // A live session for this app whose DID is still on the app's allowlist.
+  async function session(req, app, settings) {
     const cookie = req.cookies?.[SESSION_COOKIE];
     if (typeof cookie !== "string" || cookie === "" || cookie.length > 512) return null;
     const s = await db.get(sessionPk(cookie), "session");
     if (!s || s.app !== app || typeof s.did !== "string" || s.did === "") return null;
     // A session without an expiry is not a session.
     if (typeof s.expires_at !== "number" || s.expires_at <= clock.now()) return null;
+    // Taking a player off the allowlist ends their sessions at once.
+    if (!settings.allowlist.has(s.did)) return null;
     return { did: s.did, pk: playerPk(app, s.did), handle: s.handle };
   }
 
@@ -146,7 +152,7 @@ export function createPlatform(deps) {
     let player = null;
     try {
       if (route?.auth) {
-        player = await session(req, app);
+        player = await session(req, app, settings);
         if (!player) return failure(401, "not signed in");
         entry.did = player.did;
         if (!(await allow(db, clock, rateKey("player", player.pk, secret), PLAYER_PER_MINUTE))) {
@@ -231,6 +237,7 @@ export function createPlatform(deps) {
   };
 
   // The platform's own calls.
+  registerAuth(platform);
   registerBsky(platform);
   return platform;
 }

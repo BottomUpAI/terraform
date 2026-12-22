@@ -45,6 +45,16 @@ export function fakeSsm(params = {}) {
       if (typeof v !== "string") throw Object.assign(new Error("parameter not found"), { name: "ParameterNotFound" });
       return v;
     },
+    // Like SSM PutParameter: with overwrite false, an existing name throws ParameterAlreadyExists.
+    puts: [],
+    async putParameter(name, value, { overwrite = false } = {}) {
+      ssm.calls++;
+      if (!overwrite && typeof ssm.params[name] === "string") {
+        throw Object.assign(new Error("parameter already exists"), { name: "ParameterAlreadyExists" });
+      }
+      ssm.params[name] = value;
+      ssm.puts.push(name);
+    },
   };
   return ssm;
 }
@@ -85,8 +95,9 @@ export function testConfig(over = {}) {
 
 // A platform on fakes: night-shift is registered, enabled and configured.
 // `create` is createPlatform from src (the default) or from the bundle.
-// `bsky` is the public AppView (a fake from the test), null by default.
-export function testPlatform({ config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform, bsky = null } = {}) {
+// `bsky` is the public AppView, `oauth` the OAuth client factory and `handles`
+// the handle resolver (fakes from the test), null by default.
+export function testPlatform({ config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform, bsky = null, oauth = null, handles = null } = {}) {
   const clock = fixedClock();
   const db = memoryDb({ clock });
   const ssm = fakeSsm({
@@ -94,7 +105,7 @@ export function testPlatform({ config = testConfig(), manifest = NIGHT_SHIFT_MAN
     [ENV.ORIGIN_SECRET_PARAM]: ORIGIN_SECRET,
   });
   const s3 = fakeS3(manifest === null ? {} : { [`${BUCKET}/registry/${APP}.json`]: manifest });
-  const deps = { db, s3, ssm, lambda: null, openai: null, bsky, oauth: null, clock, random: null, env };
+  const deps = { db, s3, ssm, lambda: null, openai: null, bsky, oauth, handles, clock, random: null, env };
   return { platform: create(deps), deps, ...deps };
 }
 

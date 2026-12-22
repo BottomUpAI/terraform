@@ -15,5 +15,9 @@
     "@aws-sdk/client-ssm": "3.1195.0",
     "@aws-sdk/lib-dynamodb": "3.1195.0",
     "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "@atproto/jwk-jose": "0.3.0",
+    "@atproto/oauth-client-node": "0.6.1"
   }
 }

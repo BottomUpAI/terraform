@@ -13,8 +13,9 @@ import { randomBytes } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { DeleteObjectCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
+import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { createPlatform } from "./app.mjs";
+import { atprotoHandles, atprotoOAuth } from "./auth.mjs";
 import { publicAppView } from "./bsky.mjs";
 import { dynamoDb } from "./db.mjs";
 import { fromUrlEvent, toUrlResult } from "./http.mjs";
@@ -36,6 +37,11 @@ function awsDeps(env) {
         if (typeof value !== "string") throw new Error("parameter has no value");
         return value;
       },
+      // Only for the apps' signing keys (keys.mjs); the role can write /apps/keys/* and nothing else.
+      // Without overwrite, an existing name throws ParameterAlreadyExists.
+      async putParameter(name, value, { overwrite = false } = {}) {
+        await ssmClient.send(new PutParameterCommand({ Name: name, Value: value, Type: "SecureString", Overwrite: overwrite }));
+      },
     },
     s3: {
       async getObject(bucket, key) {
@@ -48,10 +54,12 @@ function awsDeps(env) {
     },
     // The public Bluesky AppView, no token (bsky.mjs).
     bsky: publicAppView(),
-    // Added by the tasks that use them (AI jobs, OpenAI, OAuth).
+    // Bluesky login (auth.mjs): the per-app OAuth client and handle resolution.
+    oauth: atprotoOAuth(),
+    handles: atprotoHandles(),
+    // Added by the tasks that use them (AI jobs, OpenAI).
     lambda: null,
     openai: null,
-    oauth: null,
     clock: systemClock,
     random: (n) => randomBytes(n),
     env,

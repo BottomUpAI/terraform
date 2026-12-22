@@ -16,20 +16,23 @@ import {
   fakeS3,
   fakeSsm,
   fixedClock,
-  request,
+  request as baseRequest,
   signIn,
   testConfig,
   testPlatform,
 } from "./fakes.mjs";
 
 const body = (res) => JSON.parse(res.body);
+// The platform's own /v1/me answers more than these tests need, so they use a test route.
+const WHOAMI = "/_platform/v1/whoami";
+const request = (o = {}) => baseRequest({ path: WHOAMI, ...o });
 const quietly = (t) => t.mock.method(console, "log", () => {});
 
 // A platform with one open route, one auth route, and one mutating auth route.
 function withRoutes(opts) {
   const p = testPlatform(opts);
   p.platform.route("GET", "/_platform/v1/ping", async (req) => ({ status: 200, body: { app: req.app } }), { auth: false });
-  p.platform.route("GET", "/_platform/v1/me", async (req) => ({ status: 200, body: { did: req.player.did } }), { auth: true });
+  p.platform.route("GET", WHOAMI, async (req) => ({ status: 200, body: { did: req.player.did } }), { auth: true });
   p.platform.route("POST", "/_platform/v1/store/:key", async (req) => ({ status: 200, body: { key: req.params.key } }), {
     auth: true,
     mutating: true,
@@ -228,23 +231,20 @@ test("121st request in a minute is 429", async (t) => {
 test("11th login from one IP in a minute is 429", async (t) => {
   quietly(t);
   const login = "/_platform/v1/auth/login";
-  // The limit sits on the path, so it holds before and after a login route is registered.
-  for (const registered of [false, true]) {
-    const { platform, db, clock } = withRoutes();
-    if (registered) platform.route("GET", login, async () => ({ status: 302, headers: { location: "https://bsky.example/" } }), { auth: false });
-    clock.set(1_800_000_000 - (1_800_000_000 % 60));
-    for (let i = 0; i < 10; i++) {
-      const r = await platform.handle(request({ path: login, ip: "2001:db8::7" }));
-      assert.equal(r.status, registered ? 302 : 404, `login ${i + 1}`);
-    }
-    assert.equal((await platform.handle(request({ path: login, ip: "2001:db8::7" }))).status, 429);
-    assert.equal((await platform.handle(request({ path: login, ip: "198.51.100.4" }))).status, registered ? 302 : 404, "another IP");
-    // Raw IPs are never stored: the counter's key is a keyed hash of the IP.
-    const items = (await Promise.all(["2001:db8::7", "198.51.100.4"].map((ip) => db.query(rateKey("ip", ip, ORIGIN_SECRET))))).flat();
-    assert.ok(items.length > 0, "the limiter stored counters");
-    const dump = JSON.stringify(items);
-    assert.ok(!dump.includes("2001:db8") && !dump.includes("198.51.100.4"));
+  // The limit sits on the path, before the route (auth.mjs) runs, whatever it answers.
+  const { platform, db, clock } = withRoutes();
+  clock.set(1_800_000_000 - (1_800_000_000 % 60));
+  for (let i = 0; i < 10; i++) {
+    const r = await platform.handle(request({ path: login, ip: "2001:db8::7" }));
+    assert.notEqual(r.status, 429, `login ${i + 1}`);
   }
+  assert.equal((await platform.handle(request({ path: login, ip: "2001:db8::7" }))).status, 429);
+  assert.notEqual((await platform.handle(request({ path: login, ip: "198.51.100.4" }))).status, 429, "another IP");
+  // Raw IPs are never stored: the counter's key is a keyed hash of the IP.
+  const items = (await Promise.all(["2001:db8::7", "198.51.100.4"].map((ip) => db.query(rateKey("ip", ip, ORIGIN_SECRET))))).flat();
+  assert.ok(items.length > 0, "the limiter stored counters");
+  const dump = JSON.stringify(items);
+  assert.ok(!dump.includes("2001:db8") && !dump.includes("198.51.100.4"));
 });
 
 test("a limiter that can't count refuses", async (t) => {
@@ -280,7 +280,7 @@ test("each request is logged with only the whitelisted fields", async (t) => {
   assert.deepEqual(Object.keys(line).sort(), ["app", "at", "call", "did", "ms", "status"]);
   assert.equal(line.app, APP);
   assert.equal(line.did, DID_A);
-  assert.equal(line.call, "GET /_platform/v1/me");
+  assert.equal(line.call, `GET ${WHOAMI}`);
   assert.equal(line.status, 200);
 });
 
