@@ -5,7 +5,7 @@
 # The zone (bitterbridge.net) was created by the registrar in this account and
 # is read here, not managed. Change build_zone/build_domain to move builds.
 #
-# Nathan DMs akmon a request; a builder on lefford makes a static site with
+# Nathan DMs akmon a request; a builder at home makes a static site with
 # Claude Code and pushes it to BottomUpAI/builds, one folder per build. That
 # repo's workflow copies <name>/site/ to this bucket under <name>/, and a
 # viewer-request function serves it at <name>.build.bitterbridge.net
