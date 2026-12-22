@@ -81,9 +81,10 @@ function bskyPlatform({ appView = fakeAppView(), refSecret = REF_SECRET } = {}) 
 test("moots are mutuals only", async () => {
   const follows = [1, 2, 3, 4, 5].map(fakeDid);
   const followers = [5, 3, 9, 1].map(fakeDid);
-  const ids = await candidateMoots(fakeAppView({ follows, followers }), DID_A);
+  const { ids, truncated } = await candidateMoots(fakeAppView({ follows, followers }), DID_A);
   // The intersection, in the player's follows order.
   assert.deepEqual(ids, [1, 3, 5].map(fakeDid));
+  assert.equal(truncated, false);
 
   // A profile that came back for someone not in the candidates is not a moot.
   const list = buildMootList(
@@ -154,12 +155,53 @@ test("at most 50", () => {
 test("big follow lists are bounded", async () => {
   const many = Array.from({ length: 5000 }, (_, i) => fakeDid(i + 1));
   const appView = fakeAppView({ follows: many, followers: many });
-  const ids = await candidateMoots(appView, DID_A);
+  const { ids, truncated } = await candidateMoots(appView, DID_A);
   const count = (nsid) => appView.calls.filter((c) => c.nsid === nsid).length;
   assert.ok(count("app.bsky.graph.getFollows") <= 20);
   assert.ok(count("app.bsky.graph.getFollowers") <= 20);
   assert.ok(appView.calls.every((c) => c.params.limit === 100));
   assert.equal(ids.length, 2000);
+  // Page 20 still had a cursor: the lists were cut, and that is said.
+  assert.equal(truncated, true);
+  // Exactly 2,000 is read in full and is not cut.
+  const exact = Array.from({ length: 2000 }, (_, i) => fakeDid(i + 1));
+  assert.equal((await candidateMoots(fakeAppView({ follows: exact, followers: exact }), DID_A)).truncated, false);
+  // Either list cut is enough.
+  assert.equal((await candidateMoots(fakeAppView({ follows: exact, followers: many }), DID_A)).truncated, true);
+});
+
+test("a malformed follows or followers answer is an error, never an empty list", async () => {
+  const follows = [1, 2].map(fakeDid);
+  const bad = [
+    {},
+    { follows: "nope" },
+    { follows: null },
+    { follows: [{ handle: "no-did.test" }] },
+    { follows: [null] },
+    { follows: [{ did: fakeDid(1) }], cursor: 5 },
+    null,
+  ];
+  for (const nsid of ["app.bsky.graph.getFollows", "app.bsky.graph.getFollowers"]) {
+    const key = nsid === "app.bsky.graph.getFollows" ? "follows" : "followers";
+    for (const answer of bad) {
+      const appView = fakeAppView({ follows, followers: follows });
+      const real = appView.get;
+      appView.get = async (n, params) => {
+        if (n !== nsid) return real(n, params);
+        if (answer === null) return null;
+        const shaped = { ...answer };
+        if ("follows" in shaped && key === "followers") {
+          shaped.followers = shaped.follows;
+          delete shaped.follows;
+        }
+        return shaped;
+      };
+      await assert.rejects(candidateMoots(appView, DID_A), (err) => err.reason === "appview_malformed", `${nsid} ${JSON.stringify(answer)}`);
+    }
+  }
+  // A failed read is an error too, with its own code.
+  const down = { async get() { throw new Error("appview 500"); } };
+  await assert.rejects(candidateMoots(down, DID_A), (err) => err.reason === "appview_failed");
 });
 
 test("ref is stable per app and differs across apps", () => {
@@ -295,6 +337,35 @@ const hasCreature = async (db, s3, pk, m, i) =>
       s3.objects[`${BUCKET}/media/${APP}/${hash16(DID_A)}/m${i}.png`],
   );
 
+test("a truncated list keeps absent moots' creatures and still drops muted or blocked ones", async () => {
+  const { deps, db, s3 } = bskyPlatform();
+  const pk = playerPk(APP, DID_A);
+  const n = [1, 2, 3, 4, 5, 6];
+  await refreshMoots(deps, { app: APP, did: DID_A, candidates: n.map(fakeDid), profiles: n.map((i) => profile(i)), ...lists() });
+  const moots = (await db.get(pk, MOOTS_SK)).moots;
+  for (const [i, m] of moots.entries()) await seedCreature(db, s3, pk, m, i);
+
+  // The next login's lists were cut at the page bound: 3 and 4 fell out of the
+  // window, 2 is muted in the player's own view, 5 blocks the player, 6 is
+  // blocked through the lists the callback passes.
+  await refreshMoots(deps, {
+    app: APP,
+    did: DID_A,
+    candidates: [1, 2, 5, 6].map(fakeDid),
+    truncated: true,
+    profiles: [profile(1, { viewer: { muted: false, blockedBy: false } }), profile(2, { viewer: { muted: true, blockedBy: false } }), profile(5, { viewer: { muted: false, blockedBy: true } }), profile(6)],
+    ...lists({ blockingDids: [fakeDid(6)] }),
+  });
+  const kept = [];
+  for (const [i, m] of moots.entries()) if (await hasCreature(db, s3, pk, m, i)) kept.push(i + 1);
+  assert.deepEqual(kept, [1, 3, 4]);
+  // The same login with whole lists drops the absent ones too.
+  await refreshMoots(deps, { app: APP, did: DID_A, candidates: [1].map(fakeDid), profiles: [profile(1)], ...lists() });
+  const after = [];
+  for (const [i, m] of moots.entries()) if (await hasCreature(db, s3, pk, m, i)) after.push(i + 1);
+  assert.deepEqual(after, [1]);
+});
+
 test("still-mutual moots past the 50 cap keep their creatures", async () => {
   const { deps, db, s3 } = bskyPlatform();
   const pk = playerPk(APP, DID_A);
@@ -421,6 +492,26 @@ test("posts: an AppView failure is 502 and nothing is cached", async (t) => {
   const r = await platform.handle(request({ path: "/_platform/v1/bsky/posts", cookies }));
   assert.equal(r.status, 502);
   assert.equal(await db.get(playerPk(APP, DID_A), POSTS_SK), null);
+});
+
+test("posts: a malformed 200 is 502 and nothing is cached", async (t) => {
+  quietly(t);
+  for (const answer of [{}, { feed: "x" }, { feed: null }, { feed: [null] }, { feed: [{ reason: {} }] }, { feed: [feedItem(1)], cursor: 3 }, null, "text"]) {
+    const appView = { calls: [], async get() { return answer; } };
+    const { platform, db, clock } = bskyPlatform({ appView });
+    const cookies = await signIn(db, clock);
+    const r = await platform.handle(request({ path: "/_platform/v1/bsky/posts", cookies }));
+    assert.equal(r.status, 502, JSON.stringify(answer));
+    assert.equal(await db.get(playerPk(APP, DID_A), POSTS_SK), null, JSON.stringify(answer));
+  }
+  // An empty feed that is well formed is an empty list, and is cached.
+  const empty = { calls: [], async get() { return { feed: [] }; } };
+  const { platform, db, clock } = bskyPlatform({ appView: empty });
+  const cookies = await signIn(db, clock);
+  const r = await platform.handle(request({ path: "/_platform/v1/bsky/posts", cookies }));
+  assert.equal(r.status, 200);
+  assert.deepEqual(body(r), []);
+  assert.deepEqual((await db.get(playerPk(APP, DID_A), POSTS_SK)).posts, []);
 });
 
 test("limit is clamped to 50", async (t) => {

@@ -191,6 +191,8 @@ export function createPlatform(deps) {
       entry.outcome = "error";
       return failure(500, "internal error");
     }
+    // A route may say why it failed, as a code from log.mjs's REASONS (never sent to the page).
+    if (typeof out.reason === "string") entry.reason = out.reason;
     return respond(out);
   }
 
@@ -226,6 +228,7 @@ export function createPlatform(deps) {
         status: res.status,
         ms: Math.round(performance.now() - started),
         outcome: entry.outcome,
+        reason: entry.reason,
       });
       return res;
     },

@@ -19783,7 +19783,7 @@ import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 
 // src/app.mjs
-import { createHash as createHash7, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { createHash as createHash8, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
 
 // src/manifest.mjs
@@ -20169,35 +20169,48 @@ function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeoutMs = A
     }
   };
 }
+var malformed = (what) => Object.assign(new Error(`${what} answer malformed`), { reason: "appview_malformed" });
+var failed = (err) => err?.reason ? err : Object.assign(new Error("AppView failed"), { reason: "appview_failed", cause: err });
+var isObject3 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 async function allPages(bsky, nsid, key, actor) {
-  const out = [];
+  const dids = [];
   let cursor;
   for (let i = 0; i < MAX_PAGES; i++) {
-    const r = await bsky.get(nsid, { actor, limit: PAGE, ...cursor ? { cursor } : {} });
-    const items = Array.isArray(r?.[key]) ? r[key] : [];
-    for (const it of items) if (typeof it?.did === "string") out.push(it.did);
-    cursor = typeof r?.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
-    if (!cursor || items.length === 0) break;
+    let r;
+    try {
+      r = await bsky.get(nsid, { actor, limit: PAGE, ...cursor ? { cursor } : {} });
+    } catch (err) {
+      throw failed(err);
+    }
+    if (!isObject3(r) || !Array.isArray(r[key])) throw malformed(nsid);
+    for (const it of r[key]) {
+      if (!isObject3(it) || typeof it.did !== "string") throw malformed(nsid);
+      dids.push(it.did);
+    }
+    if (r.cursor != null && typeof r.cursor !== "string") throw malformed(nsid);
+    cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
+    if (!cursor || r[key].length === 0) return { dids, truncated: false };
   }
-  return out;
+  return { dids, truncated: true };
 }
 async function candidateMoots(bsky, did) {
   const follows = await allPages(bsky, "app.bsky.graph.getFollows", "follows", did);
-  const followers = new Set(await allPages(bsky, "app.bsky.graph.getFollowers", "followers", did));
+  const followers = await allPages(bsky, "app.bsky.graph.getFollowers", "followers", did);
+  const back = new Set(followers.dids);
   const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (const d of follows) {
-    if (d === did || seen.has(d) || !followers.has(d)) continue;
+  const ids = [];
+  for (const d of follows.dids) {
+    if (d === did || seen.has(d) || !back.has(d)) continue;
     seen.add(d);
-    out.push(d);
+    ids.push(d);
   }
-  return out;
+  return { ids, truncated: follows.truncated || followers.truncated };
 }
 var mootRef = (refSecret2, app, did) => createHmac("sha256", refSecret2).update(`${app}|${did}`).digest("base64url").slice(0, 16);
 var text = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
-function buildMootList({ candidates, profiles, mutedDids: mutedDids2 = [], blockedByDids = [], blockingDids = [] }, refSecret2, app) {
+function buildMootList({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret2, app) {
   if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
-  const excluded = /* @__PURE__ */ new Set([...mutedDids2, ...blockedByDids, ...blockingDids]);
+  const excluded = /* @__PURE__ */ new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
   const byDid = /* @__PURE__ */ new Map();
   for (const p of Array.isArray(profiles) ? profiles : []) {
     if (p && typeof p.did === "string" && !byDid.has(p.did)) byDid.set(p.did, p);
@@ -20223,9 +20236,9 @@ function buildMootList({ candidates, profiles, mutedDids: mutedDids2 = [], block
   }
   return out;
 }
-function keptMoots({ candidates, profiles, mutedDids: mutedDids2 = [], blockedByDids = [], blockingDids = [] }, refSecret2, app) {
+function keptMoots({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret2, app) {
   if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
-  const excluded = /* @__PURE__ */ new Set([...mutedDids2, ...blockedByDids, ...blockingDids]);
+  const excluded = /* @__PURE__ */ new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
   const byDid = /* @__PURE__ */ new Map();
   for (const p of Array.isArray(profiles) ? profiles : []) {
     if (p && typeof p.did === "string" && !byDid.has(p.did)) byDid.set(p.did, p);
@@ -20252,24 +20265,47 @@ async function refSecret(ssm, param) {
   refSecrets.set(ssm, value);
   return value;
 }
-async function dropStale(db, s3, app, did, kept, bucket) {
+function excludedMoots({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret2, app) {
+  if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
+  const excluded = /* @__PURE__ */ new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
+  for (const p of Array.isArray(profiles) ? profiles : []) {
+    if (p && typeof p.did === "string" && (p.viewer?.muted || p.viewer?.blockedBy || p.viewer?.blocking)) excluded.add(p.did);
+  }
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const did of Array.isArray(candidates) ? candidates : []) {
+    if (typeof did !== "string" || !DID_RE.test(did) || seen.has(did) || !excluded.has(did)) continue;
+    seen.add(did);
+    out.push({ ref: mootRef(refSecret2, app, did), did });
+  }
+  return out;
+}
+async function dropStale(db, s3, app, did, kept2, bucket) {
+  const keptRefs = new Set(kept2.map((m) => m.ref));
+  const keptMotifs = new Set(kept2.map((m) => `motif#${sha16(m.did)}`));
+  return dropWhere(db, s3, app, did, bucket, (ref) => !keptRefs.has(ref), (sk) => !keptMotifs.has(sk));
+}
+async function dropOnly(db, s3, app, did, gone, bucket) {
+  const goneRefs = new Set(gone.map((m) => m.ref));
+  const goneMotifs = new Set(gone.map((m) => `motif#${sha16(m.did)}`));
+  return dropWhere(db, s3, app, did, bucket, (ref) => goneRefs.has(ref), (sk) => goneMotifs.has(sk));
+}
+async function dropWhere(db, s3, app, did, bucket, dropRef, dropMotif) {
   const pk = playerPk(app, did);
-  const keptRefs = new Set(kept.map((m) => m.ref));
-  const keptMotifs = new Set(kept.map((m) => `motif#${sha16(m.did)}`));
   const mediaDir2 = `media/${app}/${sha16(did)}/`;
   for (const it of await db.query(pk, { skPrefix: "motif#" })) {
-    if (!keptMotifs.has(it.sk)) await db.delete(pk, it.sk);
+    if (dropMotif(it.sk)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "gen#" })) {
     const parts = it.sk.split("#");
     const ref = parts.length >= 5 ? parts[parts.length - 2] : "-";
-    if (ref !== "-" && !keptRefs.has(ref)) await db.delete(pk, it.sk);
+    if (ref !== "-" && dropRef(ref)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "job#" })) {
-    if (typeof it.ref === "string" && it.ref !== "-" && !keptRefs.has(it.ref)) await db.delete(pk, it.sk);
+    if (typeof it.ref === "string" && it.ref !== "-" && dropRef(it.ref)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "media#" })) {
-    if (typeof it.ref !== "string" || it.ref === "-" || keptRefs.has(it.ref)) continue;
+    if (typeof it.ref !== "string" || it.ref === "-" || !dropRef(it.ref)) continue;
     if (typeof it.key === "string" && it.key.startsWith(mediaDir2) && !it.key.includes("..")) {
       if (!bucket) throw new Error("no bucket");
       await s3.deleteObject(bucket, it.key);
@@ -20277,12 +20313,13 @@ async function dropStale(db, s3, app, did, kept, bucket) {
     await db.delete(pk, it.sk);
   }
 }
-async function refreshMoots(deps, { app, did, candidates, profiles, mutedDids: mutedDids2, blockedByDids, blockingDids }) {
+async function refreshMoots(deps, { app, did, candidates, truncated = false, profiles, mutedDids, blockedByDids, blockingDids }) {
   const { db, s3, ssm, clock, env } = deps;
   const secret = await refSecret(ssm, env.REF_SECRET_PARAM);
-  const moots = buildMootList({ candidates, profiles, mutedDids: mutedDids2, blockedByDids, blockingDids }, secret, app);
-  const kept = keptMoots({ candidates, profiles, mutedDids: mutedDids2, blockedByDids, blockingDids }, secret, app);
-  await dropStale(db, s3, app, did, kept, env.BUCKET);
+  const lists = { candidates, profiles, mutedDids, blockedByDids, blockingDids };
+  const moots = buildMootList(lists, secret, app);
+  if (truncated) await dropOnly(db, s3, app, did, excludedMoots(lists, secret, app), env.BUCKET);
+  else await dropStale(db, s3, app, did, keptMoots(lists, secret, app), env.BUCKET);
   await db.put({ pk: playerPk(app, did), sk: MOOTS_SK, moots, expires_at: clock.now() + CACHE_SECONDS2 });
   return moots.length;
 }
@@ -20305,9 +20342,12 @@ async function fetchOwnPosts(bsky, did) {
   let cursor;
   for (let i = 0; i < POST_PAGES && out.length < MAX_POSTS; i++) {
     const r = await bsky.get("app.bsky.feed.getAuthorFeed", { actor: did, limit: PAGE, filter: "posts_no_replies", ...cursor ? { cursor } : {} });
-    const feed = Array.isArray(r?.feed) ? r.feed : [];
+    if (!isObject3(r) || !Array.isArray(r.feed)) throw malformed("getAuthorFeed");
+    if (r.feed.some((item) => !isObject3(item) || !isObject3(item.post))) throw malformed("getAuthorFeed");
+    if (r.cursor != null && typeof r.cursor !== "string") throw malformed("getAuthorFeed");
+    const feed = r.feed;
     for (const item of feed) {
-      const post = item?.post;
+      const post = item.post;
       const record = post?.record;
       if (item.reason && item.reason.$type !== "app.bsky.feed.defs#reasonPin") continue;
       if (post?.author?.did !== did || record?.$type !== "app.bsky.feed.post" || record.reply) continue;
@@ -20364,12 +20404,48 @@ function registerBsky(platform) {
 }
 
 // src/log.mjs
-var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome"];
+var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason"];
+var REASONS = /* @__PURE__ */ new Set([
+  "scope_refused",
+  // the authorization server or the PDS refused the rpc: scope
+  "login_denied",
+  // the player, or the server, said no at Bluesky
+  "par_failed",
+  // the pushed authorization request failed
+  "token_failed",
+  // the code exchange failed
+  "resolve_failed",
+  // the handle, DID document or server metadata didn't resolve
+  "state_unknown",
+  // a callback with a missing, unknown or reused state
+  "state_mismatch",
+  // a callback without the pre-login cookie that started it
+  "callback_failed",
+  // any other refusal inside the OAuth client's callback
+  "key_failed",
+  // the app's signing key couldn't be read or made
+  "deadline",
+  // the callback ran past its deadline
+  "appview_failed",
+  // a public AppView read failed
+  "appview_malformed",
+  // an AppView answer wasn't the expected shape
+  "profiles_failed",
+  // the authenticated getProfiles read failed
+  "profiles_unauthenticated",
+  // getProfiles answered without the viewer's own state
+  "store_failed",
+  // a table or bucket write failed
+  "revoke_failed",
+  // signing the token out failed (best effort)
+  "internal"
+]);
 function log(fields) {
   const out = {};
   for (const k of FIELDS) {
     if (fields && Object.hasOwn(fields, k) && fields[k] !== void 0) out[k] = fields[k];
   }
+  if (out.reason !== void 0 && !REASONS.has(out.reason)) out.reason = "internal";
   console.log(JSON.stringify(out));
 }
 
@@ -20497,7 +20573,7 @@ var COUNT_CEILING = { image: CEILINGS.images_per_player_day, text: CEILINGS.text
 var PRICE_KEYS = ["text_in", "text_out", "image_in", "image_out"];
 var DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 var MONTH_RE = /^(\d{4})-(\d{2})$/;
-var isObject3 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isObject4 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isAmount = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 var NOISE = 1e-6;
 function toMicro(usd) {
@@ -20520,7 +20596,7 @@ function monthExpiry(month) {
   return Date.UTC(+m[1], +m[2], 1) / 1e3 + MONTH_TTL_DAYS * DAY_SECONDS;
 }
 var isPrice = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
-var checkPrices = (p) => isObject3(p) && PRICE_KEYS.every((k) => isPrice(p[k])) ? p : null;
+var checkPrices = (p) => isObject4(p) && PRICE_KEYS.every((k) => isPrice(p[k])) ? p : null;
 function loadPrices(env = process.env) {
   try {
     const p = JSON.parse(env.PRICES);
@@ -20546,9 +20622,9 @@ function reserveUsd(kind, { promptChars, maxTokens, quality = "medium", prices }
 }
 var cfgCap = (caps, key, absent) => caps[key] === void 0 ? absent : isAmount(caps[key]) ? caps[key] : 0;
 function effectiveCaps(appCfg, manifestCaps) {
-  if (!isObject3(appCfg)) return null;
-  const c = isObject3(appCfg.caps) ? appCfg.caps : {};
-  const m = isObject3(manifestCaps) ? manifestCaps : {};
+  if (!isObject4(appCfg)) return null;
+  const c = isObject4(appCfg.caps) ? appCfg.caps : {};
+  const m = isObject4(manifestCaps) ? manifestCaps : {};
   const man = (key) => m[key] === void 0 ? Infinity : isAmount(m[key]) ? m[key] : 0;
   return {
     month_usd: Math.min(CEILINGS.month_usd, cfgCap(c, "month_usd", CEILINGS.month_usd)),
@@ -20557,7 +20633,7 @@ function effectiveCaps(appCfg, manifestCaps) {
   };
 }
 function capsFor(config, name, manifestCaps) {
-  if (!isObject3(config)) return null;
+  if (!isObject4(config)) return null;
   try {
     return effectiveCaps(appSettings(config, name), manifestCaps);
   } catch {
@@ -20565,7 +20641,7 @@ function capsFor(config, name, manifestCaps) {
   }
 }
 function checkCaps(caps) {
-  if (!isObject3(caps) || !["month_usd", "app_month_usd", "player_day_usd"].every((k) => isAmount(caps[k]))) return null;
+  if (!isObject4(caps) || !["month_usd", "app_month_usd", "player_day_usd"].every((k) => isAmount(caps[k]))) return null;
   return {
     all: capMicro(Math.min(caps.month_usd, CEILINGS.month_usd)),
     app: capMicro(Math.min(caps.app_month_usd, CEILINGS.app_month_usd)),
@@ -20616,7 +20692,7 @@ async function reserve(db, { app, did, kind, usd, caps, day: day2, month } = {})
 }
 async function settle(db, reservation, actualUsd) {
   const r = reservation;
-  if (!isObject3(r) || !isObject3(r.keys) || !Number.isSafeInteger(r.reserved_micro)) return { ok: false, error: "not a reservation" };
+  if (!isObject4(r) || !isObject4(r.keys) || !Number.isSafeInteger(r.reserved_micro)) return { ok: false, error: "not a reservation" };
   if (r.settled) return { ok: false, error: "already settled" };
   r.settled = true;
   if (!isAmount(actualUsd)) return { ok: true, charged_micro: r.reserved_micro, tripped: false };
@@ -20769,7 +20845,7 @@ var THEMES_SCHEMA = {
   required: ["themes"],
   properties: { themes: { type: "array", items: { type: "string" }, maxItems: 8 } }
 };
-var isObject4 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isObject5 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var sha163 = (s) => createHash4("sha256").update(s).digest("hex").slice(0, 16);
 var hasSlot = (template, slot) => [...template.matchAll(SLOT_RE)].some((m) => m[1] === slot);
 var needsMotifs = (recipe) => recipe.input === "moot" && hasSlot(recipe.template, "moot.motifs");
@@ -20805,14 +20881,14 @@ ${SAFETY_RULES}`;
 function checkParams(recipe, raw) {
   const choices = recipe.choices ?? {};
   const given = raw === void 0 ? {} : raw;
-  if (!isObject4(given)) return null;
+  if (!isObject5(given)) return null;
   if (Object.keys(given).some((k) => !Object.hasOwn(choices, k))) return null;
-  const out = {};
+  const out = [];
   for (const [p, options] of Object.entries(choices)) {
     if (!Object.hasOwn(given, p) || typeof given[p] !== "string" || !options.includes(given[p])) return null;
-    out[p] = given[p];
+    out.push([p, given[p]]);
   }
-  return out;
+  return Object.fromEntries(out);
 }
 var paramsHash = (params) => sha163(JSON.stringify(Object.keys(params).sort().map((k) => [k, params[k]])));
 var genSk = (recipe, templateHash, ref, params) => `gen#${recipe}#${templateHash}#${ref}#${paramsHash(params)}`;
@@ -20858,7 +20934,7 @@ async function runRecipe(req, deps) {
   } catch {
     return failure(400, "bad request");
   }
-  if (!isObject4(ask) || Object.keys(ask).some((k) => !RUN_KEYS.has(k))) return failure(400, "bad request");
+  if (!isObject5(ask) || Object.keys(ask).some((k) => !RUN_KEYS.has(k))) return failure(400, "bad request");
   const recipes = req.manifest.recipes ?? {};
   const name = ask.recipe;
   if (typeof name !== "string" || !Object.hasOwn(recipes, name)) return failure(400, "unknown recipe");
@@ -20954,12 +21030,12 @@ function parseJson(text3) {
 }
 var words = (v, max, n) => Array.isArray(v) ? v.map((x) => clean(x, max)).filter((x) => x !== "").slice(0, n) : [];
 function keepMotifs(answer) {
-  if (!isObject4(answer)) return null;
+  if (!isObject5(answer)) return null;
   const palette = words(answer.palette, 40, 6);
   if (!KEEP_ALL.has(answer.subject)) return { palette, shapes: [], objects: [], texture: "" };
   return { palette, shapes: words(answer.shapes, 40, 6), objects: words(answer.objects, 40, 6), texture: clean(answer.texture, 60) };
 }
-var validMotifs = (m) => isObject4(m) && ["palette", "shapes", "objects"].every((k) => Array.isArray(m[k]) && m[k].every((x) => typeof x === "string")) && typeof m.texture === "string";
+var validMotifs = (m) => isObject5(m) && ["palette", "shapes", "objects"].every((k) => Array.isArray(m[k]) && m[k].every((x) => typeof x === "string")) && typeof m.texture === "string";
 async function motifsFor(deps, { pk, moot, vision, key, prices, cost }) {
   const { db, env } = deps;
   const sk = motifSk(moot.did);
@@ -21007,7 +21083,7 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
     text: { format: { type: "json_schema", name: "themes", strict: true, schema: THEMES_SCHEMA } }
   }, key, cost, textPrice(prices));
   const answer = parseJson(outputText(res));
-  if (!isObject4(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
+  if (!isObject5(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
   return answer.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
 }
 async function runJob(deps, { app, did, pk, id, job, cost }) {
@@ -21020,7 +21096,7 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
   const manifest = await loadManifest(s3, app, clock, env.BUCKET);
   const recipe = manifest?.recipes?.[job.recipe];
   if (!uses2(manifest, "ai") || !recipe || recipe.template_hash !== job.template_hash) throw new Error("recipe changed");
-  const values = { params: isObject4(job.params) ? job.params : {} };
+  const values = { params: isObject5(job.params) ? job.params : {} };
   if (recipe.input === "moot") {
     const moot = await resolveRef(deps.db, pk, job.ref);
     if (!moot) throw new Error("moot gone");
@@ -21086,7 +21162,7 @@ async function aiWorker(event, deps) {
   const { db } = deps;
   const pk = playerPk(app, did);
   const job = await db.get(pk, jobSk(id));
-  if (!job || job.status !== "queued" || !isObject4(job.reservation)) return;
+  if (!job || job.status !== "queued" || !isObject5(job.reservation)) return;
   if (!await claim(db, pk, id, "running", job.expires_at)) return;
   const wrote = { sks: /* @__PURE__ */ new Set(), keys: /* @__PURE__ */ new Set() };
   const tracked = {
@@ -21144,7 +21220,7 @@ function registerAi(platform) {
 }
 
 // src/auth.mjs
-import { randomBytes as randomBytes4 } from "node:crypto";
+import { createHash as createHash7, randomBytes as randomBytes4, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 
 // node_modules/@atproto-labs/fetch-node/dist/unicast.js
 var import_ipaddr2 = __toESM(require_ipaddr(), 1);
@@ -29705,7 +29781,7 @@ var is_disjoint_default = isDisjoint;
 function isObjectLike(value) {
   return typeof value === "object" && value !== null;
 }
-function isObject5(input) {
+function isObject6(input) {
   if (!isObjectLike(input) || Object.prototype.toString.call(input) !== "[object Object]") {
     return false;
   }
@@ -29724,7 +29800,7 @@ import { KeyObject } from "node:crypto";
 
 // node_modules/jose/dist/node/esm/lib/is_jwk.js
 function isJWK(key) {
-  return isObject5(key) && typeof key.kty === "string";
+  return isObject6(key) && typeof key.kty === "string";
 }
 function isPrivateJWK(key) {
   return key.kty !== "oct" && typeof key.d === "string";
@@ -29829,7 +29905,7 @@ async function importPKCS8(pkcs8, alg, options) {
   return fromPKCS8(pkcs8, alg, options);
 }
 async function importJWK(jwk, alg) {
-  if (!isObject5(jwk)) {
+  if (!isObject6(jwk)) {
     throw new TypeError("JWK must be an object");
   }
   alg ||= jwk.alg;
@@ -30211,7 +30287,7 @@ var verify_default = verify2;
 
 // node_modules/jose/dist/node/esm/jws/flattened/verify.js
 async function flattenedVerify(jws, key, options) {
-  if (!isObject5(jws)) {
+  if (!isObject6(jws)) {
     throw new JWSInvalid("Flattened JWS must be an object");
   }
   if (jws.protected === void 0 && jws.header === void 0) {
@@ -30226,7 +30302,7 @@ async function flattenedVerify(jws, key, options) {
   if (typeof jws.signature !== "string") {
     throw new JWSInvalid("JWS Signature missing or incorrect type");
   }
-  if (jws.header !== void 0 && !isObject5(jws.header)) {
+  if (jws.header !== void 0 && !isObject6(jws.header)) {
     throw new JWSInvalid("JWS Unprotected Header incorrect type");
   }
   let parsedProt = {};
@@ -30412,7 +30488,7 @@ var jwt_claims_set_default = (protectedHeader, encodedPayload, options = {}) => 
     payload = JSON.parse(decoder2.decode(encodedPayload));
   } catch {
   }
-  if (!isObject5(payload)) {
+  if (!isObject6(payload)) {
     throw new JWTInvalid("JWT Claims Set must be a top-level JSON object");
   }
   const { typ } = options;
@@ -30612,7 +30688,7 @@ function validateInput(label, input) {
 var ProduceJWT = class {
   _payload;
   constructor(payload = {}) {
-    if (!isObject5(payload)) {
+    if (!isObject6(payload)) {
       throw new TypeError("JWT Claims Set MUST be an object");
     }
     this._payload = payload;
@@ -30694,7 +30770,7 @@ var check = (value, description) => {
   }
 };
 async function calculateJwkThumbprint(jwk, digestAlgorithm) {
-  if (!isObject5(jwk)) {
+  if (!isObject6(jwk)) {
     throw new TypeError("JWK must be an object");
   }
   digestAlgorithm ??= "sha256";
@@ -33955,33 +34031,20 @@ var NodeOAuthClient = class extends OAuthClient {
 // src/erase.mjs
 var SESSION_PTR_PREFIX = "session#";
 var clearCookie = () => `${SESSION_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
-var COUNTERS = ["spent_micro", "images", "texts"];
+var kept = (sk) => sk.startsWith("meter#day#") || sk === LOCK_SK;
 var sessionPointer = (app, did, cookie, expiresAt) => ({ pk: playerPk(app, did), sk: sessionPk(cookie), expires_at: expiresAt });
 async function eraseAll(db, s3, app, did, { bucket, cookie } = {}) {
   if (!bucket) throw new Error("no bucket");
   const pk = playerPk(app, did);
   const dir = mediaDir(app, did);
   const pointers = await db.query(pk, { skPrefix: SESSION_PTR_PREFIX });
-  const keep = await db.query(pk, { skPrefix: "meter#day#" });
-  const lock = await db.get(pk, LOCK_SK);
-  if (lock) keep.push(lock);
   let objects = 0;
   for (const key of await s3.listObjects(bucket, dir)) {
     if (!key.startsWith(dir)) continue;
     await s3.deleteObject(bucket, key);
     objects++;
   }
-  const items = await db.deletePartition(pk);
-  for (const it of keep) {
-    if (it.sk === LOCK_SK) {
-      await db.put(it, { ifAbsent: true });
-      continue;
-    }
-    const add = {};
-    for (const f of COUNTERS) if (Number.isSafeInteger(it[f])) add[f] = it[f];
-    const set = typeof it.expires_at === "number" ? { expires_at: it.expires_at } : {};
-    if (Object.keys(add).length > 0) await db.addWithCaps([{ pk, sk: it.sk, add, set }]);
-  }
+  const items = await db.deletePartition(pk, { keep: kept });
   const sessions = new Set(pointers.map((p) => p.sk));
   if (typeof cookie === "string" && cookie !== "" && cookie.length <= 512) sessions.add(sessionPk(cookie));
   for (const spk of sessions) {
@@ -34156,12 +34219,12 @@ var route = (fn) => async (req, deps) => {
 async function getAll(req, deps, win) {
   const pk = req.player.pk;
   const { visible } = await read2(deps, pk, win);
-  const out = {};
+  const entries = [];
   for (const [key, item] of [...visible.entries()].sort(([a], [b]) => a < b ? -1 : 1)) {
     await touch(deps, pk, item);
-    out[key] = JSON.parse(item.value);
+    entries.push([key, JSON.parse(item.value)]);
   }
-  return { status: 200, body: out };
+  return { status: 200, body: Object.fromEntries(entries) };
 }
 async function getOne(req, deps, win) {
   const pk = req.player.pk;
@@ -34202,14 +34265,14 @@ function registerStore(platform) {
 
 // src/auth.mjs
 var APPVIEW_SERVICE = "did:web:api.bsky.app#bsky_appview";
-var SCOPE = "atproto rpc:app.bsky.graph.getMutes?aud=did:web:api.bsky.app%23bsky_appview rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview";
+var SCOPE = "atproto rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview";
 var SESSION_SECONDS = 7 * 86400;
 var ACCOUNT_SK = "account";
-var AUTHED_CALLS = /* @__PURE__ */ new Set(["app.bsky.graph.getMutes", "app.bsky.actor.getProfiles"]);
+var LOGIN_COOKIE = "__Host-akmon_login";
+var LOGIN_COOKIE_SECONDS = 600;
+var AUTHED_CALLS = /* @__PURE__ */ new Set(["app.bsky.actor.getProfiles"]);
 var PROFILES_PER_CALL = 25;
 var PROFILE_CALLS_AT_ONCE = 4;
-var MUTES_PAGE = 100;
-var MUTES_MAX_PAGES = 20;
 var TIMEOUT_MS = 5e3;
 var AUTHORIZE_TIMEOUT_MS = 1e4;
 var OAUTH_FETCH_TIMEOUT_MS = 1e4;
@@ -34251,6 +34314,34 @@ function clientMetadata(app, domain, title) {
   };
 }
 var sessionCookie = (value, maxAge) => `${SESSION_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
+var loginCookie = (value, maxAge) => `${LOGIN_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
+var nonceHash = (nonce) => createHash7("sha256").update(nonce).digest("base64url");
+var because = (res, reason) => ({ ...res, reason: REASONS.has(reason) ? reason : "internal" });
+function tagged(err, reason) {
+  if (err && typeof err === "object" && REASONS.has(err.reason)) return err;
+  return Object.assign(new Error(reason), { reason, cause: err });
+}
+var oauthCode = (code, otherwise) => code === "invalid_scope" || code === "insufficient_scope" ? "scope_refused" : code === "access_denied" ? "login_denied" : otherwise;
+function authorizeReason(err) {
+  if (REASONS.has(err?.reason)) return err.reason;
+  if (err instanceof OAuthResponseError) return oauthCode(err.error, "par_failed");
+  if (err instanceof OAuthResolverError) return "resolve_failed";
+  return "par_failed";
+}
+function callbackReason(err) {
+  if (REASONS.has(err?.reason)) return err.reason;
+  if (err instanceof OAuthResponseError) return oauthCode(err.error, "token_failed");
+  if (!(err instanceof OAuthCallbackError)) return "callback_failed";
+  const code = err.params?.get?.("error");
+  if (code) return oauthCode(code, "callback_failed");
+  if (err.cause instanceof OAuthResponseError) return oauthCode(err.cause.error, "token_failed");
+  if (err.cause instanceof OAuthResolverError) return "resolve_failed";
+  if (err.state === void 0) return "state_unknown";
+  return "callback_failed";
+}
+function logReason(deps, req, reason) {
+  log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: req.app, call: "GET /_platform/v1/auth/callback", outcome: "error", reason });
+}
 var keyName = (env, app) => `${env.KEYS_PREFIX}${app}`;
 var ready = (deps) => Boolean(deps.oauth && deps.env?.DOMAIN && deps.env?.KEYS_PREFIX);
 function oauthClient(req, deps, key, signal) {
@@ -34276,7 +34367,7 @@ async function jwksRoute(req, deps) {
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return unavailable();
+    return because(unavailable(), "key_failed");
   }
   const { kty, crv, x, y, kid, alg } = key.publicJwk;
   return { status: 200, body: { keys: [{ kty, crv, x, y, kid, alg, use: "sig" }] } };
@@ -34290,7 +34381,7 @@ async function loginRoute(req, deps) {
   try {
     did = await deps.handles.resolve(handle);
   } catch {
-    did = null;
+    return because(failure(400, "couldn't find that handle"), "resolve_failed");
   }
   if (!isDid2(did)) return failure(400, "couldn't find that handle");
   if (!req.settings.allowlist.has(did)) return failure(403, "not invited");
@@ -34298,16 +34389,26 @@ async function loginRoute(req, deps) {
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return unavailable();
+    return because(unavailable(), "key_failed");
   }
+  const nonce = randomBytes4(32).toString("base64url");
   let url;
   try {
-    url = String(await oauthClient(req, deps, key).authorize(did, { scope: SCOPE, state: JSON.stringify({ did, handle }) }));
-  } catch {
-    return failure(502, "bluesky unavailable");
+    url = String(await oauthClient(req, deps, key).authorize(did, { scope: SCOPE, state: JSON.stringify({ did, handle, browser: nonceHash(nonce) }) }));
+  } catch (err) {
+    return because(failure(502, "bluesky unavailable"), authorizeReason(err));
   }
-  if (!url.startsWith("https://")) return failure(502, "bluesky unavailable");
-  return { status: 302, headers: { location: url } };
+  if (!url.startsWith("https://")) return because(failure(502, "bluesky unavailable"), "par_failed");
+  return { status: 302, headers: { location: url }, cookies: [loginCookie(nonce, LOGIN_COOKIE_SECONDS)] };
+}
+var isObject7 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+function checkViewer(p) {
+  if (!isObject7(p) || typeof p.did !== "string") throw tagged(null, "appview_malformed");
+  const v = p.viewer;
+  if (!isObject7(v) || typeof v.muted !== "boolean" || typeof v.blockedBy !== "boolean") throw tagged(null, "profiles_unauthenticated");
+  if (v.blocking !== void 0 && typeof v.blocking !== "string") throw tagged(null, "appview_malformed");
+  if (v.mutedByList !== void 0 && !isObject7(v.mutedByList)) throw tagged(null, "appview_malformed");
+  if (v.blockingByList !== void 0 && !isObject7(v.blockingByList)) throw tagged(null, "appview_malformed");
 }
 async function viewerProfiles(session, dids, signal) {
   const batches = [];
@@ -34315,37 +34416,50 @@ async function viewerProfiles(session, dids, signal) {
   const out = [];
   for (let i = 0; i < batches.length; i += PROFILE_CALLS_AT_ONCE) {
     signal.throwIfAborted();
-    const answers = await Promise.all(batches.slice(i, i + PROFILE_CALLS_AT_ONCE).map((actors) => session.get("app.bsky.actor.getProfiles", { actors }, { signal })));
+    let answers;
+    try {
+      answers = await Promise.all(batches.slice(i, i + PROFILE_CALLS_AT_ONCE).map((actors) => session.get("app.bsky.actor.getProfiles", { actors }, { signal })));
+    } catch (err) {
+      throw tagged(err, signal.aborted ? "deadline" : "profiles_failed");
+    }
     for (const r of answers) {
-      if (!Array.isArray(r?.profiles)) throw new Error("getProfiles answered without profiles");
+      if (!Array.isArray(r?.profiles)) throw tagged(null, "appview_malformed");
+      for (const p of r.profiles) checkViewer(p);
       out.push(...r.profiles);
     }
   }
   return out;
 }
-async function mutedDids(session, signal) {
-  const out = [];
-  let cursor;
-  for (let i = 0; i < MUTES_MAX_PAGES; i++) {
-    signal.throwIfAborted();
-    const r = await session.get("app.bsky.graph.getMutes", { limit: MUTES_PAGE, ...cursor ? { cursor } : {} }, { signal });
-    if (!Array.isArray(r?.mutes)) throw new Error("getMutes answered without mutes");
-    for (const m of r.mutes) if (typeof m?.did === "string") out.push(m.did);
-    cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
-    if (!cursor || r.mutes.length === 0) return out;
-  }
-  throw new Error("more mutes than the page limit");
-}
 var viewerDids = (profiles, ...flags) => profiles.filter((p) => typeof p?.did === "string" && flags.some((f) => p.viewer?.[f])).map((p) => p.did);
-function loginState(state, did) {
+function appState(state) {
   try {
     const s = JSON.parse(state);
-    return s?.did === did ? normalizeHandle2(s.handle) : null;
+    return isObject7(s) ? s : null;
   } catch {
     return null;
   }
 }
+function loginHandle(state, did) {
+  const s = appState(state);
+  return s?.did === did ? normalizeHandle2(s.handle) : null;
+}
+function sameBrowser(nonce, state) {
+  const want = appState(state)?.browser;
+  if (typeof nonce !== "string" || nonce === "" || nonce.length > 128 || typeof want !== "string") return false;
+  const got = Buffer.from(nonceHash(nonce));
+  const expected = Buffer.from(want);
+  return got.length === expected.length && timingSafeEqual2(got, expected);
+}
 async function callbackRoute(req, deps) {
+  let res;
+  try {
+    res = await callbackAnswer(req, deps);
+  } catch {
+    res = because(failure(500, "internal error"), "internal");
+  }
+  return { ...res, cookies: [...res.cookies ?? [], loginCookie("", 0)] };
+}
+async function callbackAnswer(req, deps) {
   if (!usesAuth(req)) return notFound();
   if (!ready(deps)) return unavailable();
   const deadline = new AbortController();
@@ -34363,60 +34477,74 @@ async function callbackSteps(req, deps, signal) {
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return unavailable();
+    return because(unavailable(), "key_failed");
   }
-  if (signal.aborted) return unavailable();
+  if (signal.aborted) return because(unavailable(), "deadline");
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(req.query ?? {})) if (typeof v === "string") params.set(k, v);
   let signedIn;
   try {
     signedIn = await oauthClient(req, deps, key, signal).callback(params);
-  } catch {
-    if (signal.aborted) return unavailable();
-    return failure(400, "login failed");
+  } catch (err) {
+    if (signal.aborted) return because(unavailable(), "deadline");
+    return because(failure(400, "login failed"), callbackReason(err));
   }
   const { did, session } = signedIn;
   try {
+    if (!sameBrowser(req.cookies?.[LOGIN_COOKIE], signedIn.state)) return because(failure(400, "login failed"), "state_mismatch");
     if (!isDid2(did) || !req.settings.allowlist.has(did)) return failure(403, "not invited");
     const cookie = randomBytes4(32).toString("base64url");
     try {
       signal.throwIfAborted();
       if (uses4(req, "bsky.moots")) {
-        const ids = await candidateMoots(bsky, did);
-        const profiles = await viewerProfiles(session, ids, signal);
-        const muted = await mutedDids(session, signal);
+        const found = await candidateMoots(bsky, did);
+        const profiles = await viewerProfiles(session, found.ids, signal);
         signal.throwIfAborted();
         await refreshMoots(deps, {
           app: req.app,
           did,
-          candidates: ids,
+          candidates: found.ids,
+          truncated: found.truncated,
           profiles,
-          // getMutes has direct mutes only; each candidate's own view also has list mutes and list blocks.
-          mutedDids: [...muted, ...viewerDids(profiles, "muted", "mutedByList")],
+          // The player's own view of each candidate: muted directly or by a list, blocking directly or by a list.
+          mutedDids: viewerDids(profiles, "muted", "mutedByList"),
           blockedByDids: viewerDids(profiles, "blockedBy"),
           blockingDids: viewerDids(profiles, "blocking", "blockingByList")
+        }).catch((err) => {
+          throw tagged(err, "store_failed");
         });
       }
-      const own = (await bsky.get("app.bsky.actor.getProfiles", { actors: [did] }))?.profiles?.find((p) => p?.did === did);
+      let own;
+      try {
+        own = (await bsky.get("app.bsky.actor.getProfiles", { actors: [did] }))?.profiles?.find((p) => p?.did === did);
+      } catch (err) {
+        throw tagged(err, "appview_failed");
+      }
       const viewHandle = normalizeHandle2(own?.handle);
-      const handle = viewHandle ?? loginState(signedIn.state, did);
+      const handle = viewHandle ?? loginHandle(signedIn.state, did);
       const now2 = clock.now();
       signal.throwIfAborted();
-      await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text2(own?.displayName, 640), last_login: now2 });
-      await db.put(sessionPointer(req.app, did, cookie, now2 + SESSION_SECONDS));
-      await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now2 + SESSION_SECONDS });
-    } catch {
-      return unavailable();
+      try {
+        await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text2(own?.displayName, 640), last_login: now2 });
+        await db.put(sessionPointer(req.app, did, cookie, now2 + SESSION_SECONDS));
+        await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now2 + SESSION_SECONDS });
+      } catch (err) {
+        throw tagged(err, "store_failed");
+      }
+    } catch (err) {
+      return because(unavailable(), signal.aborted ? "deadline" : REASONS.has(err?.reason) ? err.reason : "internal");
     }
     return { status: 302, headers: { location: "/" }, cookies: [sessionCookie(cookie, SESSION_SECONDS)] };
   } finally {
     try {
       await session?.signOut();
     } catch {
+      logReason(deps, req, "revoke_failed");
     }
     try {
       if (typeof did === "string") await sessionStore(db, clock, req.app).del(did);
     } catch {
+      logReason(deps, req, "store_failed");
     }
   }
 }
@@ -34428,7 +34556,7 @@ async function meRoute(req, deps) {
     account = await deps.db.get(req.player.pk, ACCOUNT_SK);
     version = await dataVersion(deps, req.player.pk, req.manifest);
   } catch {
-    return unavailable();
+    return because(unavailable(), "store_failed");
   }
   return {
     status: 200,
@@ -34477,10 +34605,15 @@ async function authedGet(session, nsid, params = {}, { signal } = {}) {
     redirect: "error",
     signal: signal ? AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), signal]) : AbortSignal.timeout(TIMEOUT_MS)
   });
-  if (!res.ok) throw new Error(`PDS answered ${res.status}`);
+  if (res.status === 401 || res.status === 403) throw tagged(null, "scope_refused");
+  if (!res.ok) throw tagged(null, "profiles_failed");
   const body = await res.text();
-  if (body.length > MAX_ANSWER_BYTES3) throw new Error("answer too large");
-  return JSON.parse(body);
+  if (body.length > MAX_ANSWER_BYTES3) throw tagged(null, "profiles_failed");
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw tagged(null, "appview_malformed");
+  }
 }
 function guardedFetch() {
   return createSafeFetch({
@@ -34559,12 +34692,12 @@ var SESSION_COOKIE = "__Host-akmon_session";
 var LOGIN_PATH = "/_platform/v1/auth/login";
 var SECRET_CACHE_SECONDS = 60;
 var SAFE_METHODS = /* @__PURE__ */ new Set(["GET", "HEAD"]);
-var sha256 = (s) => createHash7("sha256").update(s).digest();
+var sha256 = (s) => createHash8("sha256").update(s).digest();
 var playerPk = (app, did) => `app#${app}/player#${did}`;
 var sessionPk = (cookie) => `session#${sha256(cookie).toString("hex")}`;
 function sameSecret(given, secret) {
   if (typeof given !== "string" || given === "") return false;
-  return timingSafeEqual2(sha256(given), sha256(secret));
+  return timingSafeEqual3(sha256(given), sha256(secret));
 }
 var segments = (path) => path.split("/").slice(1);
 function matchPattern(parts, path) {
@@ -34682,6 +34815,7 @@ function createPlatform(deps) {
       entry.outcome = "error";
       return failure(500, "internal error");
     }
+    if (typeof out.reason === "string") entry.reason = out.reason;
     return respond(out);
   }
   const platform = {
@@ -34712,7 +34846,8 @@ function createPlatform(deps) {
         call: entry.call,
         status: res.status,
         ms: Math.round(performance2.now() - started),
-        outcome: entry.outcome
+        outcome: entry.outcome,
+        reason: entry.reason
       });
       return res;
     },
@@ -34841,7 +34976,7 @@ function dynamoDb({ client, table, clock }) {
     checkKey(pk, sk);
     await client.send(new DeleteCommand({ TableName: table, Key: { pk, sk } }));
   }
-  async function deletePartition(pk) {
+  async function deletePartition(pk, { keep } = {}) {
     checkKey(pk, "x");
     let count = 0;
     let start;
@@ -34856,7 +34991,7 @@ function dynamoDb({ client, table, clock }) {
         ExclusiveStartKey: start
       }));
       start = r.LastEvaluatedKey;
-      const keys = (r.Items ?? []).map(({ pk: p, sk }) => ({ pk: p, sk }));
+      const keys = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
       for (let i = 0; i < keys.length; i += 25) {
         let pending = keys.slice(i, i + 25).map((Key2) => ({ DeleteRequest: { Key: Key2 } }));
         for (let attempt = 0; pending.length > 0; attempt++) {

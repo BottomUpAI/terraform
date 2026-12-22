@@ -722,10 +722,10 @@ run "apps_platform" {
       toset(aws_cloudfront_origin_request_policy.build_platform.headers_config[0].headers[0].items) ==
       toset(["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address"]) &&
       aws_cloudfront_origin_request_policy.build_platform.cookies_config[0].cookie_behavior == "whitelist" &&
-      toset(aws_cloudfront_origin_request_policy.build_platform.cookies_config[0].cookies[0].items) == toset(["__Host-akmon_session"]) &&
+      toset(aws_cloudfront_origin_request_policy.build_platform.cookies_config[0].cookies[0].items) == toset(["__Host-akmon_session", "__Host-akmon_login"]) &&
       aws_cloudfront_origin_request_policy.build_platform.query_strings_config[0].query_string_behavior == "all"
     )
-    error_message = "the platform gets only the headers and cookie it needs"
+    error_message = "the platform gets only the headers and cookies it needs (session and pre-login)"
   }
 
   assert {

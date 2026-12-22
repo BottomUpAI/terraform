@@ -1,14 +1,18 @@
 // Login: the per-app confidential client's documents, the signing key, the
-// DID allowlist, the one-time mutes and blocks, the session cookie, /me and
-// logout. OAuth, handle resolution and Bluesky are fakes; nothing here touches
+// DID allowlist, the pre-login cookie, the one-time mutes and blocks, the
+// session cookie, the reason codes, /me and logout. OAuth, handle resolution and Bluesky are fakes; nothing here touches
 // the network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { OAuthCallbackError, OAuthResolverError, OAuthResponseError } from "@atproto/oauth-client-node";
 import { playerPk, sessionPk } from "../src/app.mjs";
-import { CALLBACK_DEADLINE_MS, SCOPE, boundFetch, clientMetadata } from "../src/auth.mjs";
+import { CALLBACK_DEADLINE_MS, LOGIN_COOKIE, SCOPE, atprotoOAuth, authorizeReason, boundFetch, callbackReason, clientMetadata } from "../src/auth.mjs";
+import { memoryDb } from "../src/db.mjs";
+import { sessionStore, stateStore } from "../src/oauth-stores.mjs";
 import { MOOTS_SK } from "../src/bsky.mjs";
 import { getOrCreateKey } from "../src/keys.mjs";
-import { APP, DID_A, DID_B, DOMAIN, ENV, SAME_SITE, fakeSsm, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
+import { APP, DID_A, DID_B, DOMAIN, ENV, SAME_SITE, fakeSsm, fixedClock, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
 
 const ORIGIN = `https://${APP}.${DOMAIN}`;
 const REF_SECRET = "test-ref-secret-0123456789";
@@ -17,6 +21,14 @@ const LOGIN = "/_platform/v1/auth/login";
 const CALLBACK = "/_platform/v1/auth/callback";
 const body = (res) => JSON.parse(res.body);
 const quietly = (t) => t.mock.method(console, "log", () => {});
+// Every log line, parsed, while the test runs.
+function logLines(t) {
+  const lines = [];
+  t.mock.method(console, "log", (line) => lines.push(JSON.parse(line)));
+  return lines;
+}
+// The viewer's own state, as an authenticated getProfiles always gives it.
+const seen = (over = {}) => ({ muted: false, blockedBy: false, ...over });
 
 function fakeDid(n) {
   let s = "";
@@ -58,8 +70,8 @@ function fakeAppView({ follows = [], followers = [], profiles = [] } = {}) {
 // The OAuth client factory, standing in for NodeOAuthClient: authorize writes
 // state through the state store, callback reads and deletes it and writes the
 // oauth session through the session store, and signOut deletes it. `did` is
-// who signs in at Bluesky. `appView` answers the authenticated calls.
-function fakeOAuth({ did = DID_A, mutes = [], profiles = [] } = {}) {
+// who signs in at Bluesky. `profiles` answer the authenticated getProfiles, as given.
+function fakeOAuth({ did = DID_A, profiles = [] } = {}) {
   const o = {
     did,
     signOuts: 0,
@@ -88,12 +100,6 @@ function fakeOAuth({ did = DID_A, mutes = [], profiles = [] } = {}) {
             session: {
               async get(nsid, p) {
                 o.authCalls.push({ nsid, params: p });
-                if (nsid === "app.bsky.graph.getMutes") {
-                  const start = Number(p.cursor ?? 0);
-                  const slice = mutes.slice(start, start + Number(p.limit)).map((m) => ({ did: m }));
-                  const next = start + Number(p.limit) < mutes.length ? String(start + Number(p.limit)) : undefined;
-                  return { mutes: slice, ...(next ? { cursor: next } : {}) };
-                }
                 if (nsid === "app.bsky.actor.getProfiles") return { profiles: profiles.filter((x) => p.actors.includes(x.did)) };
                 throw new Error(`unexpected ${nsid}`);
               },
@@ -137,12 +143,28 @@ async function login(platform, handle = "player-a.test") {
   return platform.handle(request({ path: LOGIN, query: { handle } }));
 }
 
-// Login, then the callback with the state the fake put in the authorize URL.
-async function loginAndCallback(p, handle = "player-a.test") {
+// The pre-login cookie a response sets: { value, attrs } or null.
+function loginCookie(res) {
+  const c = (res.cookies ?? []).find((x) => x.startsWith(`${LOGIN_COOKIE}=`));
+  if (!c) return null;
+  const [pair, ...attrs] = c.split(";").map((x) => x.trim());
+  return { value: pair.slice(LOGIN_COOKIE.length + 1), attrs: attrs.map((a) => a.toLowerCase()) };
+}
+
+// True when the response clears the pre-login cookie.
+const clearsLogin = (res) => {
+  const c = loginCookie(res);
+  return Boolean(c && c.value === "" && c.attrs.includes("max-age=0") && c.attrs.includes("path=/") && c.attrs.includes("secure"));
+};
+
+// Login, then the callback with the state the fake put in the authorize URL,
+// from the same browser (it brings the pre-login cookie back), unless `cookies` says otherwise.
+async function loginAndCallback(p, handle = "player-a.test", { cookies } = {}) {
   const r = await login(p.platform, handle);
   assert.equal(r.status, 302, "login redirects");
   const state = `state-${p.oauth.authorized.length}`;
-  return p.platform.handle(request({ path: CALLBACK, query: { state, code: "c", iss: "https://pds.test" } }));
+  const jar = cookies ?? { [LOGIN_COOKIE]: loginCookie(r).value };
+  return p.platform.handle(request({ path: CALLBACK, query: { state, code: "c", iss: "https://pds.test" }, cookies: jar }));
 }
 
 const sessionCookie = (res) => {
@@ -170,10 +192,9 @@ test("client metadata names the app and its redirect", async (t) => {
   assert.deepEqual(m.grant_types, ["authorization_code"]);
   assert.deepEqual(m.response_types, ["code"]);
   assert.equal(m.scope, SCOPE);
-  assert.equal(
-    SCOPE,
-    "atproto rpc:app.bsky.graph.getMutes?aud=did:web:api.bsky.app%23bsky_appview rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview",
-  );
+  // Identity and the authenticated getProfiles only: mutes come from its viewer state.
+  assert.equal(SCOPE, "atproto rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview");
+  assert.ok(!SCOPE.includes("getMutes"));
   // The same document the OAuth client is built from.
   assert.deepEqual(m, clientMetadata(APP, DOMAIN, "Night Shift"));
 });
@@ -274,8 +295,12 @@ test("login sends an invited player to Bluesky with the scope", async (t) => {
   const r = await login(p.platform, "@Player-A.test");
   assert.equal(r.status, 302);
   assert.ok(r.headers.location.startsWith("https://pds.test/oauth/authorize?"));
-  // Authorized by DID, with the handle carried as app state.
-  assert.deepEqual(p.oauth.authorized, [{ input: DID_A, scope: SCOPE, state: JSON.stringify({ did: DID_A, handle: "player-a.test" }) }]);
+  // Authorized by DID, with the handle and the pre-login nonce's hash carried as app state.
+  const nonce = loginCookie(r).value;
+  assert.match(nonce, /^[A-Za-z0-9_-]{43}$/);
+  const browser = createHash("sha256").update(nonce).digest("base64url");
+  assert.deepEqual(p.oauth.authorized, [{ input: DID_A, scope: SCOPE, state: JSON.stringify({ did: DID_A, handle: "player-a.test", browser }) }]);
+  assert.ok(!p.oauth.authorized[0].state.includes(nonce), "the state holds only the hash");
   assert.equal(p.oauth.clients[0].app, APP);
   assert.deepEqual(p.oauth.clients[0].metadata, clientMetadata(APP, DOMAIN, "Night Shift"));
   // The state is in the Db, for 10 minutes.
@@ -294,7 +319,7 @@ test("callback rechecks the DID", async (t) => {
   // DID_A is taken off the allowlist between login and callback.
   p.ssm.params[ENV.CONFIG_PARAM] = JSON.stringify(testConfig({ apps: { [APP]: { enabled: true, allowlist_dids: [DID_B] } } }));
   p.clock.advance(61); // past the config cache
-  const cb = await p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" } }));
+  const cb = await p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(r).value } }));
   assert.equal(cb.status, 403);
   assert.deepEqual(body(cb), { error: "not invited" });
   assert.equal(sessionCookie(cb), null);
@@ -329,8 +354,10 @@ test("cookie is __Host- HttpOnly Secure Lax with no Domain", async (t) => {
   const cb = await loginAndCallback(p);
   assert.equal(cb.status, 302);
   assert.equal(cb.headers.location, "/");
-  assert.equal(cb.cookies.length, 1);
-  const c = cb.cookies[0];
+  // The session, and the pre-login cookie cleared.
+  assert.equal(cb.cookies.length, 2);
+  assert.ok(clearsLogin(cb));
+  const c = cb.cookies.find((x) => x.startsWith("__Host-akmon_session="));
   const [pair, ...attrs] = c.split(";").map((s) => s.trim());
   assert.ok(pair.startsWith("__Host-akmon_session="));
   const value = pair.slice("__Host-akmon_session=".length);
@@ -352,8 +379,8 @@ test("cookie is __Host- HttpOnly Secure Lax with no Domain", async (t) => {
 test("token is signed out after callback", async (t) => {
   quietly(t);
   const follows = [1, 2, 3, 4].map(fakeDid);
-  const profiles = [1, 2, 3, 4].map((n) => ({ did: fakeDid(n), handle: `moot-${n}.test`, displayName: `Moot ${n}`, viewer: n === 4 ? { blockedBy: true } : {} }));
-  const oauth = fakeOAuth({ mutes: [fakeDid(2)], profiles });
+  const profiles = [1, 2, 3, 4].map((n) => ({ did: fakeDid(n), handle: `moot-${n}.test`, displayName: `Moot ${n}`, viewer: seen(n === 4 ? { blockedBy: true } : n === 2 ? { muted: true } : {}) }));
+  const oauth = fakeOAuth({ profiles });
   const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
   const cb = await loginAndCallback(p);
   assert.equal(cb.status, 302);
@@ -364,26 +391,26 @@ test("token is signed out after callback", async (t) => {
   const moots = (await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots;
   assert.deepEqual(moots.map((m) => m.did), [fakeDid(1), fakeDid(3)]);
   assert.ok(!JSON.stringify(await p.db.get(playerPk(APP, DID_A), "account")).includes(fakeDid(2)));
-  // Every authenticated call was one the scope allows.
-  assert.ok(oauth.authCalls.every((c) => ["app.bsky.graph.getMutes", "app.bsky.actor.getProfiles"].includes(c.nsid)));
+  // Every authenticated call was the one the scope allows.
+  assert.ok(oauth.authCalls.every((c) => c.nsid === "app.bsky.actor.getProfiles"));
 });
 
-test("callback fetches every candidate's profile 25 at a time and every page of mutes", async (t) => {
+test("callback fetches every candidate's profile 25 at a time and takes mutes from viewer.muted", async (t) => {
   quietly(t);
   const follows = Array.from({ length: 130 }, (_, i) => fakeDid(i + 1));
-  const muted = Array.from({ length: 250 }, (_, i) => fakeDid(1000 + i)).concat([fakeDid(1)]);
-  const profiles = follows.map((d, i) => ({ did: d, handle: `m-${i}.test`, viewer: {} }));
-  const oauth = fakeOAuth({ mutes: muted, profiles });
+  // Muted: the first and the last candidate, however many mutes the player has.
+  const profiles = follows.map((d, i) => ({ did: d, handle: `m-${i}.test`, viewer: seen({ muted: i === 0 || i === 129 }) }));
+  const oauth = fakeOAuth({ profiles });
   const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
   assert.equal((await loginAndCallback(p)).status, 302);
   const profileCalls = oauth.authCalls.filter((c) => c.nsid === "app.bsky.actor.getProfiles");
   assert.equal(profileCalls.length, 6);
   assert.ok(profileCalls.every((c) => c.params.actors.length <= 25));
   assert.deepEqual(profileCalls.flatMap((c) => c.params.actors), follows);
-  assert.equal(oauth.authCalls.filter((c) => c.nsid === "app.bsky.graph.getMutes").length, 3);
+  assert.equal(oauth.authCalls.length, 6, "no other authenticated call (no getMutes)");
   const moots = (await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots;
   assert.equal(moots.length, 50);
-  assert.ok(!moots.some((m) => m.did === fakeDid(1)), "a muted moot on the last page is left out");
+  assert.ok(!moots.some((m) => m.did === fakeDid(1)), "a moot muted in viewer.muted is left out");
 });
 
 test("a failed Bluesky read at callback is 503 with no session", async (t) => {
@@ -393,8 +420,9 @@ test("a failed Bluesky read at callback is 503 with no session", async (t) => {
     (p) => delete p.ssm.params[ENV.REF_SECRET_PARAM],
     (p) => (p.oauth.failAuth = true),
   ]) {
-    const oauth = fakeOAuth();
-    const p = authPlatform({ oauth });
+    const follows = [fakeDid(1)];
+    const oauth = fakeOAuth({ profiles: [{ did: fakeDid(1), handle: "moot-1.test", viewer: seen() }] });
+    const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
     breakIt(p);
     if (oauth.failAuth) {
       const client = oauth.client.bind(oauth);
@@ -424,36 +452,87 @@ test("a moot muted or blocked only in the player's own view is left out", async 
   quietly(t);
   const follows = [1, 2, 3, 4, 5].map(fakeDid);
   const list = { uri: "at://did:plc:listownerxxxxxxxxxxxxxxxx/app.bsky.graph.list/1", name: "a list" };
-  const viewers = [{}, { muted: true }, { mutedByList: list }, { blockingByList: list }, {}];
+  const viewers = [{}, { muted: true }, { mutedByList: list }, { blockingByList: list }, {}].map(seen);
   const profiles = follows.map((d, i) => ({ did: d, handle: `moot-${i + 1}.test`, viewer: viewers[i] }));
-  // getMutes names none of them: list mutes are not in it.
-  const oauth = fakeOAuth({ mutes: [], profiles });
+  const oauth = fakeOAuth({ profiles });
   const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
   assert.equal((await loginAndCallback(p)).status, 302);
   const moots = (await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots;
   assert.deepEqual(moots.map((m) => m.did), [fakeDid(1), fakeDid(5)]);
 });
 
-test("more mutes than the page limit is 503 with no session", async (t) => {
+test("a profile without the viewer's state is 503 with no session", async (t) => {
+  const follows = [1, 2].map(fakeDid);
+  const cases = {
+    "no viewer": { did: fakeDid(2), handle: "moot-2.test" },
+    "viewer without muted": { did: fakeDid(2), handle: "moot-2.test", viewer: { blockedBy: false } },
+    "viewer without blockedBy": { did: fakeDid(2), handle: "moot-2.test", viewer: { muted: false } },
+    "muted not a boolean": { did: fakeDid(2), handle: "moot-2.test", viewer: { muted: "no", blockedBy: false } },
+    "blocking not a string": { did: fakeDid(2), handle: "moot-2.test", viewer: seen({ blocking: true }) },
+    "mutedByList not an object": { did: fakeDid(2), handle: "moot-2.test", viewer: seen({ mutedByList: "x" }) },
+  };
+  for (const [name, odd] of Object.entries(cases)) {
+    const lines = logLines(t);
+    // One profile as an authenticated read gives it, one that looks unauthenticated.
+    const profiles = [{ did: fakeDid(1), handle: "moot-1.test", viewer: seen() }, odd];
+    const oauth = fakeOAuth({ profiles });
+    const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
+    // Something from an earlier login, which must not be dropped.
+    await p.db.put({ pk: playerPk(APP, DID_A), sk: "motif#0000000000000000", motifs: "x" });
+    const writes = recordWrites(p.db);
+    const cb = await loginAndCallback(p);
+    assert.equal(cb.status, 503, name);
+    assert.equal(sessionCookie(cb), null, name);
+    assert.ok(clearsLogin(cb), name);
+    assert.ok(![...writes].some((k) => k.startsWith("session#") || k.includes("|session#") || k.endsWith("|account") || k.endsWith(`|${MOOTS_SK}`)), `${name}: ${[...writes].join(",")}`);
+    assert.equal(await p.db.get(playerPk(APP, DID_A), MOOTS_SK), null, name);
+    assert.ok(await p.db.get(playerPk(APP, DID_A), "motif#0000000000000000"), `${name}: nothing dropped`);
+    assert.equal(oauth.signOuts, 1, name);
+    assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null, name);
+    const want = name.startsWith("blocking") || name.startsWith("mutedByList") ? "appview_malformed" : "profiles_unauthenticated";
+    assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, want, name);
+    t.mock.restoreAll();
+  }
+});
+
+test("a malformed AppView list at callback is 503: nothing dropped, no session", async (t) => {
+  const follows = [1, 2].map(fakeDid);
+  const profiles = follows.map((d, i) => ({ did: d, handle: `moot-${i + 1}.test`, viewer: seen() }));
+  for (const nsid of ["app.bsky.graph.getFollows", "app.bsky.graph.getFollowers"]) {
+    const lines = logLines(t);
+    const appView = fakeAppView({ follows, followers: follows });
+    const real = appView.get;
+    // A 200 whose body has no list.
+    appView.get = async (n, params) => (n === nsid ? { cursor: "" } : real(n, params));
+    const p = authPlatform({ oauth: fakeOAuth({ profiles }), appView });
+    await p.db.put({ pk: playerPk(APP, DID_A), sk: "motif#0000000000000000", motifs: "x" });
+    const cb = await loginAndCallback(p);
+    assert.equal(cb.status, 503, nsid);
+    assert.equal(sessionCookie(cb), null, nsid);
+    assert.ok(await p.db.get(playerPk(APP, DID_A), "motif#0000000000000000"), `${nsid}: dropStale never ran`);
+    assert.equal(await p.db.get(playerPk(APP, DID_A), MOOTS_SK), null);
+    assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, "appview_malformed");
+    t.mock.restoreAll();
+  }
+});
+
+test("a login whose lists are cut keeps absent moots' creatures", async (t) => {
   quietly(t);
-  const follows = [fakeDid(1)];
-  const profiles = [{ did: fakeDid(1), handle: "moot-1.test", viewer: {} }];
-  // Exactly 20 pages is read in full.
-  const full = fakeOAuth({ mutes: Array.from({ length: 2000 }, (_, i) => fakeDid(1000 + i)), profiles });
-  const ok = authPlatform({ oauth: full, appView: fakeAppView({ follows, followers: follows }) });
-  assert.equal((await loginAndCallback(ok)).status, 302);
-  assert.equal(full.authCalls.filter((c) => c.nsid === "app.bsky.graph.getMutes").length, 20);
-  // One more, and page 20 still has a cursor: fail closed.
-  const over = fakeOAuth({ mutes: Array.from({ length: 2001 }, (_, i) => fakeDid(1000 + i)), profiles });
-  const p = authPlatform({ oauth: over, appView: fakeAppView({ follows, followers: follows }) });
-  const writes = recordWrites(p.db);
-  const cb = await loginAndCallback(p);
-  assert.equal(cb.status, 503);
-  assert.equal(sessionCookie(cb), null);
-  assert.ok(![...writes].some((k) => k.startsWith("session#")), "no session written");
-  assert.equal(await p.db.get(playerPk(APP, DID_A), MOOTS_SK), null);
-  assert.equal(over.signOuts, 1);
-  assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null);
+  // 2,001 follows and followers: page 20 still has a cursor, so the lists are cut.
+  const many = Array.from({ length: 2001 }, (_, i) => fakeDid(i + 1));
+  const window = many.slice(0, 2000);
+  // 1 is muted (in the window); 2001 is past the window.
+  const profiles = window.map((d, i) => ({ did: d, handle: `m-${i}.test`, viewer: seen({ muted: i === 0 }) }));
+  const p = authPlatform({ oauth: fakeOAuth({ profiles }), appView: fakeAppView({ follows: many, followers: many }) });
+  const pk = playerPk(APP, DID_A);
+  const sha16 = (d) => createHash("sha256").update(d).digest("hex").slice(0, 16);
+  await p.db.put({ pk, sk: `motif#${sha16(fakeDid(1))}`, motifs: "muted one" });
+  await p.db.put({ pk, sk: `motif#${sha16(fakeDid(2001))}`, motifs: "past the window" });
+  await p.db.put({ pk, sk: `motif#${sha16(fakeDid(2))}`, motifs: "still here" });
+  assert.equal((await loginAndCallback(p)).status, 302);
+  assert.equal(await p.db.get(pk, `motif#${sha16(fakeDid(1))}`), null, "muted: dropped");
+  assert.ok(await p.db.get(pk, `motif#${sha16(fakeDid(2001))}`), "absent from a cut list: kept");
+  assert.ok(await p.db.get(pk, `motif#${sha16(fakeDid(2))}`), "a mutual: kept");
 });
 
 // Waits on `signal` (which must be given), and says when it started waiting.
@@ -472,7 +551,7 @@ function waiter() {
 test("a callback past its deadline is 503 and writes no session", async (t) => {
   quietly(t);
   const follows = [fakeDid(1)];
-  const profiles = [{ did: fakeDid(1), handle: "moot-1.test", viewer: {} }];
+  const profiles = [{ did: fakeDid(1), handle: "moot-1.test", viewer: seen() }];
   const cases = {
     // An authenticated read that hangs, cut off by the signal it was given.
     "authenticated read": (p, w) => {
@@ -528,11 +607,12 @@ test("a callback past its deadline is 503 and writes no session", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const oauth = fakeOAuth({ profiles });
     const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
-    assert.equal((await login(p.platform)).status, 302);
+    const started = await login(p.platform);
+    assert.equal(started.status, 302);
     const w = waiter();
     breakIt(p, w);
     const writes = recordWrites(p.db);
-    const pending = p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" } }));
+    const pending = p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(started).value } }));
     await w.reached;
     t.mock.timers.tick(CALLBACK_DEADLINE_MS - 1);
     assert.ok(!w.signals[0].aborted, `${name}: not before the deadline`);
@@ -540,6 +620,7 @@ test("a callback past its deadline is 503 and writes no session", async (t) => {
     const cb = await pending;
     assert.equal(cb.status, 503, name);
     assert.equal(sessionCookie(cb), null, name);
+    assert.ok(clearsLogin(cb), name);
     assert.ok(![...writes].some((k) => k.startsWith("session#") || k.endsWith("|account")), `${name}: ${[...writes].join(",")}`);
     assert.equal(await p.db.get(playerPk(APP, DID_A), "account"), null, name);
     assert.equal(oauth.signOuts, name === "OAuth client" ? 0 : 1, `${name}: signed out`);
@@ -578,6 +659,189 @@ test("a callback with an unknown or reused state is refused", async (t) => {
   const replay = await p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" } }));
   assert.equal(replay.status, 400);
   assert.equal(sessionCookie(replay), null);
+  assert.ok(clearsLogin(replay));
+});
+
+// --- The pre-login cookie (login CSRF) ------------------------------------------------
+
+test("login sets a short-lived __Host- pre-login cookie with a fresh nonce", async (t) => {
+  quietly(t);
+  const p = authPlatform();
+  const a = loginCookie(await login(p.platform));
+  const b = loginCookie(await login(p.platform));
+  assert.ok(a && b);
+  assert.notEqual(a.value, b.value, "a fresh nonce per login");
+  for (const attr of ["httponly", "secure", "samesite=lax", "path=/", "max-age=600"]) assert.ok(a.attrs.includes(attr), attr);
+  assert.ok(!a.attrs.some((x) => x.startsWith("domain")));
+  // Nothing on a refusal.
+  assert.equal(loginCookie(await login(p.platform, "stranger.test")), null);
+  assert.equal(loginCookie(await login(p.platform, "nobody.test")), null);
+});
+
+// A callback that must be refused for its browser: 400, nothing written, token signed out, cookie cleared.
+async function refusedForBrowser(t, cookies) {
+  const lines = logLines(t);
+  const follows = [fakeDid(1)];
+  const oauth = fakeOAuth({ profiles: [{ did: fakeDid(1), handle: "moot-1.test", viewer: seen() }] });
+  const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
+  let profileReads = 0;
+  const real = p.deps.bsky.get;
+  p.deps.bsky.get = async (n, params) => {
+    if (n === "app.bsky.actor.getProfiles") profileReads++;
+    return real(n, params);
+  };
+  const r = await login(p.platform);
+  const writes = recordWrites(p.db);
+  const jar = typeof cookies === "function" ? cookies(loginCookie(r).value) : cookies;
+  const cb = await p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: jar }));
+  assert.equal(cb.status, 400);
+  assert.deepEqual(body(cb), { error: "login failed" });
+  assert.equal(sessionCookie(cb), null);
+  assert.ok(clearsLogin(cb));
+  // Only the OAuth library's own items moved (the state taken, the oauth session set and deleted).
+  assert.ok([...writes].every((k) => k.startsWith("oauth#")), [...writes].join(","));
+  assert.equal(await p.db.get(playerPk(APP, DID_A), "account"), null);
+  assert.equal(await p.db.get(playerPk(APP, DID_A), MOOTS_SK), null);
+  assert.deepEqual(await p.db.query(playerPk(APP, DID_A)), [], "no session pointer");
+  assert.equal(oauth.authCalls.length, 0, "no authenticated read");
+  assert.equal(profileReads, 0, "no profile read");
+  assert.equal(oauth.signOuts, 1, "the token is still signed out");
+  assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null);
+  assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, "state_mismatch");
+}
+
+test("a callback without the pre-login cookie is 400 and writes nothing", async (t) => {
+  await refusedForBrowser(t, {});
+});
+
+test("a callback with another login's nonce is 400 and writes nothing", async (t) => {
+  // An attacker's own login, finished in the victim's browser: the victim holds a different nonce.
+  await refusedForBrowser(t, (mine) => ({ [LOGIN_COOKIE]: mine.slice(0, -2) + (mine.endsWith("AA") ? "BB" : "AA") }));
+  await refusedForBrowser(t, { [LOGIN_COOKIE]: "" });
+  await refusedForBrowser(t, { [LOGIN_COOKIE]: "x".repeat(4096) });
+});
+
+test("a callback from the browser that started it succeeds and clears the cookie", async (t) => {
+  quietly(t);
+  const p = authPlatform();
+  const cb = await loginAndCallback(p);
+  assert.equal(cb.status, 302);
+  assert.ok(sessionCookie(cb));
+  assert.ok(clearsLogin(cb));
+  // An older login's nonce no longer matches a newer login in the same browser.
+  const first = await login(p.platform);
+  await login(p.platform);
+  const stale = await p.platform.handle(request({ path: CALLBACK, query: { state: `state-${p.oauth.authorized.length}`, code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(first).value } }));
+  assert.equal(stale.status, 400);
+});
+
+test("every callback answer clears the pre-login cookie", async (t) => {
+  quietly(t);
+  // 400: unknown state.
+  const p = authPlatform();
+  assert.ok(clearsLogin(await p.platform.handle(request({ path: CALLBACK, query: { state: "made-up", code: "c" } }))));
+  // 403: not invited.
+  const q = authPlatform({ oauth: fakeOAuth({ did: DID_C }) });
+  const notInvited = await loginAndCallback(q);
+  assert.equal(notInvited.status, 403);
+  assert.ok(clearsLogin(notInvited));
+  // 503: the AppView is down.
+  const r = authPlatform();
+  const started = await login(r.platform);
+  r.deps.bsky.get = async () => {
+    throw new Error("appview down");
+  };
+  const down = await r.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(started).value } }));
+  assert.equal(down.status, 503);
+  assert.ok(clearsLogin(down));
+  // 500: something the callback didn't expect.
+  const s = authPlatform();
+  const ok = await login(s.platform);
+  const client = s.oauth.client.bind(s.oauth);
+  s.oauth.client = (o) => {
+    const c = client(o);
+    const cb = c.callback;
+    c.callback = async (params) => {
+      const r = await cb(params);
+      return Object.defineProperty({ ...r }, "state", {
+        get() {
+          throw new Error("unexpected");
+        },
+      });
+    };
+    return c;
+  };
+  const err = await s.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(ok).value } }));
+  assert.equal(err.status, 500);
+  assert.ok(clearsLogin(err));
+});
+
+// --- Reason codes --------------------------------------------------------------------
+
+test("a refused scope logs its code, and no handle or DID", async (t) => {
+  const lines = logLines(t);
+  const p = authPlatform();
+  const started = await login(p.platform, "player-a.test");
+  // Bluesky sends the player back with error=invalid_scope; the library throws OAuthCallbackError.
+  const client = p.oauth.client.bind(p.oauth);
+  p.oauth.client = (o) => {
+    const c = client(o);
+    c.callback = async (params) => {
+      throw new OAuthCallbackError(params, `scope refused for ${DID_A} (player-a.test) at https://pds.test`, JSON.stringify({ did: DID_A }));
+    };
+    return c;
+  };
+  const cb = await p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", error: "invalid_scope", error_description: "player-a.test" }, cookies: { [LOGIN_COOKIE]: loginCookie(started).value } }));
+  assert.equal(cb.status, 400);
+  const line = lines.find((l) => l.call === "GET /_platform/v1/auth/callback");
+  assert.equal(line.reason, "scope_refused");
+  const all = lines.map((l) => JSON.stringify(l)).join("\n");
+  for (const secret of [DID_A, "player-a.test", "pds.test", "scope refused"]) assert.ok(!all.includes(secret), secret);
+  // At PAR, the authorization server's invalid_scope is the same code.
+  const q = authPlatform();
+  q.oauth.client = () => ({
+    async authorize() {
+      throw new OAuthResponseError(new Response(null, { status: 400 }), { error: "invalid_scope", error_description: `no rpc for ${DID_A}` });
+    },
+  });
+  const r = await login(q.platform);
+  assert.equal(r.status, 502);
+  assert.equal(lines.at(-1).reason, "scope_refused");
+  assert.ok(!JSON.stringify(lines.at(-1)).includes(DID_A));
+});
+
+test("reason codes come from the error's class, never its text", () => {
+  const params = (q) => new URLSearchParams(q);
+  // Callback.
+  assert.equal(callbackReason(new OAuthCallbackError(params("state=s"), "Unknown authorization session \"s\"")), "state_unknown");
+  assert.equal(callbackReason(new OAuthCallbackError(params("state=s&error=access_denied"), undefined, "{}")), "login_denied");
+  assert.equal(callbackReason(new OAuthCallbackError(params("state=s&error=insufficient_scope"), undefined, "{}")), "scope_refused");
+  assert.equal(callbackReason(new OAuthCallbackError(params("state=s&code=c"), "x", "{}", new OAuthResponseError(new Response(null, { status: 400 }), { error: "invalid_grant" }))), "token_failed");
+  assert.equal(callbackReason(new OAuthCallbackError(params("state=s&code=c"), "x", "{}", new OAuthResolverError("no"))), "resolve_failed");
+  assert.equal(callbackReason(new OAuthCallbackError(params("state=s&code=c"), "Issuer mismatch", "{}")), "callback_failed");
+  assert.equal(callbackReason(new Error("invalid_scope")), "callback_failed", "text is never read");
+  // Authorize.
+  assert.equal(authorizeReason(new OAuthResolverError("Unable to resolve identity")), "resolve_failed");
+  assert.equal(authorizeReason(new OAuthResponseError(new Response(null, { status: 400 }), { error: "invalid_request" })), "par_failed");
+  assert.equal(authorizeReason(new TypeError("fetch failed")), "par_failed");
+});
+
+test("a failed handle lookup and a failed key read log their codes", async (t) => {
+  const lines = logLines(t);
+  const p = authPlatform();
+  p.handles.resolve = async () => {
+    throw new Error(`dns down for player-a.test`);
+  };
+  assert.equal((await login(p.platform)).status, 400);
+  assert.equal(lines.at(-1).reason, "resolve_failed");
+  const q = authPlatform();
+  q.ssm.params[`${ENV.KEYS_PREFIX}${APP}`] = new Error("ssm down");
+  q.ssm.putParameter = async () => {
+    throw new Error("ssm down");
+  };
+  assert.equal((await login(q.platform)).status, 503);
+  assert.equal(lines.at(-1).reason, "key_failed");
+  assert.ok(!lines.map((l) => JSON.stringify(l)).join("").includes("player-a.test"));
 });
 
 // --- Signed in --------------------------------------------------------------------
@@ -618,4 +882,21 @@ test("logout ends the session", async (t) => {
   assert.ok(c.includes("max-age=0") && c.includes("secure") && c.includes("httponly") && c.includes("path=/"));
   assert.equal(await p.db.get(sessionPk(cookies["__Host-akmon_session"]), "session"), null);
   assert.equal((await p.platform.handle(request({ cookies }))).status, 401);
+});
+
+test("the real OAuth client takes the shipped metadata and scope, and refuses an unknown state before any fetch", async () => {
+  const clock = fixedClock();
+  const db = memoryDb({ clock });
+  const key = await getOrCreateKey(fakeSsm(), "/apps/keys/real-client");
+  let fetches = 0;
+  const fetch = async () => {
+    fetches++;
+    throw new Error("no network in tests");
+  };
+  // The constructor validates the client metadata, the scope included.
+  const client = atprotoOAuth({ fetch }).client({ metadata: clientMetadata(APP, DOMAIN, "Night Shift"), key, stateStore: stateStore(db, clock, APP), sessionStore: sessionStore(db, clock, APP) });
+  const err = await client.callback(new URLSearchParams("state=made-up&code=c")).catch((e) => e);
+  assert.ok(err instanceof OAuthCallbackError);
+  assert.equal(callbackReason(err), "state_unknown");
+  assert.equal(fetches, 0);
 });

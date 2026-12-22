@@ -178,12 +178,13 @@ function checkParams(recipe, raw) {
   const given = raw === undefined ? {} : raw;
   if (!isObject(given)) return null;
   if (Object.keys(given).some((k) => !Object.hasOwn(choices, k))) return null;
-  const out = {};
+  const out = [];
   for (const [p, options] of Object.entries(choices)) {
     if (!Object.hasOwn(given, p) || typeof given[p] !== "string" || !options.includes(given[p])) return null;
-    out[p] = given[p];
+    out.push([p, given[p]]);
   }
-  return out;
+  // fromEntries makes each param its own property, "__proto__" included.
+  return Object.fromEntries(out);
 }
 
 const paramsHash = (params) => sha16(JSON.stringify(Object.keys(params).sort().map((k) => [k, params[k]])));

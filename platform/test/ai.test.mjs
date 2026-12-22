@@ -132,6 +132,23 @@ test("params outside choices are 400", async (t) => {
   assert.equal(await p.db.get(p.pk, LOCK_SK), null);
 });
 
+test("a param named __proto__ is kept as data", async (t) => {
+  quietly(t);
+  const recipes = JSON.parse('{"odd": {"kind": "text", "input": "none", "max_tokens": 50, "template": "Name a night animal: {{params.__proto__}}.", "choices": {"__proto__": ["owl", "moth"]}}}');
+  const p = await aiPlatform({ manifest: { ...MANIFEST, recipes: { ...MANIFEST.recipes, ...recipes } } });
+  assert.equal((await p.run({ recipe: "odd", params: {} })).status, 400, "the choice is required");
+  assert.equal((await p.run({ recipe: "odd", params: JSON.parse('{"__proto__": "bat"}') })).status, 400, "and must be one of its options");
+  const r = await p.run({ recipe: "odd", params: JSON.parse('{"__proto__": "owl"}') });
+  assert.equal(r.status, 202);
+  const job = await p.db.get(p.pk, `job#${body(r).job}`);
+  assert.ok(Object.hasOwn(job.params, "__proto__"));
+  assert.equal(job.params.__proto__, "owl");
+  assert.equal(Object.getPrototypeOf(job.params), Object.prototype);
+  await p.drain();
+  const prompt = JSON.stringify(responsesCalls(p.openai)[0].body);
+  assert.ok(prompt.includes("owl"), "the param reached the prompt");
+});
+
 test("unknown ref is 404", async (t) => {
   quietly(t);
   const p = await aiPlatform();

@@ -1,11 +1,35 @@
 // One JSON line per event, with only these fields. Nothing a player wrote, no
 // prompts, posts, handles or IPs, ever reaches the logs.
-const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome"];
+const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason"];
+
+// Why something failed: a code from this fixed table, never an error's own
+// text (a library's message can carry handles, DIDs and URLs). Anything else
+// is logged as "internal".
+export const REASONS = new Set([
+  "scope_refused", // the authorization server or the PDS refused the rpc: scope
+  "login_denied", // the player, or the server, said no at Bluesky
+  "par_failed", // the pushed authorization request failed
+  "token_failed", // the code exchange failed
+  "resolve_failed", // the handle, DID document or server metadata didn't resolve
+  "state_unknown", // a callback with a missing, unknown or reused state
+  "state_mismatch", // a callback without the pre-login cookie that started it
+  "callback_failed", // any other refusal inside the OAuth client's callback
+  "key_failed", // the app's signing key couldn't be read or made
+  "deadline", // the callback ran past its deadline
+  "appview_failed", // a public AppView read failed
+  "appview_malformed", // an AppView answer wasn't the expected shape
+  "profiles_failed", // the authenticated getProfiles read failed
+  "profiles_unauthenticated", // getProfiles answered without the viewer's own state
+  "store_failed", // a table or bucket write failed
+  "revoke_failed", // signing the token out failed (best effort)
+  "internal",
+]);
 
 export function log(fields) {
   const out = {};
   for (const k of FIELDS) {
     if (fields && Object.hasOwn(fields, k) && fields[k] !== undefined) out[k] = fields[k];
   }
+  if (out.reason !== undefined && !REASONS.has(out.reason)) out.reason = "internal";
   console.log(JSON.stringify(out));
 }

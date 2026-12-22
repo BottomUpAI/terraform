@@ -16,11 +16,16 @@
 // answers only { ref, handle, display_name }; a ref is opaque and per app.
 //
 // At login (Task 6's callback):
-//   1. ids = await candidateMoots(deps.bsky, did)
-//   2. fetch the authenticated getProfiles for ids, and getMutes
-//   3. await refreshMoots(deps, { app, did, candidates: ids, profiles, mutedDids, blockedByDids, blockingDids })
-// refreshMoots throws when it can't finish (ref secret unreadable, Db or S3
-// failing); the login must then fail closed (503) and set no session.
+//   1. { ids, truncated } = await candidateMoots(deps.bsky, did)
+//   2. fetch the authenticated getProfiles for ids (viewer.muted and the block fields)
+//   3. await refreshMoots(deps, { app, did, candidates: ids, truncated, profiles, mutedDids, blockedByDids, blockingDids })
+// An AppView answer that isn't the expected shape is an error, never an empty
+// list: candidateMoots and fetchOwnPosts throw (with reason
+// "appview_malformed"), so nothing is dropped and nothing is cached. When a
+// list stops at the page bound with more to read (`truncated`), absence from
+// it proves nothing, and refreshMoots drops only the candidates seen muted or
+// blocked. refreshMoots throws when it can't finish (ref secret unreadable, Db
+// or S3 failing); the login must then fail closed (503) and set no session.
 import { createHash, createHmac } from "node:crypto";
 import { failure } from "./http.mjs";
 import { playerPk } from "./app.mjs";
@@ -69,32 +74,55 @@ export function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeou
   };
 }
 
-// Every page of one list, at most MAX_PAGES of PAGE each.
+// An AppView answer that isn't what the lexicon says. It carries a reason code (log.mjs).
+const malformed = (what) => Object.assign(new Error(`${what} answer malformed`), { reason: "appview_malformed" });
+const failed = (err) => (err?.reason ? err : Object.assign(new Error("AppView failed"), { reason: "appview_failed", cause: err }));
+const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Every page of one list, at most MAX_PAGES of PAGE each: { dids, truncated }.
+ * `truncated` is true when the last page read still had a cursor. An answer
+ * without the list, or with an item that has no DID, throws.
+ */
 async function allPages(bsky, nsid, key, actor) {
-  const out = [];
+  const dids = [];
   let cursor;
   for (let i = 0; i < MAX_PAGES; i++) {
-    const r = await bsky.get(nsid, { actor, limit: PAGE, ...(cursor ? { cursor } : {}) });
-    const items = Array.isArray(r?.[key]) ? r[key] : [];
-    for (const it of items) if (typeof it?.did === "string") out.push(it.did);
-    cursor = typeof r?.cursor === "string" && r.cursor !== "" ? r.cursor : undefined;
-    if (!cursor || items.length === 0) break;
+    let r;
+    try {
+      r = await bsky.get(nsid, { actor, limit: PAGE, ...(cursor ? { cursor } : {}) });
+    } catch (err) {
+      throw failed(err);
+    }
+    if (!isObject(r) || !Array.isArray(r[key])) throw malformed(nsid);
+    for (const it of r[key]) {
+      if (!isObject(it) || typeof it.did !== "string") throw malformed(nsid);
+      dids.push(it.did);
+    }
+    if (r.cursor != null && typeof r.cursor !== "string") throw malformed(nsid);
+    cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : undefined;
+    if (!cursor || r[key].length === 0) return { dids, truncated: false };
   }
-  return out;
+  return { dids, truncated: true };
 }
 
-/** The player's mutuals: follows that also follow back, in the player's follows order. */
+/**
+ * The player's mutuals, follows that also follow back, in the player's follows
+ * order: { ids, truncated }. `truncated` is true when either list was cut at
+ * the page bound, so a mutual may be missing from `ids`.
+ */
 export async function candidateMoots(bsky, did) {
   const follows = await allPages(bsky, "app.bsky.graph.getFollows", "follows", did);
-  const followers = new Set(await allPages(bsky, "app.bsky.graph.getFollowers", "followers", did));
+  const followers = await allPages(bsky, "app.bsky.graph.getFollowers", "followers", did);
+  const back = new Set(followers.dids);
   const seen = new Set();
-  const out = [];
-  for (const d of follows) {
-    if (d === did || seen.has(d) || !followers.has(d)) continue;
+  const ids = [];
+  for (const d of follows.dids) {
+    if (d === did || seen.has(d) || !back.has(d)) continue;
     seen.add(d);
-    out.push(d);
+    ids.push(d);
   }
-  return out;
+  return { ids, truncated: follows.truncated || followers.truncated };
 }
 
 /** An opaque, per-app ID for a moot: the first 16 characters of base64url(HMAC-SHA256(secret, "app|did")). */
@@ -177,6 +205,26 @@ export async function refSecret(ssm, param) {
 }
 
 /**
+ * The candidates the player's own view marks as muted or blocked ([{ ref, did }]).
+ * When a list was truncated, only these lose their creatures (dropOnly).
+ */
+export function excludedMoots({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret, app) {
+  if (typeof refSecret !== "string" || refSecret === "") throw new Error("no ref secret");
+  const excluded = new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
+  for (const p of Array.isArray(profiles) ? profiles : []) {
+    if (p && typeof p.did === "string" && (p.viewer?.muted || p.viewer?.blockedBy || p.viewer?.blocking)) excluded.add(p.did);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const did of Array.isArray(candidates) ? candidates : []) {
+    if (typeof did !== "string" || !DID_RE.test(did) || seen.has(did) || !excluded.has(did)) continue;
+    seen.add(did);
+    out.push({ ref: mootRef(refSecret, app, did), did });
+  }
+  return out;
+}
+
+/**
  * Deletes what the player has for moots not in `kept` ([{ ref, did }], from
  * keptMoots: still a mutual, not muted or blocked): motif#<sha256(did)[:16]> items, gen#<recipe>#<hash>#<ref>#<p16>
  * items, job#<id> items with a moot `ref` (a text job keeps its text there; a
@@ -187,24 +235,39 @@ export async function refSecret(ssm, param) {
  * own media/<app>/<sha256(did)[:16]>/ prefix.
  */
 export async function dropStale(db, s3, app, did, kept, bucket) {
-  const pk = playerPk(app, did);
   const keptRefs = new Set(kept.map((m) => m.ref));
   const keptMotifs = new Set(kept.map((m) => `motif#${sha16(m.did)}`));
+  return dropWhere(db, s3, app, did, bucket, (ref) => !keptRefs.has(ref), (sk) => !keptMotifs.has(sk));
+}
+
+/**
+ * The same deletions as dropStale, for only the moots in `gone` ([{ ref, did }]).
+ * Used when a list was truncated: absence from it is no proof, so only those
+ * seen muted or blocked go.
+ */
+export async function dropOnly(db, s3, app, did, gone, bucket) {
+  const goneRefs = new Set(gone.map((m) => m.ref));
+  const goneMotifs = new Set(gone.map((m) => `motif#${sha16(m.did)}`));
+  return dropWhere(db, s3, app, did, bucket, (ref) => goneRefs.has(ref), (sk) => goneMotifs.has(sk));
+}
+
+async function dropWhere(db, s3, app, did, bucket, dropRef, dropMotif) {
+  const pk = playerPk(app, did);
   const mediaDir = `media/${app}/${sha16(did)}/`;
 
   for (const it of await db.query(pk, { skPrefix: "motif#" })) {
-    if (!keptMotifs.has(it.sk)) await db.delete(pk, it.sk);
+    if (dropMotif(it.sk)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "gen#" })) {
     const parts = it.sk.split("#");
     const ref = parts.length >= 5 ? parts[parts.length - 2] : "-";
-    if (ref !== "-" && !keptRefs.has(ref)) await db.delete(pk, it.sk);
+    if (ref !== "-" && dropRef(ref)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "job#" })) {
-    if (typeof it.ref === "string" && it.ref !== "-" && !keptRefs.has(it.ref)) await db.delete(pk, it.sk);
+    if (typeof it.ref === "string" && it.ref !== "-" && dropRef(it.ref)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "media#" })) {
-    if (typeof it.ref !== "string" || it.ref === "-" || keptRefs.has(it.ref)) continue;
+    if (typeof it.ref !== "string" || it.ref === "-" || !dropRef(it.ref)) continue;
     // The object first, so a failure leaves the item to find again next login.
     if (typeof it.key === "string" && it.key.startsWith(mediaDir) && !it.key.includes("..")) {
       if (!bucket) throw new Error("no bucket");
@@ -216,15 +279,18 @@ export async function dropStale(db, s3, app, did, kept, bucket) {
 
 /**
  * The login step: builds the moot list, drops what belonged to moots that
- * are no longer mutuals or are now muted or blocked (keptMoots), then stores it at bsky#moots for 24 h. Returns how many moots
- * it kept. Throws when any part fails.
+ * are no longer mutuals or are now muted or blocked (keptMoots), then stores
+ * it at bsky#moots for 24 h. With `truncated` (a list cut at the page bound),
+ * it drops only what belonged to candidates seen muted or blocked
+ * (excludedMoots). Returns how many moots it kept. Throws when any part fails.
  */
-export async function refreshMoots(deps, { app, did, candidates, profiles, mutedDids, blockedByDids, blockingDids }) {
+export async function refreshMoots(deps, { app, did, candidates, truncated = false, profiles, mutedDids, blockedByDids, blockingDids }) {
   const { db, s3, ssm, clock, env } = deps;
   const secret = await refSecret(ssm, env.REF_SECRET_PARAM);
-  const moots = buildMootList({ candidates, profiles, mutedDids, blockedByDids, blockingDids }, secret, app);
-  const kept = keptMoots({ candidates, profiles, mutedDids, blockedByDids, blockingDids }, secret, app);
-  await dropStale(db, s3, app, did, kept, env.BUCKET);
+  const lists = { candidates, profiles, mutedDids, blockedByDids, blockingDids };
+  const moots = buildMootList(lists, secret, app);
+  if (truncated) await dropOnly(db, s3, app, did, excludedMoots(lists, secret, app), env.BUCKET);
+  else await dropStale(db, s3, app, did, keptMoots(lists, secret, app), env.BUCKET);
   await db.put({ pk: playerPk(app, did), sk: MOOTS_SK, moots, expires_at: clock.now() + CACHE_SECONDS });
   return moots.length;
 }
@@ -247,16 +313,23 @@ function parseLimit(query, max) {
 
 const uses = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
 
-/** The player's own recent public posts, as text: no reposts, replies or other authors. */
+/**
+ * The player's own recent public posts, as text: no reposts, replies or other
+ * authors. An answer without a `feed` array, or with an item that isn't a
+ * feed item with a post, throws (never an empty list).
+ */
 export async function fetchOwnPosts(bsky, did) {
   const out = [];
   const seen = new Set();
   let cursor;
   for (let i = 0; i < POST_PAGES && out.length < MAX_POSTS; i++) {
     const r = await bsky.get("app.bsky.feed.getAuthorFeed", { actor: did, limit: PAGE, filter: "posts_no_replies", ...(cursor ? { cursor } : {}) });
-    const feed = Array.isArray(r?.feed) ? r.feed : [];
+    if (!isObject(r) || !Array.isArray(r.feed)) throw malformed("getAuthorFeed");
+    if (r.feed.some((item) => !isObject(item) || !isObject(item.post))) throw malformed("getAuthorFeed");
+    if (r.cursor != null && typeof r.cursor !== "string") throw malformed("getAuthorFeed");
+    const feed = r.feed;
     for (const item of feed) {
-      const post = item?.post;
+      const post = item.post;
       const record = post?.record;
       if (item.reason && item.reason.$type !== "app.bsky.feed.defs#reasonPin") continue;
       if (post?.author?.did !== did || record?.$type !== "app.bsky.feed.post" || record.reply) continue;

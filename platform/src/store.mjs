@@ -128,12 +128,13 @@ const route = (fn) => async (req, deps) => {
 async function getAll(req, deps, win) {
   const pk = req.player.pk;
   const { visible } = await read(deps, pk, win);
-  const out = {};
+  const entries = [];
   for (const [key, item] of [...visible.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
     await touch(deps, pk, item);
-    out[key] = JSON.parse(item.value);
+    entries.push([key, JSON.parse(item.value)]);
   }
-  return { status: 200, body: out };
+  // fromEntries makes each key its own property, "__proto__" included.
+  return { status: 200, body: Object.fromEntries(entries) };
 }
 
 async function getOne(req, deps, win) {

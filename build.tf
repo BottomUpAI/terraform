@@ -198,7 +198,7 @@ resource "aws_cloudfront_function" "build_platform_request" {
 # function URL needs its own.
 resource "aws_cloudfront_origin_request_policy" "build_platform" {
   name    = "build-bitterbridge-net-platform"
-  comment = "App platform: the headers and cookie it needs, and the query"
+  comment = "App platform: the headers and cookies it needs, and the query"
 
   headers_config {
     header_behavior = "whitelist"
@@ -209,8 +209,10 @@ resource "aws_cloudfront_origin_request_policy" "build_platform" {
 
   cookies_config {
     cookie_behavior = "whitelist"
+    # The session, and the short-lived pre-login cookie that binds a login's
+    # callback to the browser that started it.
     cookies {
-      items = ["__Host-akmon_session"]
+      items = ["__Host-akmon_session", "__Host-akmon_login"]
     }
   }
 

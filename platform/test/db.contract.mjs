@@ -125,6 +125,16 @@ export function runContract(label, makeDb) {
     assert.equal(await db.deletePartition("p"), 0);
   });
 
+  test(name("deletePartition leaves the items `keep` names"), async () => {
+    const { db } = await fresh();
+    for (let i = 0; i < 30; i++) await db.put({ pk: "p", sk: `k${i}` });
+    await db.put({ pk: "p", sk: "meter#day#2027-01-01", images: 3 });
+    await db.put({ pk: "p", sk: "lock#ai", job: "j" });
+    assert.equal(await db.deletePartition("p", { keep: (sk) => sk.startsWith("meter#day#") || sk === "lock#ai" }), 30);
+    assert.deepEqual((await db.query("p")).map((it) => it.sk), ["lock#ai", "meter#day#2027-01-01"]);
+    assert.equal((await db.get("p", "meter#day#2027-01-01")).images, 3);
+  });
+
   test(name("addWithCaps adds all or nothing"), async () => {
     const { db } = await fresh();
     const ok = await db.addWithCaps([

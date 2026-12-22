@@ -10,12 +10,12 @@
 // Sessions go last, so a failure part way leaves the player signed in to try
 // again; any failure is 503.
 //
-// Two things in the partition are put back: the day's meter (meter#day#*) and
-// the running-job lock (lock#ai). They hold no content, they expire on their
-// own (3 days, 10 minutes), and erasing them would let a player reset the
-// day's caps or start a second job by deleting their data. The meter is put
-// back by adding the counts it had, so a reserve or settle that lands at the
-// same time still counts.
+// Two things in the partition are never deleted: the day's meter
+// (meter#day#*) and the running-job lock (lock#ai). They hold no content, they
+// expire on their own (3 days, 10 minutes), and erasing them would let a
+// player reset the day's caps or start a second job by deleting their data.
+// They are left in place (not deleted and then restored), so no erase, however
+// it overlaps another or fails, can reset them.
 //
 // An AI job running during the erase writes nothing back: the worker's end
 // needs its job item, and when the item is gone it undoes what it wrote (ai.mjs).
@@ -27,7 +27,8 @@ import { mediaDir } from "./media.mjs";
 const SESSION_PTR_PREFIX = "session#";
 // A function, not a constant: app.mjs and this module import each other.
 const clearCookie = () => `${SESSION_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
-const COUNTERS = ["spent_micro", "images", "texts"];
+// What an erase leaves in the partition (see the header). A function for the same reason.
+const kept = (sk) => sk.startsWith("meter#day#") || sk === LOCK_SK;
 
 /** The pointer a login writes in the player's partition: its sk is the session's pk. */
 export const sessionPointer = (app, did, cookie, expiresAt) => ({ pk: playerPk(app, did), sk: sessionPk(cookie), expires_at: expiresAt });
@@ -43,9 +44,6 @@ export async function eraseAll(db, s3, app, did, { bucket, cookie } = {}) {
   const dir = mediaDir(app, did);
 
   const pointers = await db.query(pk, { skPrefix: SESSION_PTR_PREFIX });
-  const keep = await db.query(pk, { skPrefix: "meter#day#" });
-  const lock = await db.get(pk, LOCK_SK);
-  if (lock) keep.push(lock);
 
   let objects = 0;
   for (const key of await s3.listObjects(bucket, dir)) {
@@ -54,18 +52,7 @@ export async function eraseAll(db, s3, app, did, { bucket, cookie } = {}) {
     objects++;
   }
 
-  const items = await db.deletePartition(pk);
-
-  for (const it of keep) {
-    if (it.sk === LOCK_SK) {
-      await db.put(it, { ifAbsent: true });
-      continue;
-    }
-    const add = {};
-    for (const f of COUNTERS) if (Number.isSafeInteger(it[f])) add[f] = it[f];
-    const set = typeof it.expires_at === "number" ? { expires_at: it.expires_at } : {};
-    if (Object.keys(add).length > 0) await db.addWithCaps([{ pk, sk: it.sk, add, set }]);
-  }
+  const items = await db.deletePartition(pk, { keep: kept });
 
   const sessions = new Set(pointers.map((p) => p.sk));
   if (typeof cookie === "string" && cookie !== "" && cookie.length <= 512) sessions.add(sessionPk(cookie));

@@ -11,7 +11,8 @@
 //   put(item, { ifAbsent })          -> true; false when ifAbsent and a live item exists
 //   query(pk, { skPrefix, limit })   -> live items, sk ascending
 //   delete(pk, sk)                   -> void
-//   deletePartition(pk)              -> number of items removed (expired ones included)
+//   deletePartition(pk, { keep })    -> number of items removed (expired ones included);
+//                                       an item whose sk `keep(sk)` is true is left alone
 //   addWithCaps(ops)                 -> true, or false when any capped field would pass its cap
 //                                       or an `exists` op's item is not there
 //   scan({ pkPrefix })               -> live items whose pk starts with pkPrefix (any order)
@@ -146,7 +147,7 @@ export function dynamoDb({ client, table, clock }) {
     await client.send(new DeleteCommand({ TableName: table, Key: { pk, sk } }));
   }
 
-  async function deletePartition(pk) {
+  async function deletePartition(pk, { keep } = {}) {
     checkKey(pk, "x");
     let count = 0;
     let start;
@@ -161,7 +162,7 @@ export function dynamoDb({ client, table, clock }) {
         ExclusiveStartKey: start,
       }));
       start = r.LastEvaluatedKey;
-      const keys = (r.Items ?? []).map(({ pk: p, sk }) => ({ pk: p, sk }));
+      const keys = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
       for (let i = 0; i < keys.length; i += 25) {
         let pending = keys.slice(i, i + 25).map((Key) => ({ DeleteRequest: { Key } }));
         for (let attempt = 0; pending.length > 0; attempt++) {
@@ -286,10 +287,17 @@ export function memoryDb({ clock }) {
     parts.get(pk)?.delete(sk);
   }
 
-  async function deletePartition(pk) {
+  async function deletePartition(pk, { keep } = {}) {
     checkKey(pk, "x");
-    const n = parts.get(pk)?.size ?? 0;
-    parts.delete(pk);
+    const part = parts.get(pk);
+    if (!part) return 0;
+    let n = 0;
+    for (const sk of [...part.keys()]) {
+      if (keep?.(sk)) continue;
+      part.delete(sk);
+      n++;
+    }
+    if (part.size === 0) parts.delete(pk);
     return n;
   }
 

@@ -17,14 +17,27 @@
 // 7 days, so DELETE /me (erase.mjs) can find every session the player has.
 //
 // Login resolves the handle to a DID (deps.handles) before anything else, and
-// a DID not on the app's allowlist is refused with nothing stored. The
-// callback checks the DID that actually signed in against the allowlist
-// again. It then reads, once, what only the player's token can read: mutes
-// (getMutes) and the viewer's block state on each candidate moot
-// (getProfiles, through the PDS to the AppView). Those go to refreshMoots
-// and are never stored. The token is then signed out (revoked, and the
-// oauth session item deleted), whatever happened: the platform keeps no
-// Bluesky credential past the callback, and asks for no refresh token.
+// a DID not on the app's allowlist is refused with nothing stored. Login also
+// sets a short-lived pre-login cookie (__Host-akmon_login, 10 minutes) whose
+// value is a fresh random nonce, and carries the nonce's hash in the OAuth app
+// state. With PAR the OAuth `state` isn't known until authorize returns, so
+// the binding rides in the app state and is checked after client.callback
+// returns: a callback whose browser doesn't hold the nonce is 400 with
+// nothing written (login CSRF), and the token is still signed out. Every
+// callback answer clears the pre-login cookie.
+//
+// The callback checks the DID that actually signed in against the allowlist
+// again. It then reads, once, what only the player's token can read: the
+// viewer's own state on each candidate moot (getProfiles, through the PDS to
+// the AppView): muted directly or by a list, blocking directly or by a list,
+// blocked by. Those go to refreshMoots and are never stored. An answer without
+// the viewer's state (an unauthenticated-looking read) fails the login closed.
+// The token is then signed out (revoked, and the oauth session item deleted),
+// whatever happened: the platform keeps no Bluesky credential past the
+// callback, and asks for no refresh token.
+//
+// Every failure the routes catch is logged as a code from log.mjs's REASONS,
+// derived from the error's class or the step that failed, never its text.
 //
 // The OAuth client is deps.oauth, built per request for the host's app:
 //
@@ -43,29 +56,38 @@
 //
 // atprotoOAuth() and atprotoHandles() below are the real ones (handler.mjs);
 // the tests use fakes.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createSafeFetch } from "@atproto-labs/fetch-node";
-import { AtprotoHandleResolverNode, NodeOAuthClient, requestLocalLock } from "@atproto/oauth-client-node";
+import {
+  AtprotoHandleResolverNode,
+  NodeOAuthClient,
+  OAuthCallbackError,
+  OAuthResolverError,
+  OAuthResponseError,
+  requestLocalLock,
+} from "@atproto/oauth-client-node";
 import { SESSION_COOKIE, playerPk, sessionPk } from "./app.mjs";
 import { candidateMoots, refreshMoots } from "./bsky.mjs";
 import { sessionPointer } from "./erase.mjs";
 import { failure } from "./http.mjs";
 import { KEY_ALG, getOrCreateKey } from "./keys.mjs";
+import { REASONS, log } from "./log.mjs";
 import { sessionStore, stateStore } from "./oauth-stores.mjs";
 import { dataVersion } from "./store.mjs";
 
-// Identity, plus read-only calls to two AppView methods through the PDS.
+// Identity, plus one read-only AppView method through the PDS.
 // Syntax: atproto permission spec (https://atproto.com/specs/permission),
 // rpc:<lxm>?aud=<service DID>%23<service id>.
 export const APPVIEW_SERVICE = "did:web:api.bsky.app#bsky_appview";
-export const SCOPE = "atproto rpc:app.bsky.graph.getMutes?aud=did:web:api.bsky.app%23bsky_appview rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview";
+export const SCOPE = "atproto rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview";
 export const SESSION_SECONDS = 7 * 86400;
 export const ACCOUNT_SK = "account";
-const AUTHED_CALLS = new Set(["app.bsky.graph.getMutes", "app.bsky.actor.getProfiles"]);
+// The pre-login cookie: a per-login nonce, for as long as the OAuth state lives.
+export const LOGIN_COOKIE = "__Host-akmon_login";
+export const LOGIN_COOKIE_SECONDS = 600;
+const AUTHED_CALLS = new Set(["app.bsky.actor.getProfiles"]);
 const PROFILES_PER_CALL = 25; // getProfiles' own limit
 const PROFILE_CALLS_AT_ONCE = 4;
-const MUTES_PAGE = 100;
-const MUTES_MAX_PAGES = 20;
 const TIMEOUT_MS = 5000;
 const AUTHORIZE_TIMEOUT_MS = 10000;
 // The OAuth client's own fetches (DID documents, server metadata, PAR, token, revocation, reads).
@@ -119,6 +141,49 @@ export function clientMetadata(app, domain, title) {
 }
 
 const sessionCookie = (value, maxAge) => `${SESSION_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
+const loginCookie = (value, maxAge) => `${LOGIN_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
+const nonceHash = (nonce) => createHash("sha256").update(nonce).digest("base64url");
+
+// --- Reason codes (log.mjs REASONS) ------------------------------------------------
+
+// An answer with the code the request log line carries (app.mjs).
+const because = (res, reason) => ({ ...res, reason: REASONS.has(reason) ? reason : "internal" });
+
+// An error that carries a reason code, keeping one it already has.
+export function tagged(err, reason) {
+  if (err && typeof err === "object" && REASONS.has(err.reason)) return err;
+  return Object.assign(new Error(reason), { reason, cause: err });
+}
+
+// OAuth's own error codes (RFC 6749), which are protocol constants, not text.
+const oauthCode = (code, otherwise) =>
+  code === "invalid_scope" || code === "insufficient_scope" ? "scope_refused" : code === "access_denied" ? "login_denied" : otherwise;
+
+/** The reason a failed authorize (identity resolution, then PAR) gives. */
+export function authorizeReason(err) {
+  if (REASONS.has(err?.reason)) return err.reason;
+  if (err instanceof OAuthResponseError) return oauthCode(err.error, "par_failed");
+  if (err instanceof OAuthResolverError) return "resolve_failed";
+  return "par_failed";
+}
+
+/** The reason a failed client.callback gives. */
+export function callbackReason(err) {
+  if (REASONS.has(err?.reason)) return err.reason;
+  if (err instanceof OAuthResponseError) return oauthCode(err.error, "token_failed");
+  if (!(err instanceof OAuthCallbackError)) return "callback_failed";
+  const code = err.params?.get?.("error");
+  if (code) return oauthCode(code, "callback_failed");
+  if (err.cause instanceof OAuthResponseError) return oauthCode(err.cause.error, "token_failed");
+  if (err.cause instanceof OAuthResolverError) return "resolve_failed";
+  // Missing, unknown or reused: the library passes no app state then.
+  if (err.state === undefined) return "state_unknown";
+  return "callback_failed";
+}
+
+function logReason(deps, req, reason) {
+  log({ at: new Date(deps.clock.now() * 1000).toISOString(), app: req.app, call: "GET /_platform/v1/auth/callback", outcome: "error", reason });
+}
 
 const keyName = (env, app) => `${env.KEYS_PREFIX}${app}`;
 const ready = (deps) => Boolean(deps.oauth && deps.env?.DOMAIN && deps.env?.KEYS_PREFIX);
@@ -148,7 +213,7 @@ async function jwksRoute(req, deps) {
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return unavailable();
+    return because(unavailable(), "key_failed");
   }
   const { kty, crv, x, y, kid, alg } = key.publicJwk;
   return { status: 200, body: { keys: [{ kty, crv, x, y, kid, alg, use: "sig" }] } };
@@ -163,7 +228,7 @@ async function loginRoute(req, deps) {
   try {
     did = await deps.handles.resolve(handle);
   } catch {
-    did = null;
+    return because(failure(400, "couldn't find that handle"), "resolve_failed");
   }
   if (!isDid(did)) return failure(400, "couldn't find that handle");
   // By DID, so a handle change or a lookalike makes no difference.
@@ -173,16 +238,36 @@ async function loginRoute(req, deps) {
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return unavailable();
+    return because(unavailable(), "key_failed");
   }
+  // This login's nonce: the browser keeps it, the app state keeps its hash.
+  const nonce = randomBytes(32).toString("base64url");
   let url;
   try {
-    url = String(await oauthClient(req, deps, key).authorize(did, { scope: SCOPE, state: JSON.stringify({ did, handle }) }));
-  } catch {
-    return failure(502, "bluesky unavailable");
+    url = String(await oauthClient(req, deps, key).authorize(did, { scope: SCOPE, state: JSON.stringify({ did, handle, browser: nonceHash(nonce) }) }));
+  } catch (err) {
+    return because(failure(502, "bluesky unavailable"), authorizeReason(err));
   }
-  if (!url.startsWith("https://")) return failure(502, "bluesky unavailable");
-  return { status: 302, headers: { location: url } };
+  if (!url.startsWith("https://")) return because(failure(502, "bluesky unavailable"), "par_failed");
+  return { status: 302, headers: { location: url }, cookies: [loginCookie(nonce, LOGIN_COOKIE_SECONDS)] };
+}
+
+const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * The viewer's own state on one profile, as an authenticated read gives it:
+ * `muted` and `blockedBy` are always booleans then, and `blocking`,
+ * `mutedByList` and `blockingByList` are there only when set. Without them
+ * the read looks unauthenticated, and nobody muted or blocking could be told
+ * apart: that throws, so the login fails closed.
+ */
+function checkViewer(p) {
+  if (!isObject(p) || typeof p.did !== "string") throw tagged(null, "appview_malformed");
+  const v = p.viewer;
+  if (!isObject(v) || typeof v.muted !== "boolean" || typeof v.blockedBy !== "boolean") throw tagged(null, "profiles_unauthenticated");
+  if (v.blocking !== undefined && typeof v.blocking !== "string") throw tagged(null, "appview_malformed");
+  if (v.mutedByList !== undefined && !isObject(v.mutedByList)) throw tagged(null, "appview_malformed");
+  if (v.blockingByList !== undefined && !isObject(v.blockingByList)) throw tagged(null, "appview_malformed");
 }
 
 /** Every candidate's profile as the player sees it (viewer.muted, mutedByList, blockedBy, blocking, blockingByList), 25 a call. */
@@ -192,48 +277,62 @@ async function viewerProfiles(session, dids, signal) {
   const out = [];
   for (let i = 0; i < batches.length; i += PROFILE_CALLS_AT_ONCE) {
     signal.throwIfAborted();
-    const answers = await Promise.all(batches.slice(i, i + PROFILE_CALLS_AT_ONCE).map((actors) => session.get("app.bsky.actor.getProfiles", { actors }, { signal })));
+    let answers;
+    try {
+      answers = await Promise.all(batches.slice(i, i + PROFILE_CALLS_AT_ONCE).map((actors) => session.get("app.bsky.actor.getProfiles", { actors }, { signal })));
+    } catch (err) {
+      throw tagged(err, signal.aborted ? "deadline" : "profiles_failed");
+    }
     for (const r of answers) {
-      if (!Array.isArray(r?.profiles)) throw new Error("getProfiles answered without profiles");
+      if (!Array.isArray(r?.profiles)) throw tagged(null, "appview_malformed");
+      for (const p of r.profiles) checkViewer(p);
       out.push(...r.profiles);
     }
   }
   return out;
 }
 
-/**
- * Every DID the player mutes directly, up to 20 pages of 100. More than that
- * throws (fail closed) rather than show a moot muted on a page never read.
- */
-async function mutedDids(session, signal) {
-  const out = [];
-  let cursor;
-  for (let i = 0; i < MUTES_MAX_PAGES; i++) {
-    signal.throwIfAborted();
-    const r = await session.get("app.bsky.graph.getMutes", { limit: MUTES_PAGE, ...(cursor ? { cursor } : {}) }, { signal });
-    if (!Array.isArray(r?.mutes)) throw new Error("getMutes answered without mutes");
-    for (const m of r.mutes) if (typeof m?.did === "string") out.push(m.did);
-    cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : undefined;
-    if (!cursor || r.mutes.length === 0) return out;
-  }
-  throw new Error("more mutes than the page limit");
-}
-
 // The candidates the player's own view marks: muted directly or by a list, or blocked directly or by a list.
 const viewerDids = (profiles, ...flags) =>
   profiles.filter((p) => typeof p?.did === "string" && flags.some((f) => p.viewer?.[f])).map((p) => p.did);
 
-// The login's own record of who signed in: { did, handle } from login, if it is this DID.
-function loginState(state, did) {
+// The app state login wrote: { did, handle, browser }, or null.
+function appState(state) {
   try {
     const s = JSON.parse(state);
-    return s?.did === did ? normalizeHandle(s.handle) : null;
+    return isObject(s) ? s : null;
   } catch {
     return null;
   }
 }
 
+// The login's own record of who signed in: the handle from login, if it is this DID.
+function loginHandle(state, did) {
+  const s = appState(state);
+  return s?.did === did ? normalizeHandle(s.handle) : null;
+}
+
+// True when the pre-login cookie's nonce hashes to the one login put in the app state.
+function sameBrowser(nonce, state) {
+  const want = appState(state)?.browser;
+  if (typeof nonce !== "string" || nonce === "" || nonce.length > 128 || typeof want !== "string") return false;
+  const got = Buffer.from(nonceHash(nonce));
+  const expected = Buffer.from(want);
+  return got.length === expected.length && timingSafeEqual(got, expected);
+}
+
+// Every callback answer, whatever it is, clears the pre-login cookie.
 async function callbackRoute(req, deps) {
+  let res;
+  try {
+    res = await callbackAnswer(req, deps);
+  } catch {
+    res = because(failure(500, "internal error"), "internal");
+  }
+  return { ...res, cookies: [...(res.cookies ?? []), loginCookie("", 0)] };
+}
+
+async function callbackAnswer(req, deps) {
   if (!usesAuth(req)) return notFound();
   if (!ready(deps)) return unavailable();
   const deadline = new AbortController();
@@ -253,54 +352,68 @@ async function callbackSteps(req, deps, signal) {
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return unavailable();
+    return because(unavailable(), "key_failed");
   }
-  if (signal.aborted) return unavailable();
+  if (signal.aborted) return because(unavailable(), "deadline");
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(req.query ?? {})) if (typeof v === "string") params.set(k, v);
   let signedIn;
   try {
     signedIn = await oauthClient(req, deps, key, signal).callback(params);
-  } catch {
-    if (signal.aborted) return unavailable();
+  } catch (err) {
+    if (signal.aborted) return because(unavailable(), "deadline");
     // Unknown or reused state, a refusal at Bluesky, a failed code exchange.
-    return failure(400, "login failed");
+    return because(failure(400, "login failed"), callbackReason(err));
   }
   const { did, session } = signedIn;
   try {
+    // The browser that brings the code must be the one that started this login
+    // (a token exists by now, so this sits inside the try that signs it out).
+    if (!sameBrowser(req.cookies?.[LOGIN_COOKIE], signedIn.state)) return because(failure(400, "login failed"), "state_mismatch");
     if (!isDid(did) || !req.settings.allowlist.has(did)) return failure(403, "not invited");
     const cookie = randomBytes(32).toString("base64url");
     try {
       signal.throwIfAborted();
       if (uses(req, "bsky.moots")) {
-        const ids = await candidateMoots(bsky, did);
-        const profiles = await viewerProfiles(session, ids, signal);
-        const muted = await mutedDids(session, signal);
+        const found = await candidateMoots(bsky, did);
+        const profiles = await viewerProfiles(session, found.ids, signal);
         signal.throwIfAborted();
         await refreshMoots(deps, {
           app: req.app,
           did,
-          candidates: ids,
+          candidates: found.ids,
+          truncated: found.truncated,
           profiles,
-          // getMutes has direct mutes only; each candidate's own view also has list mutes and list blocks.
-          mutedDids: [...muted, ...viewerDids(profiles, "muted", "mutedByList")],
+          // The player's own view of each candidate: muted directly or by a list, blocking directly or by a list.
+          mutedDids: viewerDids(profiles, "muted", "mutedByList"),
           blockedByDids: viewerDids(profiles, "blockedBy"),
           blockingDids: viewerDids(profiles, "blocking", "blockingByList"),
+        }).catch((err) => {
+          throw tagged(err, "store_failed");
         });
       }
       // The player's own public profile: the AppView's handle is checked both ways.
-      const own = (await bsky.get("app.bsky.actor.getProfiles", { actors: [did] }))?.profiles?.find((p) => p?.did === did);
+      let own;
+      try {
+        own = (await bsky.get("app.bsky.actor.getProfiles", { actors: [did] }))?.profiles?.find((p) => p?.did === did);
+      } catch (err) {
+        throw tagged(err, "appview_failed");
+      }
       const viewHandle = normalizeHandle(own?.handle);
-      const handle = viewHandle ?? loginState(signedIn.state, did);
+      const handle = viewHandle ?? loginHandle(signedIn.state, did);
       const now = clock.now();
       // Past the deadline CloudFront may have given up: write no session nobody holds.
       signal.throwIfAborted();
-      await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text(own?.displayName, 640), last_login: now });
-      // The pointer first, so there is never a session DELETE /me can't find.
-      await db.put(sessionPointer(req.app, did, cookie, now + SESSION_SECONDS));
-      await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now + SESSION_SECONDS });
-    } catch {
-      return unavailable();
+      try {
+        await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text(own?.displayName, 640), last_login: now });
+        // The pointer first, so there is never a session DELETE /me can't find.
+        await db.put(sessionPointer(req.app, did, cookie, now + SESSION_SECONDS));
+        await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now + SESSION_SECONDS });
+      } catch (err) {
+        throw tagged(err, "store_failed");
+      }
+    } catch (err) {
+      return because(unavailable(), signal.aborted ? "deadline" : REASONS.has(err?.reason) ? err.reason : "internal");
     }
     return { status: 302, headers: { location: "/" }, cookies: [sessionCookie(cookie, SESSION_SECONDS)] };
   } finally {
@@ -309,11 +422,13 @@ async function callbackSteps(req, deps, signal) {
       await session?.signOut();
     } catch {
       // Revocation is best effort; the stored session goes either way.
+      logReason(deps, req, "revoke_failed");
     }
     try {
       if (typeof did === "string") await sessionStore(db, clock, req.app).del(did);
     } catch {
       // Gone within 10 minutes by its TTL.
+      logReason(deps, req, "store_failed");
     }
   }
 }
@@ -326,7 +441,7 @@ async function meRoute(req, deps) {
     account = await deps.db.get(req.player.pk, ACCOUNT_SK);
     version = await dataVersion(deps, req.player.pk, req.manifest);
   } catch {
-    return unavailable();
+    return because(unavailable(), "store_failed");
   }
   return {
     status: 200,
@@ -383,10 +498,16 @@ async function authedGet(session, nsid, params = {}, { signal } = {}) {
     redirect: "error",
     signal: signal ? AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), signal]) : AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`PDS answered ${res.status}`);
+  // A missing or refused permission is 401 or 403 from the PDS.
+  if (res.status === 401 || res.status === 403) throw tagged(null, "scope_refused");
+  if (!res.ok) throw tagged(null, "profiles_failed");
   const body = await res.text();
-  if (body.length > MAX_ANSWER_BYTES) throw new Error("answer too large");
-  return JSON.parse(body);
+  if (body.length > MAX_ANSWER_BYTES) throw tagged(null, "profiles_failed");
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw tagged(null, "appview_malformed");
+  }
 }
 
 /**

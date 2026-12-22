@@ -285,6 +285,19 @@ test("me reports data_version", async (t) => {
   assert.equal(body(await p.call("GET", "me")).data_version, 0);
 });
 
+test("GET /store lists a key named __proto__", async (t) => {
+  quietly(t);
+  const p = await storePlatform();
+  assert.equal((await p.call("PUT", "store/__proto__", { b: { level: 1 } })).status, 200);
+  assert.equal((await p.call("PUT", "store/save", { b: 2 })).status, 200);
+  assert.deepEqual(body(await p.call("GET", "store/__proto__")), { level: 1 });
+  const all = await p.call("GET", "store");
+  assert.ok(all.body.includes('"__proto__":{"level":1}'), all.body);
+  const listed = body(all);
+  assert.deepEqual(Object.keys(listed).sort(), ["__proto__", "save"]);
+  assert.deepEqual(listed.__proto__, { level: 1 });
+});
+
 // --- DELETE /me ----------------------------------------------------------------
 
 // Everything a player can have in one app: store, account, moots, posts, a job,
@@ -357,6 +370,51 @@ test("DELETE /me keeps the day's meter and the job lock", async (t) => {
   assert.equal(day.spent_micro, 4_000_000);
   assert.equal(day.images, 19);
   assert.equal(day.texts, 2);
+});
+
+test("concurrent or failing erases can't reset the day's meter or the lock", async (t) => {
+  quietly(t);
+  const p = await storePlatform();
+  const a = await seedPlayer(p, { cookie: "a" });
+  const day = { pk: a.pk, sk: "meter#day#2027-01-15", spent_micro: 4_000_000, images: 19, texts: 2, expires_at: p.clock.now() + 3 * DAY };
+  const lock = { pk: a.pk, sk: "lock#ai", job: "0123456789abcdef0123456789abcdef", expires_at: p.clock.now() + 600 };
+  await p.db.put(day);
+  await p.db.put(lock);
+  // Nothing an erase does touches them: no delete, no put, no add.
+  const touched = [];
+  for (const m of ["put", "delete", "addWithCaps"]) {
+    const real = p.db[m].bind(p.db);
+    p.db[m] = async (...args) => {
+      const keys = m === "addWithCaps" ? args[0].map((op) => op.sk) : [m === "put" ? args[0].sk : args[1]];
+      for (const sk of keys) if (sk === day.sk || sk === lock.sk) touched.push(`${m} ${sk}`);
+      return real(...args);
+    };
+  }
+  // Two erases at once, interleaved at the partition delete.
+  const realDelete = p.db.deletePartition.bind(p.db);
+  let waiting = [];
+  p.db.deletePartition = async (...args) => {
+    await new Promise((res) => {
+      waiting.push(res);
+      if (waiting.length === 2) waiting.forEach((r) => r());
+    });
+    return realDelete(...args);
+  };
+  const [r1, r2] = await Promise.all([p.call("DELETE", "me", { c: a.c1 }), p.call("DELETE", "me", { c: a.c2 })]);
+  assert.deepEqual([r1.status, r2.status], [204, 204]);
+  p.db.deletePartition = realDelete;
+  // An erase that fails after the partition delete.
+  const b = await seedPlayer(p, { cookie: "again" });
+  const realGet = p.db.get.bind(p.db);
+  p.db.get = async (pk, sk) => {
+    if (sk === "session") throw new Error("table down");
+    return realGet(pk, sk);
+  };
+  assert.equal((await p.call("DELETE", "me", { c: b.c1 })).status, 503);
+  p.db.get = realGet;
+  assert.deepEqual(touched, []);
+  assert.deepEqual({ ...(await p.db.get(a.pk, day.sk)) }, day);
+  assert.deepEqual({ ...(await p.db.get(a.pk, lock.sk)) }, lock);
 });
 
 test("DELETE /me that can't finish is 503 and keeps the session", async (t) => {
