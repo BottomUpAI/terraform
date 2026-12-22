@@ -34133,6 +34133,8 @@ var PLC_RE = /^did:plc:[a-z2-7]{24}$/;
 var WEB_RE = /^did:web:([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 var DID_RE2 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
 var DATE_RE = /^\d{4}-\d{2}-\d{2}T/;
+var LIST_PARAMS = /* @__PURE__ */ new Set(["repo", "collection", "limit", "cursor"]);
+var LIMIT_RE = /^(100|[1-9][0-9]?)$/;
 var isObject7 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 function allowedUrl(url) {
   if (!(url instanceof URL) || url.protocol !== "https:" || url.username || url.password || url.hash) return false;
@@ -34140,12 +34142,15 @@ function allowedUrl(url) {
   if (url.pathname === DID_DOC) return url.search === "";
   if (url.pathname === LIST_RECORDS) {
     const q = url.searchParams;
-    return COLLECTIONS.has(q.get("collection")) && DID_RE2.test(q.get("repo") ?? "") && !q.has("reverse");
+    const keys = [...q.keys()];
+    if (keys.some((k) => !LIST_PARAMS.has(k)) || keys.length !== new Set(keys).size) return false;
+    return COLLECTIONS.has(q.get("collection")) && DID_RE2.test(q.get("repo") ?? "") && LIMIT_RE.test(q.get("limit") ?? "");
   }
   return false;
 }
-function guardedRepoFetch() {
+function guardedRepoFetch({ fetch = globalThis.fetch } = {}) {
   return createSafeFetch({
+    fetch,
     ssrfProtection: true,
     allowImplicitRedirect: false,
     timeout: REQUEST_TIMEOUT_MS,
@@ -34164,9 +34169,13 @@ function publicRepos({ fetch = guardedRepoFetch(), timeoutMs = REQUEST_TIMEOUT_M
         redirect: "error",
         signal: signal ? AbortSignal.any([timeout, signal]) : timeout
       });
-      if (!res.ok) throw new Error(`repo read answered ${res.status}`);
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {
+        });
+        throw new Error(`repo read answered ${res.status}`);
+      }
       const text3 = await res.text();
-      if (text3.length > MAX_ANSWER_BYTES3) throw new Error("repo answer too large");
+      if (Buffer.byteLength(text3) > MAX_ANSWER_BYTES3) throw new Error("repo answer too large");
       return JSON.parse(text3);
     }
   };
@@ -34266,8 +34275,7 @@ async function readCollection(repos, pds, did, collection, now2, add, signal) {
   }
   return true;
 }
-async function closenessScores(repos, did, candidates, { now: now2, signal }) {
-  const scores = /* @__PURE__ */ new Map();
+async function closenessScores(repos, did, candidates, { now: now2, signal, scores = /* @__PURE__ */ new Map() }) {
   const mutuals = new Set(candidates);
   mutuals.delete(did);
   const add = (d, n) => {
@@ -34293,13 +34301,21 @@ function closestFirst({ ids, profiles }, scores) {
 async function closeness(repos, did, found, { now: now2, signal, budgetMs = CLOSENESS_BUDGET_MS }) {
   const budget = new AbortController();
   const timer = setTimeout(() => budget.abort(new Error("closeness budget")), budgetMs);
+  const ends = signal ? AbortSignal.any([signal, budget.signal]) : budget.signal;
+  let stop;
+  const ended = new Promise((resolve) => stop = resolve);
+  ends.addEventListener("abort", stop, { once: true });
+  if (ends.aborted) stop();
+  const scores = /* @__PURE__ */ new Map();
   try {
-    const { scores, complete } = await closenessScores(repos, did, found.ids, { now: now2, signal: signal ? AbortSignal.any([signal, budget.signal]) : budget.signal });
-    return { ...closestFirst(found, scores), complete };
+    const run = closenessScores(repos, did, found.ids, { now: now2, signal: ends, scores }).catch(() => ({ complete: false }));
+    const done = await Promise.race([run, ended.then(() => null)]);
+    return { ...closestFirst(found, new Map(scores)), complete: Boolean(done?.complete) && !ends.aborted };
   } catch {
     return { ids: found.ids, profiles: found.profiles, complete: false };
   } finally {
     clearTimeout(timer);
+    ends.removeEventListener("abort", stop);
   }
 }
 
@@ -34549,6 +34565,7 @@ var AUTHORIZE_TIMEOUT_MS = 1e4;
 var OAUTH_FETCH_TIMEOUT_MS = 1e4;
 var SIGN_OUT_MS = 5e3;
 var CALLBACK_DEADLINE_MS = 5e4;
+var CLOSENESS_RESERVE_MS = 1e4;
 var MAX_ANSWER_BYTES4 = 4 * 1024 * 1024;
 var HANDLE_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 var BAD_TLDS = /* @__PURE__ */ new Set(["alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion"]);
@@ -34708,14 +34725,15 @@ async function callbackAnswer(req, deps) {
   if (!usesAuth(req)) return notFound();
   if (!ready(deps)) return unavailable2();
   const deadline = new AbortController();
+  const deadlineAt = Date.now() + CALLBACK_DEADLINE_MS;
   const timer = setTimeout(() => deadline.abort(new Error("callback deadline")), CALLBACK_DEADLINE_MS);
   try {
-    return await callbackSteps(req, deps, deadline.signal);
+    return await callbackSteps(req, deps, deadline.signal, deadlineAt);
   } finally {
     clearTimeout(timer);
   }
 }
-async function callbackSteps(req, deps, signal) {
+async function callbackSteps(req, deps, signal, deadlineAt) {
   const { db, clock } = deps;
   const bsky = { get: (nsid, params2) => deps.bsky.get(nsid, params2, { signal }) };
   let key;
@@ -34744,7 +34762,9 @@ async function callbackSteps(req, deps, signal) {
       if (uses4(req, "bsky.moots")) {
         const found = await candidateMoots(bsky, did);
         const stop = new AbortController();
-        const close = deps.repos && found.ids.length > 0 ? closeness(deps.repos, did, found, { now: clock.now(), signal: AbortSignal.any([signal, stop.signal]) }) : null;
+        const budgetMs = Math.min(CLOSENESS_BUDGET_MS, deadlineAt - Date.now() - CLOSENESS_RESERVE_MS);
+        const wanted = Boolean(deps.repos) && found.ids.length > 0;
+        const close = wanted && budgetMs > 0 ? closeness(deps.repos, did, found, { now: clock.now(), signal: AbortSignal.any([signal, stop.signal]), budgetMs }) : wanted ? Promise.resolve({ ...found, complete: false }) : null;
         let blockedDids;
         try {
           blockedDids = await blockedMoots(bsky, did, found.ids, { signal });

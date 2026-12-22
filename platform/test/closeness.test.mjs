@@ -255,6 +255,32 @@ test("closeness has its own budget, and the login's signal ends it too", async (
   assert.equal(cut.complete, false);
   assert.deepEqual(cut.ids, ids);
   assert.ok(repos.signals.every((s) => s.aborted));
+  // A client that ignores the signal: closeness still ends at its budget,
+  // with what was read by then, and a read that lands later changes nothing.
+  let late;
+  const deaf = fakeRepos({
+    records: { [LIKE]: [like(2)], [REPOST]: [repost(3)] },
+    answer: (u) => {
+      const c = u.searchParams.get("collection");
+      if (c === REPOST) return new Promise((resolve) => (late = resolve));
+      if (c === POST) return new Promise((_, reject) => setTimeout(() => reject(new Error("late failure")), 50));
+      return undefined;
+    },
+  });
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  const t0 = Date.now();
+  const got = await closeness(deaf, DID_A, found, { now: NOW, signal: new AbortController().signal, budgetMs: 20 });
+  assert.ok(Date.now() - t0 < 1000);
+  assert.equal(got.complete, false);
+  assert.deepEqual(got.ids, [M[2], ...ids.filter((d) => d !== M[2])]);
+  // The late answers: 3 would now lead, but the order given is kept.
+  late({ records: Array.from({ length: 5 }, (_, i) => ({ uri: `at://${DID_A}/x/${i}`, value: repost(3) })) });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(got.ids, [M[2], ...ids.filter((d) => d !== M[2])]);
+  process.off("unhandledRejection", onUnhandled);
+  assert.deepEqual(unhandled, []);
   // A repo client that throws outright is the same.
   const broken = { get: () => { throw new Error("boom"); } };
   assert.deepEqual(await closeness(broken, DID_A, found, { now: NOW, signal: new AbortController().signal }), { ...found, complete: false });
@@ -278,7 +304,8 @@ test("the repo client reads only DID documents and three collections, https, no 
   assert.deepEqual(await repos.get(list()), { records: [] });
   await repos.get(`https://plc.directory/${DID_A}`);
   await repos.get("https://example.com/.well-known/did.json");
-  assert.equal(seen.length, 3);
+  await repos.get(list({ cursor: "3kabc" }));
+  assert.equal(seen.length, 4);
   for (const c of seen) {
     assert.equal(c.init.redirect, "error");
     assert.equal(c.init.method, "GET");
@@ -301,16 +328,51 @@ test("the repo client reads only DID documents and three collections, https, no 
     "https://user:pw@example.com/.well-known/did.json",
     "https://example.com/did.json",
     "file:///etc/passwd",
+    // Exactly repo, collection, limit and maybe cursor, each once.
+    `${list()}&collection=chat.bsky.convo.message`,
+    `${list()}&repo=${fakeDid(1)}`,
+    `${list()}&limit=100`,
+    `${list({ cursor: "a" })}&cursor=b`,
+    list({ rkeyStart: "x" }),
+    list({ limit: "100000" }),
+    list({ limit: "0" }),
+    (() => {
+      const u = list();
+      u.searchParams.delete("limit");
+      return u;
+    })(),
   ];
   for (const u of refused) {
     await assert.rejects(repos.get(u), /not an allowed repo read/, String(u));
     assert.equal(allowedUrl(new URL(u)), false, String(u));
   }
-  assert.equal(seen.length, 3);
+  assert.equal(seen.length, 4);
   await assert.rejects(repos.get(list({ cursor: "fail" })), /500/);
   // The size cap.
   body = "x".repeat(4 * 1024 * 1024 + 1);
   await assert.rejects(repos.get(list()), /too large/);
+});
+
+test("the repo client over the real guard: a stub network underneath, the cap cut mid-stream, no custom port", async () => {
+  const seen = [];
+  let pulls = 0;
+  const network = async (input, init) => {
+    seen.push({ url: String(input?.url ?? input), redirect: init?.redirect ?? input?.redirect });
+    if (String(input?.url ?? input).startsWith("https://big.")) {
+      // 64 MiB, 1 MiB at a time, if anyone reads it all.
+      return new Response(new ReadableStream({ pull(c) { pulls++; c.enqueue(new Uint8Array(1024 * 1024).fill(32)); if (pulls >= 64) c.close(); } }), { status: 200 });
+    }
+    return new Response(JSON.stringify(didDoc(DID_A)), { status: 200 });
+  };
+  const repos = publicRepos({ fetch: guardedRepoFetch({ fetch: network }) });
+  // A made-up host the stub answers; nothing is resolved.
+  assert.deepEqual(await repos.get("https://pds.test/.well-known/did.json"), didDoc(DID_A));
+  assert.equal(seen[0].redirect, "error");
+  await assert.rejects(repos.get("https://big.pds.test/.well-known/did.json"), /too large/i);
+  assert.ok(pulls < 16, `cut after ${pulls} MiB`);
+  await assert.rejects(repos.get("https://pds.test:8443/.well-known/did.json"), /port/i);
+  assert.equal(seen.length, 2, "the custom port never reached the network");
+  // (Private addresses are refused where the guard connects, which this stub stands in for; the next test has them.)
 });
 
 test("the guarded fetch refuses http:, private addresses and implicit redirects", async () => {

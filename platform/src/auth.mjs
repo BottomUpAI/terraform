@@ -51,7 +51,8 @@
 // The whole callback has one deadline, CALLBACK_DEADLINE_MS. Its signal goes
 // to the OAuth client (every fetch it makes until signOut), to each
 // AppView read (bsky.get(nsid, params, { signal })) and to the closeness
-// reads (which also have their own 15 s), and is checked between steps. Past it the answer is 503 with
+// reads (which also have their own 15 s, cut to leave 10 s of the deadline
+// for the rest), and is checked between steps. Past it the answer is 503 with
 // no session written, and the token is still signed out. CloudFront waits up
 // to 60 s for the platform origin (build.tf), so the player gets the 503.
 //
@@ -69,7 +70,7 @@ import {
 } from "@atproto/oauth-client-node";
 import { SESSION_COOKIE, playerPk, sessionPk } from "./app.mjs";
 import { blockedMoots, candidateMoots, refreshMoots } from "./bsky.mjs";
-import { closeness } from "./closeness.mjs";
+import { CLOSENESS_BUDGET_MS, closeness } from "./closeness.mjs";
 import { sessionPointer } from "./erase.mjs";
 import { failure } from "./http.mjs";
 import { KEY_ALG, getOrCreateKey } from "./keys.mjs";
@@ -91,6 +92,8 @@ const OAUTH_FETCH_TIMEOUT_MS = 10000;
 const SIGN_OUT_MS = 5000;
 // One bound for the whole callback, under CloudFront's 60 s origin read timeout (build.tf).
 export const CALLBACK_DEADLINE_MS = 50000;
+// What closeness leaves of the deadline for the steps after it.
+export const CLOSENESS_RESERVE_MS = 10000;
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
 
 // atproto handle syntax, without the TLDs the spec says never resolve.
@@ -294,15 +297,16 @@ async function callbackAnswer(req, deps) {
   if (!usesAuth(req)) return notFound();
   if (!ready(deps)) return unavailable();
   const deadline = new AbortController();
+  const deadlineAt = Date.now() + CALLBACK_DEADLINE_MS;
   const timer = setTimeout(() => deadline.abort(new Error("callback deadline")), CALLBACK_DEADLINE_MS);
   try {
-    return await callbackSteps(req, deps, deadline.signal);
+    return await callbackSteps(req, deps, deadline.signal, deadlineAt);
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function callbackSteps(req, deps, signal) {
+async function callbackSteps(req, deps, signal, deadlineAt) {
   const { db, clock } = deps;
   // The AppView, bounded by the callback's deadline.
   const bsky = { get: (nsid, params) => deps.bsky.get(nsid, params, { signal }) };
@@ -334,10 +338,19 @@ async function callbackSteps(req, deps, signal) {
       signal.throwIfAborted();
       if (uses(req, "bsky.moots")) {
         const found = await candidateMoots(bsky, did);
-        // Closeness runs while the blocks are read, under its own budget, and
-        // is stopped if they fail. It never throws.
+        // Closeness runs while the blocks are read, and is stopped if they
+        // fail. Its budget is 15 s, cut so that CLOSENESS_RESERVE_MS of the
+        // deadline is left for the rest; with less, it reads nothing. It
+        // never throws, and never makes a login fail.
         const stop = new AbortController();
-        const close = deps.repos && found.ids.length > 0 ? closeness(deps.repos, did, found, { now: clock.now(), signal: AbortSignal.any([signal, stop.signal]) }) : null;
+        const budgetMs = Math.min(CLOSENESS_BUDGET_MS, deadlineAt - Date.now() - CLOSENESS_RESERVE_MS);
+        const wanted = Boolean(deps.repos) && found.ids.length > 0;
+        const close =
+          wanted && budgetMs > 0
+            ? closeness(deps.repos, did, found, { now: clock.now(), signal: AbortSignal.any([signal, stop.signal]), budgetMs })
+            : wanted
+              ? Promise.resolve({ ...found, complete: false })
+              : null;
         let blockedDids;
         try {
           // Blocks either way, directly or by a list, for every candidate: public, no token.

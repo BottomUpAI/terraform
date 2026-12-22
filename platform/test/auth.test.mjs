@@ -938,6 +938,56 @@ test("closeness stops at its own 15 s budget, and the login goes on", async (t) 
   t.mock.timers.reset();
 });
 
+test("closeness's budget is cut to leave 10 s of the deadline, or skipped, and the login goes on", async (t) => {
+  for (const [slowMs, budgetMs] of [[36_000, 4_000], [41_000, 0]]) {
+    const lines = logLines(t);
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const follows = [1, 2, 3].map(fakeDid);
+    // The follows read takes slowMs (the AppView is slow), so little of the 50 s is left.
+    const appView = fakeAppView({ follows, followers: follows });
+    const real = appView.get;
+    let slowed;
+    const slow = new Promise((r) => (slowed = r));
+    appView.get = async (n, params) => {
+      if (n === "app.bsky.graph.getFollows") {
+        await new Promise((res) => {
+          setTimeout(res, slowMs);
+          slowed();
+        });
+      }
+      return real(n, params);
+    };
+    let reached;
+    const hanging = new Promise((r) => (reached = r));
+    const repos = fakeRepos({
+      answer: (u, signal) => {
+        if (u.pathname !== "/xrpc/com.atproto.repo.listRecords") return undefined;
+        reached();
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      },
+    });
+    const p = authPlatform({ appView, repos });
+    const started = await login(p.platform);
+    const pending = p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(started).value } }));
+    await slow;
+    t.mock.timers.tick(slowMs);
+    if (budgetMs > 0) {
+      await hanging;
+      t.mock.timers.tick(budgetMs - 1);
+      assert.ok(repos.signals.every((s) => !s.aborted), `${slowMs}: not before ${budgetMs} ms`);
+      t.mock.timers.tick(1);
+    }
+    const cb = await pending;
+    assert.equal(cb.status, 302, String(slowMs));
+    assert.ok(sessionCookie(cb), String(slowMs));
+    assert.deepEqual((await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots.map((m) => m.did), follows, String(slowMs));
+    assert.equal(fallbacks(lines).length, 1, String(slowMs));
+    if (budgetMs === 0) assert.equal(repos.calls.length, 0, "no time left: nothing read");
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+  }
+});
+
 test("past the login's deadline during closeness, the login fails as before", async (t) => {
   const lines = logLines(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });

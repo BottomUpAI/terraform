@@ -46,6 +46,8 @@ const PLC_RE = /^did:plc:[a-z2-7]{24}$/;
 const WEB_RE = /^did:web:([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const DID_RE = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}T/;
+const LIST_PARAMS = new Set(["repo", "collection", "limit", "cursor"]);
+const LIMIT_RE = /^(100|[1-9][0-9]?)$/;
 
 const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -55,8 +57,11 @@ export function allowedUrl(url) {
   if (url.origin === new URL(PLC).origin) return PLC_RE.test(url.pathname.slice(1)) && url.search === "";
   if (url.pathname === DID_DOC) return url.search === "";
   if (url.pathname === LIST_RECORDS) {
+    // Exactly repo, collection and limit, and maybe a cursor, each once.
     const q = url.searchParams;
-    return COLLECTIONS.has(q.get("collection")) && DID_RE.test(q.get("repo") ?? "") && !q.has("reverse");
+    const keys = [...q.keys()];
+    if (keys.some((k) => !LIST_PARAMS.has(k)) || keys.length !== new Set(keys).size) return false;
+    return COLLECTIONS.has(q.get("collection")) && DID_RE.test(q.get("repo") ?? "") && LIMIT_RE.test(q.get("limit") ?? "");
   }
   return false;
 }
@@ -64,10 +69,12 @@ export function allowedUrl(url) {
 /**
  * The fetch the repo client uses: the library's SSRF guard (public unicast
  * addresses only, https only, no custom port), no implicit redirects (each
- * call says redirect: "error"), a timeout and the AppView's size cap.
+ * call says redirect: "error"), a timeout and the AppView's size cap, cut
+ * while the body streams. `fetch` is the one underneath (tests stub it).
  */
-export function guardedRepoFetch() {
+export function guardedRepoFetch({ fetch = globalThis.fetch } = {}) {
   return createSafeFetch({
+    fetch,
     ssrfProtection: true,
     allowImplicitRedirect: false,
     timeout: REQUEST_TIMEOUT_MS,
@@ -88,9 +95,12 @@ export function publicRepos({ fetch = guardedRepoFetch(), timeoutMs = REQUEST_TI
         redirect: "error",
         signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       });
-      if (!res.ok) throw new Error(`repo read answered ${res.status}`);
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`repo read answered ${res.status}`);
+      }
       const text = await res.text();
-      if (text.length > MAX_ANSWER_BYTES) throw new Error("repo answer too large");
+      if (Buffer.byteLength(text) > MAX_ANSWER_BYTES) throw new Error("repo answer too large");
       return JSON.parse(text);
     },
   };
@@ -208,10 +218,9 @@ async function readCollection(repos, pds, did, collection, now, add, signal) {
  * complete }. `complete` is false when the PDS didn't resolve, a read failed
  * or was malformed, or `signal` ended; what was read before still counts.
  * The three collections are read at once, the pages of each one by one.
- * Never throws.
+ * Scores go into `scores` as they are read. Never throws.
  */
-export async function closenessScores(repos, did, candidates, { now, signal }) {
-  const scores = new Map();
+export async function closenessScores(repos, did, candidates, { now, signal, scores = new Map() }) {
   const mutuals = new Set(candidates);
   mutuals.delete(did);
   const add = (d, n) => {
@@ -242,19 +251,31 @@ export function closestFirst({ ids, profiles }, scores) {
 
 /**
  * The login step: the candidates closest first, and whether closeness was
- * complete. Its reads are bounded by `signal` (the login's deadline) and by
- * their own `budgetMs`. Never throws: without a score the order is the
- * follows order.
+ * complete. It ends when its reads do, or when `signal` (the login's) or its
+ * own `budgetMs` ends, whichever is first, even if the client ignores the
+ * signal: then the order is from the scores read so far, and nothing read
+ * later changes it. Never throws: without a score the order is the follows
+ * order.
  */
 export async function closeness(repos, did, found, { now, signal, budgetMs = CLOSENESS_BUDGET_MS }) {
   const budget = new AbortController();
   const timer = setTimeout(() => budget.abort(new Error("closeness budget")), budgetMs);
+  const ends = signal ? AbortSignal.any([signal, budget.signal]) : budget.signal;
+  let stop;
+  const ended = new Promise((resolve) => (stop = resolve));
+  ends.addEventListener("abort", stop, { once: true });
+  if (ends.aborted) stop();
+  const scores = new Map();
   try {
-    const { scores, complete } = await closenessScores(repos, did, found.ids, { now, signal: signal ? AbortSignal.any([signal, budget.signal]) : budget.signal });
-    return { ...closestFirst(found, scores), complete };
+    // closenessScores never rejects; the catch is so an abandoned run can't either.
+    const run = closenessScores(repos, did, found.ids, { now, signal: ends, scores }).catch(() => ({ complete: false }));
+    const done = await Promise.race([run, ended.then(() => null)]);
+    // A copy: what an abandoned read adds later must not change this order.
+    return { ...closestFirst(found, new Map(scores)), complete: Boolean(done?.complete) && !ends.aborted };
   } catch {
     return { ids: found.ids, profiles: found.profiles, complete: false };
   } finally {
     clearTimeout(timer);
+    ends.removeEventListener("abort", stop);
   }
 }
