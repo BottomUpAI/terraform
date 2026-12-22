@@ -11,14 +11,17 @@
 // What is kept, per player per app (playerPk):
 //   bsky#moots    { moots: [{ ref, did, handle, display_name, avatar }] }   24 h
 //   bsky#posts    { posts: [{ text }] }                                    24 h
-//   hidden#<ref>  { motif, hidden_at }                                     no expiry
+//   hidden#<ref>  { hidden_at }                                            no expiry
 // `avatar` is a https://cdn.bsky.app/ URL or null, never the image. Block
 // state is used once, at login, and never stored. Mutes are private to the
 // player and never read; instead a player hides a moot (POST
-// /bsky/moots/<ref>/hide), which keeps a hidden#<ref> item (the ref, never
-// the DID; `motif` is the moot's motif#<sha256(did)[:16]> key) until DELETE
-// /bsky/moots/hidden or DELETE /me. GET /bsky/moots answers only { ref,
-// handle, display_name }; a ref is opaque and per app.
+// /bsky/moots/<ref>/hide), which keeps a hidden#<ref> item (the ref only,
+// no DID and no hash of one) until DELETE /bsky/moots/hidden or DELETE /me.
+// The hidden items are what decides: GET /bsky/moots and resolveRef leave
+// out a hidden ref whatever the stored list says, so no stale write of the
+// list (two hides at once, a login during a hide) brings one back. GET
+// /bsky/moots answers only { ref, handle, display_name }; a ref is opaque and
+// per app.
 //
 // At login (auth.mjs's callback):
 //   1. { ids, truncated, profiles } = await candidateMoots(deps.bsky, did)
@@ -148,10 +151,12 @@ const relFailed = (err) => (err?.reason ? err : Object.assign(new Error("getRela
 /**
  * The candidates that can't be shown: blocked either way, directly or by a
  * list, or not found. Read from the public getRelationships, 30 a call and
- * RELATIONSHIP_CALLS_AT_ONCE at once, for every candidate. Fails closed: a
- * failed call throws "relationships_failed", and any answer that isn't
- * exactly one item per DID asked, about this player, throws
- * "appview_malformed" (the player not found included).
+ * RELATIONSHIP_CALLS_AT_ONCE at once, for every candidate, each call bounded
+ * by `signal`. Fails closed: a failed call throws "relationships_failed", and
+ * an answer about another actor, with an item of neither shape or a block
+ * field that isn't a string, with a DID not asked, missing a DID asked, or
+ * with the player not found, throws "appview_malformed". A DID answered twice
+ * is accepted; a block in either copy excludes it.
  */
 export async function blockedMoots(bsky, did, candidates, { signal } = {}) {
   const batches = [];
@@ -162,7 +167,7 @@ export async function blockedMoots(bsky, did, candidates, { signal } = {}) {
     const round = batches.slice(i, i + RELATIONSHIP_CALLS_AT_ONCE);
     let answers;
     try {
-      answers = await Promise.all(round.map((others) => bsky.get("app.bsky.graph.getRelationships", { actor: did, others })));
+      answers = await Promise.all(round.map((others) => bsky.get("app.bsky.graph.getRelationships", { actor: did, others }, { signal })));
     } catch (err) {
       throw relFailed(err);
     }
@@ -205,7 +210,7 @@ const text = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
 /**
  * The moot list: at most 50, without anyone blocked either way, not found,
- * hidden by the player, deactivated (no profile), or labeled
+ * hidden by the player, without a profile or a valid handle, or labeled
  * !no-unauthenticated. With `candidates`, the order is theirs and a candidate
  * with no profile is left out; without it, the order is the profiles'.
  */
@@ -365,12 +370,16 @@ export async function refreshMoots(deps, { app, did, candidates, truncated = fal
   return moots.length;
 }
 
-/** The stored moot for a ref, or null (no list, expired, or not in it). Task 9 uses it. */
+/** The stored moot for a ref, or null (no list, expired, not in it, or hidden). ai.mjs uses it. */
 export async function resolveRef(db, pk, ref) {
   if (typeof ref !== "string" || !REF_RE.test(ref)) return null;
   const item = await db.get(pk, MOOTS_SK);
   if (!Array.isArray(item?.moots)) return null;
-  return item.moots.find((m) => m.ref === ref) ?? null;
+  const moot = item.moots.find((m) => m.ref === ref);
+  if (!moot) return null;
+  // The hidden item decides, whatever the list says.
+  if (await db.get(pk, `${HIDDEN_PREFIX}${ref}`)) return null;
+  return moot;
 }
 
 // ?limit=: absent means the most; digits only, then 1 to max. null is a bad limit.
@@ -422,7 +431,8 @@ async function getMoots(req, deps) {
   if (limit === null) return failure(400, "bad limit");
   const item = await deps.db.get(req.player.pk, MOOTS_SK);
   if (!Array.isArray(item?.moots)) return { status: 401, body: { relogin: true } };
-  return { status: 200, body: item.moots.slice(0, limit).map(({ ref, handle, display_name }) => ({ ref, handle, display_name })) };
+  const hidden = await hiddenRefs(deps.db, req.player.pk);
+  return { status: 200, body: item.moots.filter((m) => !hidden.has(m.ref)).slice(0, limit).map(({ ref, handle, display_name }) => ({ ref, handle, display_name })) };
 }
 
 /**
@@ -465,8 +475,9 @@ const unavailable = () => ({ ...failure(503, "platform unavailable"), reason: "s
 /**
  * POST /bsky/moots/<ref>/hide: 204. The moot leaves the stored list at once,
  * its creatures, jobs, media and motifs go (as dropStale deletes them), and a
- * hidden#<ref> item keeps it out of every later login until DELETE
- * /bsky/moots/hidden. Hiding a hidden ref again is 204 (and deletes again).
+ * hidden#<ref> item keeps it out of every later answer and login until DELETE
+ * /bsky/moots/hidden. Hiding a hidden ref again is 204 (and deletes again,
+ * the motif too while the moot is still in the stored list).
  * 404 unknown ref (not in the list, not hidden), 401 { relogin: true } (no
  * list), 409 too many hidden (MAX_HIDDEN already), 503 (Db or S3 failing).
  */
@@ -481,16 +492,16 @@ async function hideMoot(req, deps) {
     const item = await db.get(pk, MOOTS_SK);
     if (!Array.isArray(item?.moots)) return { status: 401, body: { relogin: true } };
     const moot = item.moots.find((m) => m.ref === ref);
-    let hidden = await db.get(pk, sk);
-    if (!hidden) {
+    if (!(await db.get(pk, sk))) {
       if (!moot) return failure(404, "unknown ref");
       if ((await db.query(pk, { skPrefix: HIDDEN_PREFIX })).length >= MAX_HIDDEN) return failure(409, "too many hidden");
-      hidden = { pk, sk, motif: `motif#${sha16(moot.did)}`, hidden_at: clock.now() };
-      await db.put(hidden);
+      // First: from here on no answer lists it and no run can name it.
+      await db.put({ pk, sk, hidden_at: clock.now() });
     }
-    // Out of the list first, so nothing new is made for it; then what was made.
+    // Tidy the stored list (the hidden item already keeps it out); then what was made.
     if (moot) await db.put({ ...item, moots: item.moots.filter((m) => m.ref !== ref) });
-    await dropWhere(db, s3, req.app, req.player.did, env.BUCKET, (r) => r === ref, (m) => m === hidden.motif);
+    const motif = moot && typeof moot.did === "string" ? `motif#${sha16(moot.did)}` : null;
+    await dropWhere(db, s3, req.app, req.player.did, env.BUCKET, (r) => r === ref, (m) => m === motif);
   } catch {
     return unavailable();
   }

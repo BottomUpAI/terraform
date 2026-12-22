@@ -492,6 +492,51 @@ test("DELETE /me during a running job leaves nothing behind", async (t) => {
   }
 });
 
+test("a moot hidden while its job runs keeps nothing the job made", async (t) => {
+  quietly(t);
+  // "item": only the hidden item lands mid-job, as when the hide's clean-up
+  // already looked before the job wrote. "route": the whole hide runs mid-job.
+  for (const how of ["item", "route"]) {
+    for (const during of ["responses", "images/generations"]) {
+      const real = fakeOpenAI();
+      let hide = null;
+      const openai = {
+        calls: real.calls,
+        async post(path, req, key) {
+          if (path === during && hide) {
+            const go = hide;
+            hide = null;
+            await go();
+          }
+          return real.post(path, req, key);
+        },
+      };
+      const p = await aiPlatform({ openai });
+      hide =
+        how === "item"
+          ? () => p.db.put({ pk: p.pk, sk: `hidden#${MOOT.ref}`, hidden_at: 1 })
+          : async () => assert.equal((await p.platform.handle(request({ method: "POST", path: `/_platform/v1/bsky/moots/${MOOT.ref}/hide`, headers: SAME_SITE, cookies: p.cookies }))).status, 204);
+      const job = body(await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
+      await p.drain();
+      const label = `${how} during ${during}`;
+      assert.equal(hide, null, `${label}: the hide ran`);
+      assert.equal(await p.db.get(p.pk, `motif#${hash16(MOOT_DID)}`), null, label);
+      assert.deepEqual(await p.db.query(p.pk, { skPrefix: "gen#" }), [], label);
+      assert.deepEqual(await p.db.query(p.pk, { skPrefix: "media#" }), [], label);
+      assert.equal(await p.db.get(p.pk, `job#${job}`), null, label);
+      assert.deepEqual(Object.keys(p.s3.objects).filter((k) => k.includes("/media/")), [], label);
+      assert.ok(await p.spent() > 0, `${label}: still settled`);
+      assert.equal(await p.db.get(p.pk, LOCK_SK), null, `${label}: lock freed`);
+    }
+  }
+  // A job for a moot that isn't hidden keeps what it made.
+  const p = await aiPlatform();
+  const job = body(await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
+  await p.drain();
+  assert.equal((await p.db.get(p.pk, `job#${job}`)).status, "done");
+  assert.ok(await p.db.get(p.pk, `motif#${hash16(MOOT_DID)}`));
+});
+
 test("posts never reach the recipe call", async (t) => {
   quietly(t);
   const p = await aiPlatform();

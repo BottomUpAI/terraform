@@ -20225,7 +20225,7 @@ async function blockedMoots(bsky, did, candidates, { signal } = {}) {
     const round = batches.slice(i, i + RELATIONSHIP_CALLS_AT_ONCE);
     let answers;
     try {
-      answers = await Promise.all(round.map((others) => bsky.get("app.bsky.graph.getRelationships", { actor: did, others })));
+      answers = await Promise.all(round.map((others) => bsky.get("app.bsky.graph.getRelationships", { actor: did, others }, { signal })));
     } catch (err) {
       throw relFailed(err);
     }
@@ -20373,7 +20373,10 @@ async function resolveRef(db, pk, ref) {
   if (typeof ref !== "string" || !REF_RE.test(ref)) return null;
   const item = await db.get(pk, MOOTS_SK);
   if (!Array.isArray(item?.moots)) return null;
-  return item.moots.find((m) => m.ref === ref) ?? null;
+  const moot = item.moots.find((m) => m.ref === ref);
+  if (!moot) return null;
+  if (await db.get(pk, `${HIDDEN_PREFIX}${ref}`)) return null;
+  return moot;
 }
 function parseLimit(query, max) {
   const raw = query?.limit;
@@ -20415,7 +20418,8 @@ async function getMoots(req, deps) {
   if (limit === null) return failure(400, "bad limit");
   const item = await deps.db.get(req.player.pk, MOOTS_SK);
   if (!Array.isArray(item?.moots)) return { status: 401, body: { relogin: true } };
-  return { status: 200, body: item.moots.slice(0, limit).map(({ ref, handle, display_name }) => ({ ref, handle, display_name })) };
+  const hidden = await hiddenRefs(deps.db, req.player.pk);
+  return { status: 200, body: item.moots.filter((m) => !hidden.has(m.ref)).slice(0, limit).map(({ ref, handle, display_name }) => ({ ref, handle, display_name })) };
 }
 async function playerPosts({ db, bsky, clock }, pk, did) {
   const cached2 = (await db.get(pk, POSTS_SK))?.posts;
@@ -20456,15 +20460,14 @@ async function hideMoot(req, deps) {
     const item = await db.get(pk, MOOTS_SK);
     if (!Array.isArray(item?.moots)) return { status: 401, body: { relogin: true } };
     const moot = item.moots.find((m) => m.ref === ref);
-    let hidden = await db.get(pk, sk);
-    if (!hidden) {
+    if (!await db.get(pk, sk)) {
       if (!moot) return failure(404, "unknown ref");
       if ((await db.query(pk, { skPrefix: HIDDEN_PREFIX })).length >= MAX_HIDDEN) return failure(409, "too many hidden");
-      hidden = { pk, sk, motif: `motif#${sha16(moot.did)}`, hidden_at: clock.now() };
-      await db.put(hidden);
+      await db.put({ pk, sk, hidden_at: clock.now() });
     }
     if (moot) await db.put({ ...item, moots: item.moots.filter((m) => m.ref !== ref) });
-    await dropWhere(db, s3, req.app, req.player.did, env.BUCKET, (r) => r === ref, (m) => m === hidden.motif);
+    const motif = moot && typeof moot.did === "string" ? `motif#${sha16(moot.did)}` : null;
+    await dropWhere(db, s3, req.app, req.player.did, env.BUCKET, (r) => r === ref, (m) => m === motif);
   } catch {
     return unavailable();
   }
@@ -21237,6 +21240,7 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
   }
   return { gone };
 }
+var isMootRef = (ref) => typeof ref === "string" && ref !== "-" && ref !== "";
 async function aiWorker(event, deps) {
   const { app, did, job: id } = event ?? {};
   if (typeof app !== "string" || !NAME_RE.test(app) || typeof did !== "string" || !did.startsWith("did:") || typeof id !== "string" || !MEDIA_ID_RE.test(id)) return;
@@ -21270,9 +21274,11 @@ async function aiWorker(event, deps) {
     app,
     did
   });
-  if (end.gone) {
+  const hidden = !end.gone && isMootRef(job.ref) && Boolean(await db.get(pk, `${HIDDEN_PREFIX}${job.ref}`));
+  if (end.gone || hidden) {
     for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key);
     for (const sk of wrote.sks) await db.delete(pk, sk);
+    if (hidden) await db.delete(pk, jobSk(id));
   }
 }
 async function getJob(req, deps) {

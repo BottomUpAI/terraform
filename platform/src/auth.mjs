@@ -1,6 +1,6 @@
 // Bluesky login. Each app is its own confidential OAuth client, run by the
 // platform (backend-for-frontend): the client ID is the app's own
-// /_platform/oauth/client-metadata.json, so the consent screen names the app,
+// /_platform/oauth/client-metadata.json, so the sign-in screen names the app,
 // and the app's ES256 signing key is in SSM (keys.mjs). The page never sees a
 // token; it gets a session cookie and /v1/me.
 //

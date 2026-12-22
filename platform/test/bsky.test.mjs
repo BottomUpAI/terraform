@@ -457,14 +457,72 @@ test("hide takes the moot off the list at once and deletes only its creatures", 
   assert.equal(h.s3.objects[`${BUCKET}/media/${APP}/${hash16(DID_A)}/m1.png`], undefined);
   // An AI run can't name it any more.
   assert.equal(await resolveRef(h.db, h.pk, two.ref), null);
-  // Kept by ref, with no expiry, and never the DID.
+  // Kept by ref only, with no expiry: no DID and no hash of one.
   const item = await h.db.get(h.pk, `hidden#${two.ref}`);
+  assert.deepEqual(Object.keys(item).sort(), ["hidden_at", "pk", "sk"]);
   assert.equal(item.expires_at, undefined);
   assert.ok(!JSON.stringify(item).includes(two.did));
+  assert.ok(!JSON.stringify(item).includes(hash16(two.did)));
   // Hiding it again is 204, and the list stays as it is.
   assert.equal((await h.hide(two.ref)).status, 204);
   assert.deepEqual(await h.listed(), [one.ref, three.ref]);
   assert.equal((await h.db.query(h.pk, { skPrefix: "hidden#" })).length, 1);
+});
+
+test("two hides at once both stay hidden", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(4);
+  const [one, two, three, four] = h.moots;
+  const rs = await Promise.all([h.hide(one.ref), h.hide(two.ref), h.hide(three.ref)]);
+  assert.deepEqual(rs.map((r) => r.status), [204, 204, 204]);
+  assert.deepEqual(await h.listed(), [four.ref]);
+  for (const m of [one, two, three]) assert.equal(await resolveRef(h.db, h.pk, m.ref), null, m.handle);
+  assert.deepEqual(await resolveRef(h.db, h.pk, four.ref), four);
+  for (const [i, m] of [one, two, three].entries()) assert.ok(!(await hasCreature(h.db, h.s3, h.pk, m, i)), m.handle);
+  assert.ok(await hasCreature(h.db, h.s3, h.pk, four, 3));
+});
+
+test("a hidden ref is never listed or resolved, whatever the stored list says", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  const [one, two] = h.moots;
+  // A stale write: the list still holds a moot whose hidden item exists.
+  await h.db.put({ pk: h.pk, sk: `hidden#${two.ref}`, hidden_at: 1 });
+  assert.ok((await h.db.get(h.pk, MOOTS_SK)).moots.some((m) => m.ref === two.ref));
+  assert.ok(!(await h.listed()).includes(two.ref));
+  assert.equal(await resolveRef(h.db, h.pk, two.ref), null);
+  assert.deepEqual(await resolveRef(h.db, h.pk, one.ref), one);
+  // ?limit= counts what is shown.
+  const r = await h.platform.handle(request({ path: "/_platform/v1/bsky/moots", query: { limit: "2" }, cookies: h.cookies }));
+  assert.deepEqual(body(r).map((m) => m.ref), [one.ref, h.moots[2].ref]);
+});
+
+test("a login that races a hide can't bring the hidden moot back", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  const two = h.moots[1];
+  // The login reads the hidden list first; the whole hide runs right after that read,
+  // and the login then writes its list, made without the new hidden item.
+  const query = h.db.query.bind(h.db);
+  let raced = false;
+  h.db.query = async (pk, opts) => {
+    const out = await query(pk, opts);
+    if (!raced && opts?.skPrefix === "hidden#") {
+      raced = true;
+      assert.equal((await h.hide(two.ref)).status, 204);
+    }
+    return out;
+  };
+  h.clock.advance(60);
+  await refreshMoots(h.deps, { app: APP, did: DID_A, candidates: h.ids.map(fakeDid), profiles: h.ids.map((i) => profile(i)), ...lists() });
+  assert.ok(raced, "the hide ran inside the login");
+  assert.ok((await h.db.get(h.pk, MOOTS_SK)).moots.some((m) => m.ref === two.ref), "the login's stale list holds it");
+  assert.ok(!(await h.listed()).includes(two.ref));
+  assert.equal(await resolveRef(h.db, h.pk, two.ref), null);
+  // An AI run can't name it either.
+  const run = await h.platform.handle(request({ method: "POST", path: "/_platform/v1/ai/run", headers: SAME_SITE, cookies: h.cookies, body: JSON.stringify({ recipe: "creature", ref: two.ref, params: {} }) }));
+  assert.equal(run.status, 404);
+  assert.deepEqual(body(run), { error: "unknown ref" });
 });
 
 test("a hidden moot stays out of later logins until unhide-all", async (t) => {
