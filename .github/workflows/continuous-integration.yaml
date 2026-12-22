@@ -33,6 +33,12 @@ jobs:
   test:
     name: "Test"
     runs-on: ubuntu-latest
+    services:
+      # The platform's data-layer contract also runs against a real DynamoDB API.
+      dynamodb:
+        image: amazon/dynamodb-local:latest
+        ports:
+          - 8000:8000
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,6 +52,8 @@ jobs:
         run: npm test
 
       - name: Platform tests, and the committed bundle matches the source
+        env:
+          DDB_ENDPOINT: http://localhost:8000
         run: |
           npm ci --prefix platform
           npm test --prefix platform
