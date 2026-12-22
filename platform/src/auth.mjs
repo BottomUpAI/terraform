@@ -11,6 +11,11 @@
 //   GET  /_platform/v1/me                        { did, handle, display_name, store_version, data_version }
 //   POST /_platform/v1/auth/logout               204, the session deleted
 //
+// A session is { pk: sessionPk(cookie), sk: "session", app, did, handle,
+// expires_at }, and next to it, in the player's partition, a pointer
+// { pk: playerPk(app, did), sk: sessionPk(cookie), expires_at } with the same
+// 7 days, so DELETE /me (erase.mjs) can find every session the player has.
+//
 // Login resolves the handle to a DID (deps.handles) before anything else, and
 // a DID not on the app's allowlist is refused with nothing stored. The
 // callback checks the DID that actually signed in against the allowlist
@@ -43,9 +48,11 @@ import { createSafeFetch } from "@atproto-labs/fetch-node";
 import { AtprotoHandleResolverNode, NodeOAuthClient, requestLocalLock } from "@atproto/oauth-client-node";
 import { SESSION_COOKIE, playerPk, sessionPk } from "./app.mjs";
 import { candidateMoots, refreshMoots } from "./bsky.mjs";
+import { sessionPointer } from "./erase.mjs";
 import { failure } from "./http.mjs";
 import { KEY_ALG, getOrCreateKey } from "./keys.mjs";
 import { sessionStore, stateStore } from "./oauth-stores.mjs";
+import { dataVersion } from "./store.mjs";
 
 // Identity, plus read-only calls to two AppView methods through the PDS.
 // Syntax: atproto permission spec (https://atproto.com/specs/permission),
@@ -289,6 +296,8 @@ async function callbackSteps(req, deps, signal) {
       // Past the deadline CloudFront may have given up: write no session nobody holds.
       signal.throwIfAborted();
       await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text(own?.displayName, 640), last_login: now });
+      // The pointer first, so there is never a session DELETE /me can't find.
+      await db.put(sessionPointer(req.app, did, cookie, now + SESSION_SECONDS));
       await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now + SESSION_SECONDS });
     } catch {
       return unavailable();
@@ -311,7 +320,14 @@ async function callbackSteps(req, deps, signal) {
 
 async function meRoute(req, deps) {
   if (!usesAuth(req)) return notFound();
-  const account = await deps.db.get(req.player.pk, ACCOUNT_SK);
+  let account;
+  let version;
+  try {
+    account = await deps.db.get(req.player.pk, ACCOUNT_SK);
+    version = await dataVersion(deps, req.player.pk, req.manifest);
+  } catch {
+    return unavailable();
+  }
   return {
     status: 200,
     body: {
@@ -319,8 +335,7 @@ async function meRoute(req, deps) {
       handle: req.player.handle ?? account?.handle ?? null,
       display_name: typeof account?.display_name === "string" ? account.display_name : "",
       store_version: uses(req, "store") ? req.manifest.store_version : null,
-      // Task 10's dataVersion(db, pk); 0 until the store lands.
-      data_version: 0,
+      data_version: version,
     },
   };
 }
@@ -330,7 +345,10 @@ async function logoutRoute(req, deps) {
   const cookie = req.cookies?.[SESSION_COOKIE];
   if (typeof cookie === "string" && cookie !== "" && cookie.length <= 512) {
     const s = await deps.db.get(sessionPk(cookie), "session");
-    if (s && s.app === req.app) await deps.db.delete(sessionPk(cookie), "session");
+    if (s && s.app === req.app) {
+      await deps.db.delete(sessionPk(cookie), "session");
+      if (typeof s.did === "string" && s.did !== "") await deps.db.delete(playerPk(req.app, s.did), sessionPk(cookie));
+    }
   }
   return { status: 204, cookies: [sessionCookie("", 0)] };
 }

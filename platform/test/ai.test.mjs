@@ -435,6 +435,46 @@ test("failed OpenAI call fails the job, keeps the reserve and releases the lock"
   assert.notEqual(body(next).job, job);
 });
 
+test("DELETE /me during a running job leaves nothing behind", async (t) => {
+  quietly(t);
+  // The erase lands during each OpenAI call of an image job (motif, then image) and of a text job.
+  const cases = [
+    { ask: { recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } }, during: "responses" },
+    { ask: { recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } }, during: "images/generations" },
+    { ask: { recipe: "room" }, during: "responses" },
+    { ask: { recipe: "sign" }, during: "responses" },
+  ];
+  for (const { ask, during } of cases) {
+    const real = fakeOpenAI();
+    let erase = null;
+    const openai = {
+      calls: real.calls,
+      async post(path, req, key) {
+        if (path === during && erase) {
+          const go = erase;
+          erase = null;
+          const r = await go();
+          assert.equal(r.status, 204);
+        }
+        return real.post(path, req, key);
+      },
+    };
+    const p = await aiPlatform({ openai });
+    erase = () => p.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: p.cookies }));
+    const job = body(await p.run(ask)).job;
+    const reserved = await p.spent();
+    await p.drain();
+    const label = `${ask.recipe} during ${during}`;
+    assert.equal(erase, null, `${label}: the erase ran`);
+    // Only the day's meter is left: the money was spent, so it is settled.
+    assert.deepEqual((await p.db.query(p.pk)).map((i) => i.sk), ["meter#day#2027-01-15"], label);
+    const spent = await p.spent();
+    assert.ok(spent > 0 && spent <= reserved, label);
+    assert.deepEqual(Object.keys(p.s3.objects).filter((k) => k.includes("/media/")), [], label);
+    assert.equal(await p.db.get(p.pk, `job#${job}`), null, label);
+  }
+});
+
 test("posts never reach the recipe call", async (t) => {
   quietly(t);
   const p = await aiPlatform();

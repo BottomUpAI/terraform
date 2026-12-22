@@ -13,25 +13,36 @@
 //   delete(pk, sk)                   -> void
 //   deletePartition(pk)              -> number of items removed (expired ones included)
 //   addWithCaps(ops)                 -> true, or false when any capped field would pass its cap
+//                                       or an `exists` op's item is not there
+//   scan({ pkPrefix })               -> live items whose pk starts with pkPrefix (any order)
 //
 // addWithCaps is all or nothing. Each op is
-// { pk, sk, add: { field: int }, caps?: { field: int }, set?: { field: value } }.
-// A capped field passes when its value after the add is <= its cap, and a
-// missing field counts as 0. Negative adds (settling a reserve) are allowed
-// with or without caps. It works on the stored item and does not look at
-// `expires_at`: counters are keyed by day or month with a TTL well past that
-// period, so a counter is never read after it expired. Two ops may not name
-// the same item.
+// { pk, sk, add?: { field: int }, caps?: { field: int }, set?: { field: value }, exists? }
+// with an add or a set (or both). A capped field passes when its value after
+// the add is <= its cap, and a missing field counts as 0. Negative adds
+// (settling a reserve) are allowed with or without caps. With `exists: true`
+// the op applies only to an item that is stored, so it never makes one. It
+// works on the stored item and does not look at `expires_at`: counters are
+// keyed by day or month with a TTL well past that period, so a counter is
+// never read after it expired. Two ops may not name the same item.
+//
+// scan reads the whole table, so only the purge script (scripts/purge-app.mjs)
+// uses it; the Lambda's role can't.
 import {
   BatchWriteCommand,
   DeleteCommand,
   GetCommand,
   PutCommand,
   QueryCommand,
+  ScanCommand,
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
 
 const isLive = (item, now) => item.expires_at === undefined || item.expires_at > now;
+
+function checkPrefix(p) {
+  if (typeof p !== "string" || p === "") throw new TypeError("scan needs a non-empty pkPrefix");
+}
 
 function checkKey(pk, sk) {
   if (typeof pk !== "string" || pk === "" || typeof sk !== "string" || sk === "") {
@@ -57,7 +68,7 @@ function checkOps(ops) {
     if (seen.has(id)) throw new Error("addWithCaps: two ops on the same item");
     seen.add(id);
     const add = op.add ?? {};
-    if (Object.keys(add).length === 0) throw new TypeError("addWithCaps: each op needs an add");
+    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0) throw new TypeError("addWithCaps: each op needs an add or a set");
     for (const [f, v] of Object.entries(add)) {
       if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
       if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
@@ -175,7 +186,7 @@ export function dynamoDb({ client, table, clock }) {
       const sets = [];
       const conds = [];
       let n = 0;
-      for (const [f, v] of Object.entries(op.add)) {
+      for (const [f, v] of Object.entries(op.add ?? {})) {
         const i = n++;
         names[`#a${i}`] = f;
         values[`:a${i}`] = v;
@@ -193,8 +204,12 @@ export function dynamoDb({ client, table, clock }) {
         values[`:s${i}`] = v;
         sets.push(`#s${i} = :s${i}`);
       }
+      if (op.exists === true) {
+        names["#pk"] = "pk";
+        conds.unshift("attribute_exists(#pk)");
+      }
       const update = { TableName: table, Key: { pk: op.pk, sk: op.sk }, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
-      update.UpdateExpression = `ADD ${adds.join(", ")}` + (sets.length ? ` SET ${sets.join(", ")}` : "");
+      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : ""].filter(Boolean).join(" ");
       if (conds.length) update.ConditionExpression = conds.join(" AND ");
       items.push({ Update: update });
     }
@@ -210,7 +225,27 @@ export function dynamoDb({ client, table, clock }) {
     }
   }
 
-  return { get, put, query, delete: del, deletePartition, addWithCaps };
+  async function scan({ pkPrefix } = {}) {
+    checkPrefix(pkPrefix);
+    const out = [];
+    let start;
+    do {
+      const r = await client.send(new ScanCommand({
+        TableName: table,
+        FilterExpression: "begins_with(#pk, :p)",
+        ExpressionAttributeNames: { "#pk": "pk" },
+        ExpressionAttributeValues: { ":p": pkPrefix },
+        ConsistentRead: true,
+        ExclusiveStartKey: start,
+      }));
+      const t = now();
+      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
+      start = r.LastEvaluatedKey;
+    } while (start);
+    return out;
+  }
+
+  return { get, put, query, delete: del, deletePartition, addWithCaps, scan };
 }
 
 export function memoryDb({ clock }) {
@@ -262,6 +297,7 @@ export function memoryDb({ clock }) {
     checkOps(ops);
     for (const op of ops) {
       const cur = parts.get(op.pk)?.get(op.sk);
+      if (op.exists === true && !cur) return false;
       for (const [f, cap] of Object.entries(op.caps ?? {})) {
         if ((cur?.[f] ?? 0) + op.add[f] > cap) return false;
       }
@@ -269,12 +305,23 @@ export function memoryDb({ clock }) {
     for (const op of ops) {
       const part = parts.get(op.pk) ?? new Map();
       const next = { ...(part.get(op.sk) ?? { pk: op.pk, sk: op.sk }), ...copy(op.set ?? {}) };
-      for (const [f, v] of Object.entries(op.add)) next[f] = (next[f] ?? 0) + v;
+      for (const [f, v] of Object.entries(op.add ?? {})) next[f] = (next[f] ?? 0) + v;
       part.set(op.sk, next);
       parts.set(op.pk, part);
     }
     return true;
   }
 
-  return { get, put, query, delete: del, deletePartition, addWithCaps };
+  async function scan({ pkPrefix } = {}) {
+    checkPrefix(pkPrefix);
+    const t = now();
+    const out = [];
+    for (const [pk, part] of parts) {
+      if (!pk.startsWith(pkPrefix)) continue;
+      for (const it of part.values()) if (isLive(it, t)) out.push(copy(it));
+    }
+    return out;
+  }
+
+  return { get, put, query, delete: del, deletePartition, addWithCaps, scan };
 }

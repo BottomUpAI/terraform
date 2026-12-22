@@ -179,7 +179,9 @@ export async function refSecret(ssm, param) {
 /**
  * Deletes what the player has for moots not in `kept` ([{ ref, did }], from
  * keptMoots: still a mutual, not muted or blocked): motif#<sha256(did)[:16]> items, gen#<recipe>#<hash>#<ref>#<p16>
- * items, and media#<id> items with a moot `ref` (not "-"), with their S3 objects. It works
+ * items, job#<id> items with a moot `ref` (a text job keeps its text there; a
+ * running one then writes nothing back, see ai.mjs), and media#<id> items with
+ * a moot `ref` (not "-"), with their S3 objects. It works
  * from what is in the partition, not from the old list, so it holds even when
  * the old list has expired. Media objects are deleted only under the player's
  * own media/<app>/<sha256(did)[:16]>/ prefix.
@@ -197,6 +199,9 @@ export async function dropStale(db, s3, app, did, kept, bucket) {
     const parts = it.sk.split("#");
     const ref = parts.length >= 5 ? parts[parts.length - 2] : "-";
     if (ref !== "-" && !keptRefs.has(ref)) await db.delete(pk, it.sk);
+  }
+  for (const it of await db.query(pk, { skPrefix: "job#" })) {
+    if (typeof it.ref === "string" && it.ref !== "-" && !keptRefs.has(it.ref)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "media#" })) {
     if (typeof it.ref !== "string" || it.ref === "-" || keptRefs.has(it.ref)) continue;

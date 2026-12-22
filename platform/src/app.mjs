@@ -19,7 +19,8 @@
 // (auth.mjs: the OAuth documents, login, callback, /v1/me and logout;
 // bsky.mjs: GET /v1/bsky/moots and /v1/bsky/posts; ai.mjs: POST /v1/ai/run,
 // GET /v1/ai/jobs/:id, GET /v1/ai/budget and the "ai" worker; media.mjs:
-// GET /v1/media/:id). Later tasks add calls with .route(method, pattern, fn, { auth, mutating })
+// GET /v1/media/:id; store.mjs: GET /v1/store, GET, PUT and DELETE
+// /v1/store/:key; erase.mjs: DELETE /v1/me). Later tasks add calls with .route(method, pattern, fn, { auth, mutating })
 // and AI job workers with .worker(name, fn). A route gets
 // fn(req, deps) with req = { method, path, query, headers, cookies, body, ip,
 // app, manifest, settings, config, player, params } (player is { did, pk,
@@ -31,10 +32,12 @@ import { NAME_RE, appSettings, loadConfig, loadManifest } from "./config.mjs";
 import { registerAi } from "./ai.mjs";
 import { registerAuth } from "./auth.mjs";
 import { registerBsky } from "./bsky.mjs";
+import { registerErase } from "./erase.mjs";
 import { failure, respond } from "./http.mjs";
 import { log } from "./log.mjs";
 import { registerMedia } from "./media.mjs";
 import { LOGIN_IP_PER_MINUTE, PLAYER_PER_MINUTE, allow, rateKey } from "./ratelimit.mjs";
+import { registerStore } from "./store.mjs";
 
 export const SESSION_COOKIE = "__Host-akmon_session";
 export const LOGIN_PATH = "/_platform/v1/auth/login";
@@ -245,5 +248,7 @@ export function createPlatform(deps) {
   registerBsky(platform);
   registerAi(platform);
   registerMedia(platform);
+  registerStore(platform);
+  registerErase(platform);
   return platform;
 }

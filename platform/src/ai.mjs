@@ -37,6 +37,10 @@
 // (store: false, no tools, the filled template as instructions). The job ends
 // once (an `ends` counter capped at 1, with the final status in the same
 // write), and only that write's winner settles the meter and frees the lock.
+// The claim and the end apply only to a job item that is still there: when
+// DELETE /me or dropStale deleted it while the job ran, the job is settled
+// (the money was spent), and the worker deletes every item and object it wrote
+// (motif, posts cache, media, gen), so nothing comes back.
 //
 // The settle uses the cost OpenAI reported: tokens times PRICES for each call
 // made. A call that failed, or any usage that is missing or malformed, keeps
@@ -202,9 +206,10 @@ function jobUsd(recipe, { moot, params }, { prices, quality }) {
 }
 
 // The run claim on a job: a `runs` counter capped at 1, with the new status in the
-// same write. True for the one caller that wins it.
+// same write. True for the one caller that wins it. Never makes a job item that
+// was deleted (DELETE /me, dropStale).
 const claim = (db, pk, id, status, expiresAt) =>
-  db.addWithCaps([{ pk, sk: jobSk(id), add: { runs: 1 }, caps: { runs: 1 }, set: { status, ...(expiresAt ? { expires_at: expiresAt } : {}) } }]);
+  db.addWithCaps([{ pk, sk: jobSk(id), add: { runs: 1 }, caps: { runs: 1 }, set: { status, ...(expiresAt ? { expires_at: expiresAt } : {}) }, exists: true }]);
 
 async function releaseLock(db, pk, id) {
   const lock = await db.get(pk, LOCK_SK);
@@ -466,16 +471,18 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
 }
 
 // Ends a job once: the final status (and result) in the same write as the `ends`
-// claim; only its winner settles the meter, then the lock goes.
+// claim; only its winner settles the meter, then the lock goes. The write needs
+// the job item: a job erased meanwhile (DELETE /me, dropStale) is not made again,
+// but is still settled (the money was spent). -> { gone } (true when erased).
 async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, quiet = false }) {
   const { db } = deps;
   const t = now(deps);
   const set = { status, finished_at: t, expires_at: t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS) };
   if (typeof result.text === "string") set.text = result.text;
   if (typeof result.media === "string") set.media = result.media;
-  const existing = await db.get(pk, jobSk(id));
-  const won = existing ? await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set }]) : true;
-  if (!won) return;
+  const won = await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, exists: true }]);
+  if (!won && (await db.get(pk, jobSk(id)))) return { gone: false };
+  const gone = !won;
   const s = await settle(db, reservation, usd);
   await releaseLock(db, pk, id);
   if (!quiet || !s.ok) {
@@ -488,6 +495,7 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
       cost_usd: s.ok ? s.charged_micro / 1e6 : undefined,
     });
   }
+  return { gone };
 }
 
 /** The "ai" worker: { worker: "ai", app, did, job }. */
@@ -501,17 +509,25 @@ export async function aiWorker(event, deps) {
   // Only one invocation ever gets past this.
   if (!(await claim(db, pk, id, "running", job.expires_at))) return;
 
+  // What the job writes in the partition and the bucket, to take back if the
+  // job is erased while it runs.
+  const wrote = { sks: new Set(), keys: new Set() };
+  const tracked = {
+    ...deps,
+    db: { ...db, put: (item, opts) => (item?.pk === pk && wrote.sks.add(item.sk), db.put(item, opts)) },
+    s3: { ...deps.s3, putObject: (bucket, key, ...rest) => (wrote.keys.add(key), deps.s3.putObject(bucket, key, ...rest)) },
+  };
   const cost = { usd: 0, known: true };
   let result = null;
   try {
-    result = await runJob(deps, { app, did, pk, id, job, cost });
+    result = await runJob(tracked, { app, did, pk, id, job, cost });
     // The gen item last, so a reuse only ever finds a finished result.
     const t = now(deps);
-    await db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
+    await tracked.db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
   } catch {
     result = null;
   }
-  await finish(deps, {
+  const end = await finish(deps, {
     pk,
     id,
     reservation: job.reservation,
@@ -521,6 +537,11 @@ export async function aiWorker(event, deps) {
     app,
     did,
   });
+  if (end.gone) {
+    // Erased while it ran: nothing it made stays.
+    for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key);
+    for (const sk of wrote.sks) await db.delete(pk, sk);
+  }
 }
 
 async function getJob(req, deps) {

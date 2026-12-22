@@ -345,6 +345,8 @@ test("cookie is __Host- HttpOnly Secure Lax with no Domain", async (t) => {
   // The session is stored under the cookie's hash, for 7 days, never the cookie itself.
   const s = await p.db.get(sessionPk(value), "session");
   assert.deepEqual({ ...s }, { pk: sessionPk(value), sk: "session", app: APP, did: DID_A, handle: "player-a.test", expires_at: p.clock.now() + 7 * 86400 });
+  // With a pointer in the player's partition, so DELETE /me finds every session.
+  assert.deepEqual(await p.db.get(playerPk(APP, DID_A), sessionPk(value)), { pk: playerPk(APP, DID_A), sk: sessionPk(value), expires_at: p.clock.now() + 7 * 86400 });
 });
 
 test("token is signed out after callback", async (t) => {

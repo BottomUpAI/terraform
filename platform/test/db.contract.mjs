@@ -187,6 +187,55 @@ export function runContract(label, makeDb) {
     assert.equal(it.note, "b");
   });
 
+  test(name("addWithCaps with exists refuses a missing item and writes nothing"), async () => {
+    const { db } = await fresh();
+    assert.equal(await db.addWithCaps([{ pk: "m", sk: "gone", add: { n: 1 }, caps: { n: 1 }, exists: true }]), false);
+    assert.equal(await db.get("m", "gone"), null);
+    // All or nothing: the other op does not land either.
+    await db.put({ pk: "m", sk: "here", n: 0 });
+    assert.equal(await db.addWithCaps([
+      { pk: "m", sk: "here", add: { n: 1 }, exists: true },
+      { pk: "m", sk: "gone", add: { n: 1 }, exists: true },
+    ]), false);
+    assert.equal((await db.get("m", "here")).n, 0);
+    assert.equal(await db.get("m", "gone"), null);
+    assert.equal(await db.addWithCaps([{ pk: "m", sk: "here", add: { n: 1 }, caps: { n: 1 }, exists: true }]), true);
+    assert.equal((await db.get("m", "here")).n, 1);
+    // Its caps still hold.
+    assert.equal(await db.addWithCaps([{ pk: "m", sk: "here", add: { n: 1 }, caps: { n: 1 }, exists: true }]), false);
+  });
+
+  test(name("addWithCaps with set only changes fields and adds nothing"), async () => {
+    const { db } = await fresh();
+    await db.put({ pk: "m", sk: "d", v: "x", n: 2, expires_at: 2_000_000 });
+    assert.equal(await db.addWithCaps([{ pk: "m", sk: "d", set: { expires_at: 3_000_000 }, exists: true }]), true);
+    assert.deepEqual(await db.get("m", "d"), { pk: "m", sk: "d", v: "x", n: 2, expires_at: 3_000_000 });
+    assert.equal(await db.addWithCaps([{ pk: "m", sk: "nope", set: { expires_at: 3_000_000 }, exists: true }]), false);
+    assert.equal(await db.get("m", "nope"), null);
+    await assert.rejects(db.addWithCaps([{ pk: "m", sk: "d" }]), /add or a set/);
+  });
+
+  test(name("scan finds live items by pk prefix, across pages"), async () => {
+    const { db, clock } = await fresh();
+    const big = "x".repeat(20_000);
+    const want = [];
+    for (let i = 0; i < 60; i++) {
+      const pk = `app#night-shift/player#did:plc:${String(i % 3)}`;
+      await db.put({ pk, sk: `k${String(i).padStart(3, "0")}`, pad: big });
+      want.push(`${pk}|k${String(i).padStart(3, "0")}`);
+    }
+    await db.put({ pk: "app#night-shift-two/player#x", sk: "a" });
+    await db.put({ pk: "app#night/player#x", sk: "a" });
+    await db.put({ pk: "session#1", sk: "session", app: "night-shift" });
+    await db.put({ pk: "app#night-shift/player#old", sk: "a", expires_at: clock.now() - 1 });
+    const got = (await db.scan({ pkPrefix: "app#night-shift/player#" })).map((i) => `${i.pk}|${i.sk}`).sort();
+    assert.deepEqual(got, want.sort());
+    const s = await db.scan({ pkPrefix: "session#" });
+    assert.deepEqual(s, [{ pk: "session#1", sk: "session", app: "night-shift" }]);
+    assert.deepEqual(await db.scan({ pkPrefix: "nothing#" }), []);
+    for (const bad of [undefined, "", 3]) await assert.rejects(db.scan({ pkPrefix: bad }), /pkPrefix/);
+  });
+
   test(name("addWithCaps refuses two ops on one item"), async () => {
     const { db } = await fresh();
     await assert.rejects(

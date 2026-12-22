@@ -1,11 +1,11 @@
 // Test stand-ins for the platform's dependencies. None of them needs the AWS
 // SDK or the network. The SSM and S3 fakes have the same small interfaces as
 // the adapters in src/handler.mjs: ssm.getParameter(name) -> string,
-// s3.getObject(bucket, key) -> Buffer and s3.deleteObject(bucket, key), all
-// throwing on any failure.
+// s3.getObject(bucket, key) -> Buffer, s3.deleteObject(bucket, key) and
+// s3.listObjects(bucket, prefix) -> [key], all throwing on any failure.
 import { readFileSync } from "node:fs";
 import { memoryDb } from "../src/db.mjs";
-import { createPlatform, sessionPk } from "../src/app.mjs";
+import { createPlatform, playerPk, sessionPk } from "../src/app.mjs";
 
 export const DOMAIN = "build.bitterbridge.net";
 export const BUCKET = "apps.build.bitterbridge.net";
@@ -91,6 +91,12 @@ export function fakeS3(objects = {}) {
       s3.objects[`${bucket}/${key}`] = Buffer.from(body);
       s3.puts.push({ key, contentType });
     },
+    // Every key under the prefix, as S3's ListObjectsV2 pages would give them all.
+    async listObjects(bucket, prefix) {
+      s3.calls++;
+      if (s3.listError) throw s3.listError;
+      return Object.keys(s3.objects).filter((k) => k.startsWith(`${bucket}/${prefix}`)).map((k) => k.slice(bucket.length + 1)).sort();
+    },
     copies: [],
     async copyObject(bucket, key) {
       s3.calls++;
@@ -148,8 +154,10 @@ export function request({ method = "GET", path = "/_platform/v1/me", query = {},
 // Headers a page on night-shift sends with a state-changing call.
 export const SAME_SITE = { origin: `https://${APP}.${DOMAIN}`, "x-platform": "1" };
 
-// Stores a session the way the sign-in callback does; returns the cookie jar.
+// Stores a session the way the sign-in callback does (the session, and its
+// pointer in the player's partition); returns the cookie jar.
 export async function signIn(db, clock, { cookie = "cookie-value-1", app = APP, did = DID_A, handle = "player-a.test", ttl = 7 * 86400 } = {}) {
+  await db.put({ pk: playerPk(app, did), sk: sessionPk(cookie), expires_at: clock.now() + ttl });
   await db.put({ pk: sessionPk(cookie), sk: "session", app, did, handle, expires_at: clock.now() + ttl });
   return { "__Host-akmon_session": cookie };
 }

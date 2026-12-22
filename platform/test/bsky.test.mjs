@@ -346,6 +346,17 @@ test("dropStale only deletes media objects under the player's own prefix", async
   assert.ok(s3.objects[`${BUCKET}/registry/night-shift.json`]);
 });
 
+test("dropStale drops a dropped moot's jobs, text ones included", async () => {
+  const { db, s3 } = bskyPlatform();
+  const pk = playerPk(APP, DID_A);
+  const kept = { ref: "KEPTREF000000000", did: fakeDid(1) };
+  await db.put({ pk, sk: "job#aaaa", ref: "DROPPEDREF000000", kind: "text", status: "done", text: "about the dropped moot" });
+  await db.put({ pk, sk: "job#bbbb", ref: kept.ref, kind: "text", status: "done", text: "about a kept moot" });
+  await db.put({ pk, sk: "job#cccc", ref: "-", kind: "text", status: "done", text: "a room" });
+  await dropStale(db, s3, APP, DID_A, [kept], BUCKET);
+  assert.deepEqual((await db.query(pk, { skPrefix: "job#" })).map((i) => i.sk), ["job#bbbb", "job#cccc"]);
+});
+
 // --- GET /bsky/posts ---------------------------------------------------------------
 
 const feedItem = (n, over = {}) => ({

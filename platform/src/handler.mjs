@@ -12,7 +12,7 @@
 import { randomBytes } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { createPlatform } from "./app.mjs";
@@ -54,6 +54,17 @@ function awsDeps(env) {
       },
       async deleteObject(bucket, key) {
         await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      },
+      // Every key under a prefix, all pages. The role can list media/ and nothing else (DELETE /me).
+      async listObjects(bucket, prefix) {
+        const keys = [];
+        let token;
+        do {
+          const r = await s3Client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token }));
+          for (const o of r.Contents ?? []) if (typeof o.Key === "string") keys.push(o.Key);
+          token = r.IsTruncated ? r.NextContinuationToken : undefined;
+        } while (token);
+        return keys;
       },
       // Generated media only (media.mjs); the role can write media/* and nothing else.
       async putObject(bucket, key, body, contentType) {

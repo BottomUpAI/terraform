@@ -1,7 +1,8 @@
 // A stand-in for a DynamoDBDocumentClient, for running the Db contract where
 // dynamodb-local cannot run. It interprets just the expression forms db.mjs
-// sends (comparisons, attribute_not_exists, begins_with, AND/OR, parentheses,
-// ADD and SET), and it pages Query results at 1 MB like DynamoDB does.
+// sends (comparisons, attribute_exists, attribute_not_exists, begins_with,
+// AND/OR, parentheses, ADD and SET), and it pages Query and Scan results at
+// 1 MB like DynamoDB does.
 // It is NOT a DynamoDB: the dynamodb-local run is the real check.
 
 const PAGE_BYTES = 1_000_000;
@@ -30,10 +31,10 @@ function evalCondition(expr, item, names, values) {
       if (next() !== ")") throw new Error("bad expression: " + expr);
       return v;
     }
-    if (t === "attribute_not_exists") {
+    if (t === "attribute_not_exists" || t === "attribute_exists") {
       next(); next();
       const a = attr(next()); next();
-      return item?.[a] === undefined;
+      return (item?.[a] === undefined) === (t === "attribute_not_exists");
     }
     if (t === "begins_with") {
       next(); next();
@@ -64,9 +65,9 @@ function evalCondition(expr, item, names, values) {
 
 function applyUpdate(expr, base, names, values) {
   const item = { ...base };
-  const m = expr.match(/^ADD (.+?)(?: SET (.+))?$/);
-  if (!m) throw new Error("unsupported update: " + expr);
-  for (const part of m[1].split(", ")) {
+  const m = expr.match(/^(?:ADD (.+?))?(?:^| )?(?:SET (.+))?$/);
+  if (!m || (!m[1] && !m[2])) throw new Error("unsupported update: " + expr);
+  for (const part of m[1] ? m[1].split(", ") : []) {
     const [n, v] = part.split(" ");
     const f = names[n];
     item[f] = (item[f] ?? 0) + values[v];
@@ -133,6 +134,27 @@ export function fakeDocClient() {
           const more = page.length < rows.length;
           const proj = inp.ProjectionExpression ? [...inp.ProjectionExpression.split(", ").map((n) => names[n] ?? n)] : null;
           const items = page.map((it) => structuredClone(proj ? Object.fromEntries(proj.map((f) => [f, it[f]])) : it));
+          const last = page[page.length - 1];
+          return { Items: items, LastEvaluatedKey: more ? { pk: last.pk, sk: last.sk } : undefined };
+        }
+        case "ScanCommand": {
+          const names = inp.ExpressionAttributeNames ?? {};
+          const values = inp.ExpressionAttributeValues ?? {};
+          const id = (it) => `${it.pk}\0${it.sk}`;
+          // Scan order is the table's own; any fixed order will do here.
+          let rows = [...tbl(inp.TableName).values()].sort((a, b) => Buffer.compare(Buffer.from(id(a)), Buffer.from(id(b))));
+          if (inp.ExclusiveStartKey) rows = rows.filter((it) => Buffer.compare(Buffer.from(id(it)), Buffer.from(id(inp.ExclusiveStartKey))) > 0);
+          // The page is cut by what it reads, then filtered, as DynamoDB does.
+          const page = [];
+          let bytes = 0;
+          for (const it of rows) {
+            const size = JSON.stringify(it).length;
+            if (page.length > 0 && bytes + size > PAGE_BYTES) break;
+            page.push(it);
+            bytes += size;
+          }
+          const more = page.length < rows.length;
+          const items = page.filter((it) => !inp.FilterExpression || evalCondition(inp.FilterExpression, it, names, values)).map((it) => structuredClone(it));
           const last = page[page.length - 1];
           return { Items: items, LastEvaluatedKey: more ? { pk: last.pk, sk: last.sk } : undefined };
         }

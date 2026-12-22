@@ -10,6 +10,10 @@ Login is `src/auth.mjs`. Each app is its own confidential OAuth client (`private
 
 AI is `src/ai.mjs`, through the app's recipes only: `POST /_platform/v1/ai/run {recipe, ref?, params?}`, `GET /_platform/v1/ai/jobs/<id>` and `GET /_platform/v1/ai/budget`. A run checks the recipe, its params (each one of the recipe's choices) and its ref, reuses a finished result for the same recipe, template, ref and params when there is one (free, and 30 more days), and otherwise needs the OpenAI key (`unset`, missing or unreadable is `503 AI is off`), takes the player's one-job lock (`lock#ai`, 10 minutes), reserves the meter (`src/meter.mjs`) and invokes the function again, async, with `{ worker: "ai", app, did, job }`. The worker claims the job once, makes the motif step (the moot's avatar, read from `https://cdn.bsky.app/` only and never kept, to the text model; for a person or a child only the colors are kept) or the themes step (the player's posts to the text model; only the themes go on), fills the recipe, appends the fixed safety rules, and calls the image model with text only or the Responses API with `store: false` and no tools. It settles the meter once on the usage OpenAI reports, ends the job and frees the lock. OpenAI is `src/openai.mjs` (fetch, a timeout per call, two endpoints only). Generated images are `src/media.mjs`: `media/<app>/<sha256(did)[:16]>/<id>.png` in the bucket, served only to their player at `GET /_platform/v1/media/<id>`.
 
+The store is `src/store.mjs`: `GET /_platform/v1/store`, and `GET`, `PUT` and `DELETE /_platform/v1/store/<key>`, JSON values per app and per player, at `store#<key>#v<NNNN>` in the player's partition. A value carries the `store_version` that wrote it, and the visible one is the highest version between the manifest's `store_since` and `store_version`, so a `reset` hides older values, a `migrate` keeps them readable, and a rollback across a bump hides newer ones for 30 days (rolling forward within that time brings them back). Values live 90 days from last use. Keys are `^[a-z0-9_-]{1,64}$`; a value is at most 64 KB, and a player has at most 200 keys and 1 MB per app, counted from the stored items on every `PUT` (two `PUT`s at the same moment can both pass, by at most 64 KB each, and every later one is refused). Any table failure is 503. `GET /_platform/v1/me` reports the version of the player's visible data as `data_version`.
+
+`DELETE /_platform/v1/me` (`src/erase.mjs`) deletes everything the app holds about the player: the media objects under `media/<app>/<sha256(did)[:16]>/`, the player's partition (store, account, moots, posts, jobs, creatures, motifs) and every session the player has in that app (each login leaves a pointer to its session in the partition), then clears the cookie. The day's meter and the running-job lock are put back, so erasing is no way round the daily caps; they hold no content and expire within 3 days. An AI job running at the time writes nothing back: its end needs the job item, and when that is gone the worker deletes what it wrote.
+
 The data layer is `src/db.mjs` (`dynamoDb` and `memoryDb`). `test/db.contract.mjs` is the one contract both must meet. Set `DDB_ENDPOINT` (for example `http://localhost:8000`, with `docker run -p 8000:8000 amazon/dynamodb-local`) to run it on a real DynamoDB API as well; CI does. Without it, the DynamoDB adapter runs only against an in-memory stand-in client, which is not a DynamoDB.
 
 ## Build and test
@@ -52,3 +56,40 @@ aws ssm put-parameter --region us-east-1 --name /apps/openai-api-key \
 ```
 
 Use the `apps` project's own key. Until the parameter exists, the platform can't read it and every AI call fails closed.
+
+## Runbook
+
+Every switch below takes effect within a minute: the platform caches the config and the registry for 60 seconds per warm Lambda.
+
+**Kill one app.** Set `"enabled": false` for the app in `APPS_CONFIG` and apply. Every `/_platform` call for it answers 410, and the page shows "closed". Its data stays until it expires or is purged.
+
+**Kill AI everywhere.** Delete the OpenAI key, or set it to `unset`:
+
+```sh
+aws ssm delete-parameter --region us-east-1 --name /apps/openai-api-key
+# or
+aws ssm put-parameter --region us-east-1 --name /apps/openai-api-key \
+  --type SecureString --overwrite --value unset
+```
+
+Every new AI run answers `503 AI is off` before anything is reserved. Apps carry on with what they have; finished creatures and texts are still served. Put the key back (above) to turn AI on again.
+
+**Kill the platform.** Set `"platform_enabled": false` in `APPS_CONFIG` and apply. Every `/_platform` call for every app answers 503.
+
+**Purge one app** (`kill --purge`). Kill it first (`enabled: false`), so nothing writes while the purge runs. Then, with AWS credentials that can scan and write the table and list and delete `media/` in the bucket (the Lambda's own role can't scan):
+
+```sh
+TABLE=apps-platform BUCKET=apps.build.bitterbridge.net \
+  node platform/scripts/purge-app.mjs <name>
+```
+
+It deletes every player partition of the app (`app#<name>/player#*`), every session for it, its in-flight OAuth items and every object under `media/<name>/`, and prints the counts. It is safe to run again. It does not delete `registry/<name>.json`, which the deploy pipeline owns (remove the app's folder from the builds repo for that), nor the app's signing key at `/apps/keys/<name>` in SSM (an app that comes back keeps its OAuth client identity; delete the parameter by hand if it never will), nor the month's spend for the app (`meter#month#<YYYY-MM>` / `app#<name>`), so a purge never resets a budget.
+
+**Clear a tripped meter.** A settle that cost more than its reserve sets `meter#tripped`, and every AI call is refused until it is cleared by hand. Read the item first (it says which app, kind and amounts), deal with the cause, then delete it:
+
+```sh
+aws dynamodb get-item --region us-east-1 --table-name apps-platform \
+  --key '{"pk": {"S": "meter#tripped"}, "sk": {"S": "all"}}'
+aws dynamodb delete-item --region us-east-1 --table-name apps-platform \
+  --key '{"pk": {"S": "meter#tripped"}, "sk": {"S": "all"}}'
+```

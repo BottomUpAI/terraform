@@ -19778,7 +19778,7 @@ var require_undici_v6 = __commonJS({
 import { randomBytes as randomBytes5 } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 
@@ -19816,7 +19816,7 @@ var isInt = (v) => typeof v === "number" && Number.isInteger(v);
 var isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 var isText = (v, lo, hi) => typeof v === "string" && v.isWellFormed() && v.length >= lo && v.length <= hi;
 var shown = (keys) => [...keys].map((k) => k.replace(/[^\x20-\x7e]/g, "?").slice(0, 40)).sort().join(", ").slice(0, 80);
-function recipeProblems(name, r, uses4, out) {
+function recipeProblems(name, r, uses5, out) {
   if (!RECIPE_NAME.test(name)) return ["a recipe name isn't 1-32 of a-z, 0-9, _ and -"];
   if (!isObject(r)) return [`recipe ${name} isn't an object`];
   const problems = [];
@@ -19828,7 +19828,7 @@ function recipeProblems(name, r, uses4, out) {
   if (kind !== "image" && kind !== "text") problems.push(`recipe ${name}: kind must be image or text`);
   if (!INPUT_NEEDS.has(input)) {
     problems.push(`recipe ${name}: input must be moot, player.posts or none`);
-  } else if (INPUT_NEEDS.get(input) && !uses4.has(INPUT_NEEDS.get(input))) {
+  } else if (INPUT_NEEDS.get(input) && !uses5.has(INPUT_NEEDS.get(input))) {
     problems.push(`recipe ${name}: input ${input} needs ${INPUT_NEEDS.get(input)} in uses`);
   }
   if (has("size") && (kind !== "image" || !IMAGE_SIZES.includes(r.size))) {
@@ -19888,25 +19888,25 @@ function validateManifest(data, rawBytesLength) {
   if (!isInt(data.platform) || data.platform !== 1) problems.push("platform must be 1");
   if (!isText(data.title, 1, 80)) problems.push("title must be a string of 1-80 characters");
   const rawUses = data.uses;
-  let uses4 = /* @__PURE__ */ new Set();
+  let uses5 = /* @__PURE__ */ new Set();
   if (!Array.isArray(rawUses) || rawUses.length === 0 || !rawUses.every((u) => typeof u === "string" && USES.includes(u)) || new Set(rawUses).size !== rawUses.length) {
     problems.push(`uses must list some of ${USES.join(", ")}, each once`);
   } else {
-    uses4 = new Set(rawUses);
-    if (!uses4.has("auth")) problems.push("uses must include auth to use the others");
+    uses5 = new Set(rawUses);
+    if (!uses5.has("auth")) problems.push("uses must include auth to use the others");
   }
-  if (uses4.has("ai") && !has("recipes")) problems.push("an app that uses ai needs recipes");
+  if (uses5.has("ai") && !has("recipes")) problems.push("an app that uses ai needs recipes");
   const recipes = [];
   if (has("recipes")) {
-    if (!uses4.has("ai")) {
+    if (!uses5.has("ai")) {
       problems.push("recipes need ai in uses");
     } else if (!isObject(data.recipes) || Object.keys(data.recipes).length < 1 || Object.keys(data.recipes).length > 16) {
       problems.push("recipes must be an object of 1-16 recipes");
     } else {
-      for (const [name, r] of Object.entries(data.recipes)) problems.push(...recipeProblems(name, r, uses4, recipes));
+      for (const [name, r] of Object.entries(data.recipes)) problems.push(...recipeProblems(name, r, uses5, recipes));
     }
   }
-  if (uses4.has("store")) {
+  if (uses5.has("store")) {
     const v = data.store_version;
     const since = data.store_since;
     if (!isInt(v) || v < 1 || v > 1e3) problems.push("store_version must be an integer 1-1000");
@@ -19938,7 +19938,7 @@ function validateManifest(data, rawBytesLength) {
     uses: [...data.uses]
   };
   if (has("recipes")) manifest.recipes = Object.fromEntries(recipes);
-  if (uses4.has("store")) {
+  if (uses5.has("store")) {
     manifest.store_version = data.store_version;
     manifest.store_since = data.store_since;
   }
@@ -19961,7 +19961,7 @@ function deepFreeze(v) {
   return v;
 }
 var caches = /* @__PURE__ */ new WeakMap();
-async function cached(client, key, clock, read2) {
+async function cached(client, key, clock, read3) {
   let cache2 = caches.get(client);
   if (!cache2) caches.set(client, cache2 = /* @__PURE__ */ new Map());
   const now2 = clock.now();
@@ -19969,7 +19969,7 @@ async function cached(client, key, clock, read2) {
   if (hit && now2 - hit.at < CACHE_SECONDS) return hit.value;
   let value;
   try {
-    value = await read2();
+    value = await read3();
   } catch (err) {
     cache2.delete(key);
     throw err;
@@ -20264,6 +20264,9 @@ async function dropStale(db, s3, app, did, kept, bucket) {
     const parts = it.sk.split("#");
     const ref = parts.length >= 5 ? parts[parts.length - 2] : "-";
     if (ref !== "-" && !keptRefs.has(ref)) await db.delete(pk, it.sk);
+  }
+  for (const it of await db.query(pk, { skPrefix: "job#" })) {
+    if (typeof it.ref === "string" && it.ref !== "-" && !keptRefs.has(it.ref)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "media#" })) {
     if (typeof it.ref !== "string" || it.ref === "-" || keptRefs.has(it.ref)) continue;
@@ -20824,7 +20827,7 @@ function jobUsd(recipe, { moot, params }, { prices, quality }) {
   }
   return usd;
 }
-var claim = (db, pk, id, status, expiresAt) => db.addWithCaps([{ pk, sk: jobSk(id), add: { runs: 1 }, caps: { runs: 1 }, set: { status, ...expiresAt ? { expires_at: expiresAt } : {} } }]);
+var claim = (db, pk, id, status, expiresAt) => db.addWithCaps([{ pk, sk: jobSk(id), add: { runs: 1 }, caps: { runs: 1 }, set: { status, ...expiresAt ? { expires_at: expiresAt } : {} }, exists: true }]);
 async function releaseLock(db, pk, id) {
   const lock = await db.get(pk, LOCK_SK);
   if (lock?.job === id) await db.delete(pk, LOCK_SK);
@@ -21060,9 +21063,9 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
   const set = { status, finished_at: t, expires_at: t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS) };
   if (typeof result.text === "string") set.text = result.text;
   if (typeof result.media === "string") set.media = result.media;
-  const existing = await db.get(pk, jobSk(id));
-  const won = existing ? await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set }]) : true;
-  if (!won) return;
+  const won = await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, exists: true }]);
+  if (!won && await db.get(pk, jobSk(id))) return { gone: false };
+  const gone = !won;
   const s = await settle(db, reservation, usd);
   await releaseLock(db, pk, id);
   if (!quiet || !s.ok) {
@@ -21075,6 +21078,7 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
       cost_usd: s.ok ? s.charged_micro / 1e6 : void 0
     });
   }
+  return { gone };
 }
 async function aiWorker(event, deps) {
   const { app, did, job: id } = event ?? {};
@@ -21084,16 +21088,22 @@ async function aiWorker(event, deps) {
   const job = await db.get(pk, jobSk(id));
   if (!job || job.status !== "queued" || !isObject4(job.reservation)) return;
   if (!await claim(db, pk, id, "running", job.expires_at)) return;
+  const wrote = { sks: /* @__PURE__ */ new Set(), keys: /* @__PURE__ */ new Set() };
+  const tracked = {
+    ...deps,
+    db: { ...db, put: (item, opts) => (item?.pk === pk && wrote.sks.add(item.sk), db.put(item, opts)) },
+    s3: { ...deps.s3, putObject: (bucket, key, ...rest) => (wrote.keys.add(key), deps.s3.putObject(bucket, key, ...rest)) }
+  };
   const cost = { usd: 0, known: true };
   let result = null;
   try {
-    result = await runJob(deps, { app, did, pk, id, job, cost });
+    result = await runJob(tracked, { app, did, pk, id, job, cost });
     const t = now(deps);
-    await db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
+    await tracked.db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
   } catch {
     result = null;
   }
-  await finish(deps, {
+  const end = await finish(deps, {
     pk,
     id,
     reservation: job.reservation,
@@ -21103,6 +21113,10 @@ async function aiWorker(event, deps) {
     app,
     did
   });
+  if (end.gone) {
+    for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key);
+    for (const sk of wrote.sks) await db.delete(pk, sk);
+  }
 }
 async function getJob(req, deps) {
   const id = req.params.id;
@@ -21441,22 +21455,22 @@ var extractResponseMessage = async (response) => {
     if (mimeType === "text/plain") {
       return await response.text();
     } else if (JSON_MIME.test(mimeType)) {
-      const json = await response.json();
-      if (typeof json === "string")
-        return json;
-      if (typeof json === "object" && json != null) {
-        if ("error_description" in json) {
-          const errorDescription = ifString(json.error_description);
+      const json2 = await response.json();
+      if (typeof json2 === "string")
+        return json2;
+      if (typeof json2 === "object" && json2 != null) {
+        if ("error_description" in json2) {
+          const errorDescription = ifString(json2.error_description);
           if (errorDescription)
             return errorDescription;
         }
-        if ("error" in json) {
-          const error = ifString(json.error);
+        if ("error" in json2) {
+          const error = ifString(json2.error);
           if (error)
             return error;
         }
-        if ("message" in json) {
-          const message2 = ifString(json.message);
+        if ("message" in json2) {
+          const message2 = ifString(json2.message);
           if (message2)
             return message2;
         }
@@ -21591,8 +21605,8 @@ async function fetchResponseTypeChecker(response, isExpectedMime, contentTypeReq
 async function fetchResponseJsonTransformer(response) {
   const text3 = await response.text();
   try {
-    const json = JSON.parse(text3);
-    return { response, json };
+    const json2 = JSON.parse(text3);
+    return { response, json: json2 };
   } catch (cause) {
     throw new FetchResponseError(response, 502, "Unable to parse response as JSON", { cause });
   }
@@ -22229,8 +22243,8 @@ var ZodIssueCode = util.arrayToEnum([
   "not_finite"
 ]);
 var quotelessJson = (obj) => {
-  const json = JSON.stringify(obj, null, 2);
-  return json.replace(/"([^"]+)":/g, "$1:");
+  const json2 = JSON.stringify(obj, null, 2);
+  return json2.replace(/"([^"]+)":/g, "$1:");
 };
 var ZodError = class _ZodError extends Error {
   get errors() {
@@ -28346,8 +28360,8 @@ var cachedGetter = (target, context) => {
 var decoder = new TextDecoder();
 function parseB64uJson(input) {
   const inputBytes = decodeBase64(input, "base64url");
-  const json = decoder.decode(inputBytes);
-  return JSON.parse(json);
+  const json2 = decoder.decode(inputBytes);
+  return JSON.parse(json2);
 }
 var jwtCharsRefinement = (data, ctx) => {
   let char;
@@ -32916,8 +32930,8 @@ async function isUseDpopNonceError(response, isAuthServer) {
   if (isAuthServer === void 0 || isAuthServer === true) {
     if (response.status === 400) {
       try {
-        const json = await peekJson(response, 10 * 1024);
-        return json?.["error"] === "use_dpop_nonce";
+        const json2 = await peekJson(response, 10 * 1024);
+        return json2?.["error"] === "use_dpop_nonce";
       } catch (err) {
         if (err instanceof FetchResponseError)
           return false;
@@ -33123,7 +33137,7 @@ var OAuthServerAgent = class {
     if (!url)
       throw new Error(`No ${endpoint} endpoint available`);
     const auth = await this.clientCredentialsFactory();
-    const { response, json } = await this.dpopFetch(url, {
+    const { response, json: json2 } = await this.dpopFetch(url, {
       method: "POST",
       headers: {
         ...auth.headers,
@@ -33134,14 +33148,14 @@ var OAuthServerAgent = class {
     if (response.ok) {
       switch (endpoint) {
         case "token":
-          return atprotoOAuthTokenResponseSchema.parse(json);
+          return atprotoOAuthTokenResponseSchema.parse(json2);
         case "pushed_authorization_request":
-          return oauthParResponseSchema.parse(json);
+          return oauthParResponseSchema.parse(json2);
         default:
-          return json;
+          return json2;
       }
     } else {
-      throw new OAuthResponseError(response, json);
+      throw new OAuthResponseError(response, json2);
     }
   }
 };
@@ -33697,9 +33711,9 @@ var OAuthClient = class {
       await response.body?.cancel?.();
       throw new TypeError(`Invalid client metadata content type: ${mime}`);
     }
-    const json = await response.json();
+    const json2 = await response.json();
     signal?.throwIfAborted();
-    return oauthClientMetadataSchema.parse(json);
+    return oauthClientMetadataSchema.parse(json2);
   }
   constructor(options) {
     const { stateStore: stateStore2, sessionStore: sessionStore2, dpopNonceCache = new SimpleStoreMemory({ ttl: 6e4, max: 100 }), responseMode, clientMetadata: clientMetadata2, runtimeImplementation, keyset } = options;
@@ -33938,6 +33952,57 @@ var NodeOAuthClient = class extends OAuthClient {
   }
 };
 
+// src/erase.mjs
+var SESSION_PTR_PREFIX = "session#";
+var clearCookie = () => `${SESSION_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
+var COUNTERS = ["spent_micro", "images", "texts"];
+var sessionPointer = (app, did, cookie, expiresAt) => ({ pk: playerPk(app, did), sk: sessionPk(cookie), expires_at: expiresAt });
+async function eraseAll(db, s3, app, did, { bucket, cookie } = {}) {
+  if (!bucket) throw new Error("no bucket");
+  const pk = playerPk(app, did);
+  const dir = mediaDir(app, did);
+  const pointers = await db.query(pk, { skPrefix: SESSION_PTR_PREFIX });
+  const keep = await db.query(pk, { skPrefix: "meter#day#" });
+  const lock = await db.get(pk, LOCK_SK);
+  if (lock) keep.push(lock);
+  let objects = 0;
+  for (const key of await s3.listObjects(bucket, dir)) {
+    if (!key.startsWith(dir)) continue;
+    await s3.deleteObject(bucket, key);
+    objects++;
+  }
+  const items = await db.deletePartition(pk);
+  for (const it of keep) {
+    if (it.sk === LOCK_SK) {
+      await db.put(it, { ifAbsent: true });
+      continue;
+    }
+    const add = {};
+    for (const f of COUNTERS) if (Number.isSafeInteger(it[f])) add[f] = it[f];
+    const set = typeof it.expires_at === "number" ? { expires_at: it.expires_at } : {};
+    if (Object.keys(add).length > 0) await db.addWithCaps([{ pk, sk: it.sk, add, set }]);
+  }
+  const sessions = new Set(pointers.map((p) => p.sk));
+  if (typeof cookie === "string" && cookie !== "" && cookie.length <= 512) sessions.add(sessionPk(cookie));
+  for (const spk of sessions) {
+    const s = await db.get(spk, "session");
+    if (s && s.app === app && s.did === did) await db.delete(spk, "session");
+  }
+  return { items, objects, sessions: sessions.size };
+}
+async function deleteMe(req, deps) {
+  if (!deps.env?.BUCKET) return failure(503, "platform unavailable");
+  try {
+    await eraseAll(deps.db, deps.s3, req.app, req.player.did, { bucket: deps.env.BUCKET, cookie: req.cookies?.[SESSION_COOKIE] });
+  } catch {
+    return failure(503, "platform unavailable");
+  }
+  return { status: 204, cookies: [clearCookie()] };
+}
+function registerErase(platform) {
+  platform.route("DELETE", "/_platform/v1/me", deleteMe, { auth: true });
+}
+
 // src/keys.mjs
 import { randomBytes as randomBytes3 } from "node:crypto";
 var KEY_ALG = "ES256";
@@ -34012,6 +34077,131 @@ var valid = (key) => typeof key === "string" && KEY_RE.test(key);
 var stateStore = (db, clock, app) => store(db, clock, (key) => valid(key) ? { pk: `oauth#state#${key}`, sk: `app#${app}` } : null);
 var sessionStore = (db, clock, app) => store(db, clock, (did) => valid(did) ? { pk: `oauth#session#${app}#${did}`, sk: "oauth" } : null);
 
+// src/store.mjs
+var KEY_RE2 = /^[a-z0-9_-]{1,64}$/;
+var MAX_VALUE_BYTES = 64 * 1024;
+var MAX_KEYS = 200;
+var MAX_PLAYER_BYTES = 1024 * 1024;
+var IDLE_SECONDS = 90 * 86400;
+var HIDDEN_SECONDS = 30 * 86400;
+var REFRESH_AFTER_SECONDS = 86400;
+var PREFIX2 = "store#";
+var SK_RE = /^store#([a-z0-9_-]{1,64})#v(\d{4})$/;
+var storeSk = (key, version) => `${PREFIX2}${key}#v${String(version).padStart(4, "0")}`;
+function parseSk(sk) {
+  const m = SK_RE.exec(sk);
+  return m ? { key: m[1], version: Number(m[2]) } : null;
+}
+var uses3 = (manifest, what) => Array.isArray(manifest?.uses) && manifest.uses.includes(what);
+function windowOf(manifest) {
+  if (!uses3(manifest, "store")) return null;
+  const { store_since: since, store_version: version } = manifest;
+  if (!Number.isInteger(since) || !Number.isInteger(version) || since < 1 || since > version) return null;
+  return { since, version };
+}
+async function read2({ db, clock }, pk, win, key) {
+  const items = await db.query(pk, { skPrefix: key ? `${PREFIX2}${key}#v` : PREFIX2 });
+  const now2 = clock.now();
+  const all = [];
+  const visible = /* @__PURE__ */ new Map();
+  for (const it of items) {
+    const id = parseSk(it.sk);
+    if (!id || typeof it.value !== "string") continue;
+    const item = { ...it, ...id };
+    all.push(item);
+    if (id.version > win.version) {
+      if (!(typeof it.expires_at === "number" && it.expires_at <= now2 + HIDDEN_SECONDS)) {
+        await db.addWithCaps([{ pk, sk: it.sk, set: { expires_at: now2 + HIDDEN_SECONDS }, exists: true }]);
+      }
+    } else if (id.version >= win.since) {
+      const best = visible.get(id.key);
+      if (!best || id.version > best.version) visible.set(id.key, item);
+    }
+  }
+  return { all, visible };
+}
+async function touch({ db, clock }, pk, item) {
+  const until = clock.now() + IDLE_SECONDS;
+  if (typeof item.expires_at === "number" && item.expires_at > until - REFRESH_AFTER_SECONDS) return;
+  await db.addWithCaps([{ pk, sk: item.sk, set: { expires_at: until }, exists: true }]);
+}
+async function dataVersion(deps, pk, manifest) {
+  const win = windowOf(manifest);
+  if (!win) return 0;
+  const { visible } = await read2(deps, pk, win);
+  let v = 0;
+  for (const it of visible.values()) v = Math.max(v, it.version);
+  return v;
+}
+var json = (status, text3) => respond({ status, body: text3, headers: { "content-type": "application/json" } });
+function parseValue(body) {
+  try {
+    const text3 = new TextDecoder("utf-8", { fatal: true }).decode(body);
+    JSON.parse(text3);
+    return text3;
+  } catch {
+    return null;
+  }
+}
+var route = (fn) => async (req, deps) => {
+  const win = windowOf(req.manifest);
+  if (!win) return failure(403, "forbidden");
+  if (req.params?.key !== void 0 && !KEY_RE2.test(req.params.key)) return failure(400, "bad key");
+  try {
+    return await fn(req, deps, win);
+  } catch {
+    return failure(503, "platform unavailable");
+  }
+};
+async function getAll(req, deps, win) {
+  const pk = req.player.pk;
+  const { visible } = await read2(deps, pk, win);
+  const out = {};
+  for (const [key, item] of [...visible.entries()].sort(([a], [b]) => a < b ? -1 : 1)) {
+    await touch(deps, pk, item);
+    out[key] = JSON.parse(item.value);
+  }
+  return { status: 200, body: out };
+}
+async function getOne(req, deps, win) {
+  const pk = req.player.pk;
+  const item = (await read2(deps, pk, win, req.params.key)).visible.get(req.params.key);
+  if (!item) return failure(404, "not found");
+  await touch(deps, pk, item);
+  return json(200, item.value);
+}
+async function putOne(req, deps, win) {
+  const { key } = req.params;
+  if (req.body.length > MAX_VALUE_BYTES) return failure(413, "value too large");
+  const value = parseValue(req.body);
+  if (value === null) return failure(400, "the value isn't JSON");
+  const bytes = Buffer.byteLength(value);
+  const pk = req.player.pk;
+  const sk = storeSk(key, win.version);
+  const { all } = await read2(deps, pk, win);
+  const keys = new Set(all.map((it) => it.key));
+  if (!keys.has(key) && keys.size >= MAX_KEYS) return failure(413, "too many keys");
+  let total = bytes;
+  for (const it of all) if (it.sk !== sk) total += Buffer.byteLength(it.value);
+  if (total > MAX_PLAYER_BYTES) return failure(413, "store full");
+  await deps.db.put({ pk, sk, value, bytes, expires_at: deps.clock.now() + IDLE_SECONDS });
+  return { status: 200, body: { ok: true } };
+}
+async function deleteOne(req, deps, win) {
+  const pk = req.player.pk;
+  const { all } = await read2(deps, pk, win, req.params.key);
+  for (const it of all) {
+    if (it.key === req.params.key && it.version >= win.since && it.version <= win.version) await deps.db.delete(pk, it.sk);
+  }
+  return { status: 204 };
+}
+function registerStore(platform) {
+  platform.route("GET", "/_platform/v1/store", route(getAll), { auth: true });
+  platform.route("GET", "/_platform/v1/store/:key", route(getOne), { auth: true });
+  platform.route("PUT", "/_platform/v1/store/:key", route(putOne), { auth: true });
+  platform.route("DELETE", "/_platform/v1/store/:key", route(deleteOne), { auth: true });
+}
+
 // src/auth.mjs
 var APPVIEW_SERVICE = "did:web:api.bsky.app#bsky_appview";
 var SCOPE = "atproto rpc:app.bsky.graph.getMutes?aud=did:web:api.bsky.app%23bsky_appview rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview";
@@ -34033,7 +34223,7 @@ var BAD_TLDS = /* @__PURE__ */ new Set(["alt", "arpa", "example", "internal", "i
 var DID_RE2 = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
 var isDid2 = (v) => typeof v === "string" && DID_RE2.test(v);
 var usesAuth = (req) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes("auth");
-var uses3 = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
+var uses4 = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
 var notFound = () => failure(404, "not found");
 var unavailable = () => failure(503, "platform unavailable");
 var text2 = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
@@ -34193,7 +34383,7 @@ async function callbackSteps(req, deps, signal) {
     const cookie = randomBytes4(32).toString("base64url");
     try {
       signal.throwIfAborted();
-      if (uses3(req, "bsky.moots")) {
+      if (uses4(req, "bsky.moots")) {
         const ids = await candidateMoots(bsky, did);
         const profiles = await viewerProfiles(session, ids, signal);
         const muted = await mutedDids(session, signal);
@@ -34215,6 +34405,7 @@ async function callbackSteps(req, deps, signal) {
       const now2 = clock.now();
       signal.throwIfAborted();
       await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text2(own?.displayName, 640), last_login: now2 });
+      await db.put(sessionPointer(req.app, did, cookie, now2 + SESSION_SECONDS));
       await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now2 + SESSION_SECONDS });
     } catch {
       return unavailable();
@@ -34233,16 +34424,22 @@ async function callbackSteps(req, deps, signal) {
 }
 async function meRoute(req, deps) {
   if (!usesAuth(req)) return notFound();
-  const account = await deps.db.get(req.player.pk, ACCOUNT_SK);
+  let account;
+  let version;
+  try {
+    account = await deps.db.get(req.player.pk, ACCOUNT_SK);
+    version = await dataVersion(deps, req.player.pk, req.manifest);
+  } catch {
+    return unavailable();
+  }
   return {
     status: 200,
     body: {
       did: req.player.did,
       handle: req.player.handle ?? account?.handle ?? null,
       display_name: typeof account?.display_name === "string" ? account.display_name : "",
-      store_version: uses3(req, "store") ? req.manifest.store_version : null,
-      // Task 10's dataVersion(db, pk); 0 until the store lands.
-      data_version: 0
+      store_version: uses4(req, "store") ? req.manifest.store_version : null,
+      data_version: version
     }
   };
 }
@@ -34251,7 +34448,10 @@ async function logoutRoute(req, deps) {
   const cookie = req.cookies?.[SESSION_COOKIE];
   if (typeof cookie === "string" && cookie !== "" && cookie.length <= 512) {
     const s = await deps.db.get(sessionPk(cookie), "session");
-    if (s && s.app === req.app) await deps.db.delete(sessionPk(cookie), "session");
+    if (s && s.app === req.app) {
+      await deps.db.delete(sessionPk(cookie), "session");
+      if (typeof s.did === "string" && s.did !== "") await deps.db.delete(playerPk(req.app, s.did), sessionPk(cookie));
+    }
   }
   return { status: 204, cookies: [sessionCookie("", 0)] };
 }
@@ -34444,8 +34644,8 @@ function createPlatform(deps) {
     const settings = appSettings(config, app);
     if (!settings.enabled) return failure(410, "closed");
     const found = findRoute(req.method, req.path);
-    const route = found?.route;
-    if (!SAFE_METHODS.has(req.method) || route?.mutating) {
+    const route2 = found?.route;
+    if (!SAFE_METHODS.has(req.method) || route2?.mutating) {
       if (!env.DOMAIN) return failure(503, "platform unavailable");
       if (req.headers.origin !== `https://${app}.${env.DOMAIN}` || req.headers["x-platform"] !== "1") {
         return failure(403, "forbidden");
@@ -34453,7 +34653,7 @@ function createPlatform(deps) {
     }
     let player = null;
     try {
-      if (route?.auth) {
+      if (route2?.auth) {
         player = await session(req, app, settings);
         if (!player) return failure(401, "not signed in");
         entry.did = player.did;
@@ -34472,10 +34672,10 @@ function createPlatform(deps) {
     }
     if (!found) return failure(404, "not found");
     if (found.wrongMethod) return failure(405, "method not allowed");
-    entry.call = `${route.method} ${route.pattern}`;
+    entry.call = `${route2.method} ${route2.pattern}`;
     let out;
     try {
-      out = await route.fn({ ...req, app, manifest, settings, config, player, params: found.params }, deps);
+      out = await route2.fn({ ...req, app, manifest, settings, config, player, params: found.params }, deps);
     } catch {
       entry.outcome = "error";
       return failure(500, "internal error");
@@ -34534,6 +34734,8 @@ function createPlatform(deps) {
   registerBsky(platform);
   registerAi(platform);
   registerMedia(platform);
+  registerStore(platform);
+  registerErase(platform);
   return platform;
 }
 
@@ -34544,9 +34746,13 @@ import {
   GetCommand,
   PutCommand,
   QueryCommand,
+  ScanCommand,
   TransactWriteCommand
 } from "@aws-sdk/lib-dynamodb";
 var isLive = (item, now2) => item.expires_at === void 0 || item.expires_at > now2;
+function checkPrefix(p) {
+  if (typeof p !== "string" || p === "") throw new TypeError("scan needs a non-empty pkPrefix");
+}
 function checkKey(pk, sk) {
   if (typeof pk !== "string" || pk === "" || typeof sk !== "string" || sk === "") {
     throw new TypeError("pk and sk must be non-empty strings");
@@ -34567,7 +34773,7 @@ function checkOps(ops) {
     if (seen.has(id)) throw new Error("addWithCaps: two ops on the same item");
     seen.add(id);
     const add = op.add ?? {};
-    if (Object.keys(add).length === 0) throw new TypeError("addWithCaps: each op needs an add");
+    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0) throw new TypeError("addWithCaps: each op needs an add or a set");
     for (const [f, v] of Object.entries(add)) {
       if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
       if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
@@ -34676,7 +34882,7 @@ function dynamoDb({ client, table, clock }) {
       const sets = [];
       const conds = [];
       let n = 0;
-      for (const [f, v] of Object.entries(op.add)) {
+      for (const [f, v] of Object.entries(op.add ?? {})) {
         const i = n++;
         names[`#a${i}`] = f;
         values[`:a${i}`] = v;
@@ -34693,8 +34899,12 @@ function dynamoDb({ client, table, clock }) {
         values[`:s${i}`] = v;
         sets.push(`#s${i} = :s${i}`);
       }
+      if (op.exists === true) {
+        names["#pk"] = "pk";
+        conds.unshift("attribute_exists(#pk)");
+      }
       const update = { TableName: table, Key: { pk: op.pk, sk: op.sk }, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
-      update.UpdateExpression = `ADD ${adds.join(", ")}` + (sets.length ? ` SET ${sets.join(", ")}` : "");
+      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : ""].filter(Boolean).join(" ");
       if (conds.length) update.ConditionExpression = conds.join(" AND ");
       items.push({ Update: update });
     }
@@ -34709,7 +34919,26 @@ function dynamoDb({ client, table, clock }) {
       throw e;
     }
   }
-  return { get, put, query, delete: del, deletePartition, addWithCaps };
+  async function scan({ pkPrefix } = {}) {
+    checkPrefix(pkPrefix);
+    const out = [];
+    let start;
+    do {
+      const r = await client.send(new ScanCommand({
+        TableName: table,
+        FilterExpression: "begins_with(#pk, :p)",
+        ExpressionAttributeNames: { "#pk": "pk" },
+        ExpressionAttributeValues: { ":p": pkPrefix },
+        ConsistentRead: true,
+        ExclusiveStartKey: start
+      }));
+      const t = now2();
+      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
+      start = r.LastEvaluatedKey;
+    } while (start);
+    return out;
+  }
+  return { get, put, query, delete: del, deletePartition, addWithCaps, scan };
 }
 
 // src/handler.mjs
@@ -34741,6 +34970,17 @@ function awsDeps(env) {
       },
       async deleteObject(bucket, key) {
         await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      },
+      // Every key under a prefix, all pages. The role can list media/ and nothing else (DELETE /me).
+      async listObjects(bucket, prefix) {
+        const keys = [];
+        let token;
+        do {
+          const r = await s3Client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token }));
+          for (const o of r.Contents ?? []) if (typeof o.Key === "string") keys.push(o.Key);
+          token = r.IsTruncated ? r.NextContinuationToken : void 0;
+        } while (token);
+        return keys;
       },
       // Generated media only (media.mjs); the role can write media/* and nothing else.
       async putObject(bucket, key, body, contentType) {
