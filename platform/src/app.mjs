@@ -14,7 +14,8 @@
 // from the host, and only CloudFront knows the secret. Any check that can't
 // be made (SSM, S3 or the Db failing) refuses the request.
 //
-// Later tasks add calls with .route(method, pattern, fn, { auth, mutating })
+// The platform's own calls are registered at the end of createPlatform
+// (bsky.mjs: GET /v1/bsky/moots and /v1/bsky/posts). Later tasks add calls with .route(method, pattern, fn, { auth, mutating })
 // and AI job workers with .worker(name, fn). A route gets
 // fn(req, deps) with req = { method, path, query, headers, cookies, body, ip,
 // app, manifest, settings, config, player, params } (player is { did, pk,
@@ -23,6 +24,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { NAME_RE, appSettings, loadConfig, loadManifest } from "./config.mjs";
+import { registerBsky } from "./bsky.mjs";
 import { failure, respond } from "./http.mjs";
 import { log } from "./log.mjs";
 import { LOGIN_IP_PER_MINUTE, PLAYER_PER_MINUTE, allow, rateKey } from "./ratelimit.mjs";
@@ -179,7 +181,7 @@ export function createPlatform(deps) {
     return respond(out);
   }
 
-  return {
+  const platform = {
     route(method, pattern, fn, { auth = false, mutating = false } = {}) {
       const m = String(method).toUpperCase();
       if (typeof pattern !== "string" || !pattern.startsWith("/_platform/")) throw new Error(`route ${pattern}: must start with /_platform/`);
@@ -227,4 +229,8 @@ export function createPlatform(deps) {
       }
     },
   };
+
+  // The platform's own calls.
+  registerBsky(platform);
+  return platform;
 }

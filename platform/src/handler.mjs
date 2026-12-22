@@ -12,9 +12,10 @@
 import { randomBytes } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { createPlatform } from "./app.mjs";
+import { publicAppView } from "./bsky.mjs";
 import { dynamoDb } from "./db.mjs";
 import { fromUrlEvent, toUrlResult } from "./http.mjs";
 
@@ -41,11 +42,15 @@ function awsDeps(env) {
         const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
         return Buffer.from(await r.Body.transformToByteArray());
       },
+      async deleteObject(bucket, key) {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      },
     },
-    // Added by the tasks that use them (AI jobs, OpenAI, Bluesky, OAuth).
+    // The public Bluesky AppView, no token (bsky.mjs).
+    bsky: publicAppView(),
+    // Added by the tasks that use them (AI jobs, OpenAI, OAuth).
     lambda: null,
     openai: null,
-    bsky: null,
     oauth: null,
     clock: systemClock,
     random: (n) => randomBytes(n),

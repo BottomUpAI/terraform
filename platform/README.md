@@ -4,6 +4,8 @@ The Lambda behind `/_platform/*` on every `<name>.build.bitterbridge.net` build.
 
 `src/handler.mjs` turns each function URL request into a platform request for `src/app.mjs`, the request core. Every request passes the same checks, in order, before any call runs: the origin secret (`X-Origin-Verify`; the function URL is public), the config and platform flag, the app's registry entry (the app is `x-akmon-app`, which CloudFront sets from the host), the app's on switch, `Origin` and `X-Platform: 1` on state-changing calls, the session on signed-in calls, and the rate limits. Anything that can't be read (SSM, S3, the table) refuses the request. Calls register with `platform.route(method, pattern, fn, { auth, mutating })`. The SDK clients are built only in `handler.mjs`; the rest sees small adapters, and the tests use the fakes in `test/fakes.mjs`.
 
+Bluesky is `src/bsky.mjs`: `GET /_platform/v1/bsky/moots` and `/bsky/posts`, read from the public AppView (`https://public.api.bsky.app/xrpc/`, no token, every call with a timeout) and kept 24 hours in the player's partition. A moot is known to the page only by an opaque per-app `ref`; mute and block lists are used once at login and never stored, and at each login the player's creatures of anyone no longer in the list are deleted.
+
 The data layer is `src/db.mjs` (`dynamoDb` and `memoryDb`). `test/db.contract.mjs` is the one contract both must meet. Set `DDB_ENDPOINT` (for example `http://localhost:8000`, with `docker run -p 8000:8000 amazon/dynamodb-local`) to run it on a real DynamoDB API as well; CI does. Without it, the DynamoDB adapter runs only against an in-memory stand-in client, which is not a DynamoDB.
 
 ## Build and test

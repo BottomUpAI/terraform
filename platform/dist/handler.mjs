@@ -4,7 +4,7 @@ import { createRequire as __createRequire } from "node:module"; const require = 
 import { randomBytes } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 
 // src/app.mjs
@@ -41,7 +41,7 @@ var isInt = (v) => typeof v === "number" && Number.isInteger(v);
 var isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 var isText = (v, lo, hi) => typeof v === "string" && v.isWellFormed() && v.length >= lo && v.length <= hi;
 var shown = (keys) => [...keys].map((k) => k.replace(/[^\x20-\x7e]/g, "?").slice(0, 40)).sort().join(", ").slice(0, 80);
-function recipeProblems(name, r, uses, out) {
+function recipeProblems(name, r, uses2, out) {
   if (!RECIPE_NAME.test(name)) return ["a recipe name isn't 1-32 of a-z, 0-9, _ and -"];
   if (!isObject(r)) return [`recipe ${name} isn't an object`];
   const problems = [];
@@ -53,7 +53,7 @@ function recipeProblems(name, r, uses, out) {
   if (kind !== "image" && kind !== "text") problems.push(`recipe ${name}: kind must be image or text`);
   if (!INPUT_NEEDS.has(input)) {
     problems.push(`recipe ${name}: input must be moot, player.posts or none`);
-  } else if (INPUT_NEEDS.get(input) && !uses.has(INPUT_NEEDS.get(input))) {
+  } else if (INPUT_NEEDS.get(input) && !uses2.has(INPUT_NEEDS.get(input))) {
     problems.push(`recipe ${name}: input ${input} needs ${INPUT_NEEDS.get(input)} in uses`);
   }
   if (has("size") && (kind !== "image" || !IMAGE_SIZES.includes(r.size))) {
@@ -113,25 +113,25 @@ function validateManifest(data, rawBytesLength) {
   if (!isInt(data.platform) || data.platform !== 1) problems.push("platform must be 1");
   if (!isText(data.title, 1, 80)) problems.push("title must be a string of 1-80 characters");
   const rawUses = data.uses;
-  let uses = /* @__PURE__ */ new Set();
+  let uses2 = /* @__PURE__ */ new Set();
   if (!Array.isArray(rawUses) || rawUses.length === 0 || !rawUses.every((u) => typeof u === "string" && USES.includes(u)) || new Set(rawUses).size !== rawUses.length) {
     problems.push(`uses must list some of ${USES.join(", ")}, each once`);
   } else {
-    uses = new Set(rawUses);
-    if (!uses.has("auth")) problems.push("uses must include auth to use the others");
+    uses2 = new Set(rawUses);
+    if (!uses2.has("auth")) problems.push("uses must include auth to use the others");
   }
-  if (uses.has("ai") && !has("recipes")) problems.push("an app that uses ai needs recipes");
+  if (uses2.has("ai") && !has("recipes")) problems.push("an app that uses ai needs recipes");
   const recipes = [];
   if (has("recipes")) {
-    if (!uses.has("ai")) {
+    if (!uses2.has("ai")) {
       problems.push("recipes need ai in uses");
     } else if (!isObject(data.recipes) || Object.keys(data.recipes).length < 1 || Object.keys(data.recipes).length > 16) {
       problems.push("recipes must be an object of 1-16 recipes");
     } else {
-      for (const [name, r] of Object.entries(data.recipes)) problems.push(...recipeProblems(name, r, uses, recipes));
+      for (const [name, r] of Object.entries(data.recipes)) problems.push(...recipeProblems(name, r, uses2, recipes));
     }
   }
-  if (uses.has("store")) {
+  if (uses2.has("store")) {
     const v = data.store_version;
     const since = data.store_since;
     if (!isInt(v) || v < 1 || v > 1e3) problems.push("store_version must be an integer 1-1000");
@@ -163,7 +163,7 @@ function validateManifest(data, rawBytesLength) {
     uses: [...data.uses]
   };
   if (has("recipes")) manifest.recipes = Object.fromEntries(recipes);
-  if (uses.has("store")) {
+  if (uses2.has("store")) {
     manifest.store_version = data.store_version;
     manifest.store_since = data.store_since;
   }
@@ -324,6 +324,102 @@ function toUrlResult(res) {
   return out;
 }
 
+// src/bsky.mjs
+var APPVIEW = "https://public.api.bsky.app/xrpc/";
+var APPVIEW_CALLS = /* @__PURE__ */ new Set([
+  "app.bsky.graph.getFollows",
+  "app.bsky.graph.getFollowers",
+  "app.bsky.actor.getProfiles",
+  "app.bsky.feed.getAuthorFeed"
+]);
+var MOOTS_SK = "bsky#moots";
+var POSTS_SK = "bsky#posts";
+var MAX_MOOTS = 50;
+var MAX_POSTS = 50;
+var CACHE_SECONDS2 = 24 * 3600;
+var PAGE = 100;
+var POST_PAGES = 3;
+var APPVIEW_TIMEOUT_MS = 5e3;
+var MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeoutMs = APPVIEW_TIMEOUT_MS } = {}) {
+  return {
+    async get(nsid, params = {}) {
+      if (!APPVIEW_CALLS.has(nsid)) throw new Error("not an allowed AppView call");
+      const url = new URL(nsid, base);
+      for (const [k, v] of Object.entries(params)) {
+        if (v === void 0 || v === null) continue;
+        for (const one of Array.isArray(v) ? v : [v]) url.searchParams.append(k, String(one));
+      }
+      const res = await fetch(url, { method: "GET", headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) throw new Error(`AppView answered ${res.status}`);
+      const text2 = await res.text();
+      if (text2.length > MAX_ANSWER_BYTES) throw new Error("AppView answer too large");
+      return JSON.parse(text2);
+    }
+  };
+}
+var text = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
+function parseLimit(query, max) {
+  const raw = query?.limit;
+  if (raw === void 0) return max;
+  if (typeof raw !== "string" || !/^\d{1,6}$/.test(raw)) return null;
+  return Math.min(max, Math.max(1, Number(raw)));
+}
+var uses = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
+async function fetchOwnPosts(bsky, did) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  let cursor;
+  for (let i = 0; i < POST_PAGES && out.length < MAX_POSTS; i++) {
+    const r = await bsky.get("app.bsky.feed.getAuthorFeed", { actor: did, limit: PAGE, filter: "posts_no_replies", ...cursor ? { cursor } : {} });
+    const feed = Array.isArray(r?.feed) ? r.feed : [];
+    for (const item of feed) {
+      const post = item?.post;
+      const record = post?.record;
+      if (item.reason && item.reason.$type !== "app.bsky.feed.defs#reasonPin") continue;
+      if (post?.author?.did !== did || record?.$type !== "app.bsky.feed.post" || record.reply) continue;
+      if (typeof post.uri !== "string" || seen.has(post.uri)) continue;
+      seen.add(post.uri);
+      const t = text(record.text, 3e3);
+      if (t === "") continue;
+      out.push({ text: t });
+      if (out.length >= MAX_POSTS) break;
+    }
+    cursor = typeof r?.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
+    if (!cursor || feed.length === 0) break;
+  }
+  return out;
+}
+async function getMoots(req, deps) {
+  if (!uses(req, "bsky.moots")) return failure(403, "forbidden");
+  const limit = parseLimit(req.query, MAX_MOOTS);
+  if (limit === null) return failure(400, "bad limit");
+  const item = await deps.db.get(req.player.pk, MOOTS_SK);
+  if (!Array.isArray(item?.moots)) return { status: 401, body: { relogin: true } };
+  return { status: 200, body: item.moots.slice(0, limit).map(({ ref, handle, display_name }) => ({ ref, handle, display_name })) };
+}
+async function getPosts(req, deps) {
+  if (!uses(req, "bsky.posts")) return failure(403, "forbidden");
+  const limit = parseLimit(req.query, MAX_POSTS);
+  if (limit === null) return failure(400, "bad limit");
+  const { db, bsky, clock } = deps;
+  let posts = (await db.get(req.player.pk, POSTS_SK))?.posts;
+  if (!Array.isArray(posts)) {
+    if (!bsky) return failure(503, "platform unavailable");
+    try {
+      posts = await fetchOwnPosts(bsky, req.player.did);
+    } catch {
+      return failure(502, "bluesky unavailable");
+    }
+    await db.put({ pk: req.player.pk, sk: POSTS_SK, posts, expires_at: clock.now() + CACHE_SECONDS2 });
+  }
+  return { status: 200, body: posts.slice(0, limit).map(({ text: t }) => ({ text: t })) };
+}
+function registerBsky(platform) {
+  platform.route("GET", "/_platform/v1/bsky/moots", getMoots, { auth: true });
+  platform.route("GET", "/_platform/v1/bsky/posts", getPosts, { auth: true });
+}
+
 // src/log.mjs
 var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome"];
 function log(fields) {
@@ -475,7 +571,7 @@ function createPlatform(deps) {
     }
     return respond(out);
   }
-  return {
+  const platform = {
     route(method, pattern, fn, { auth = false, mutating = false } = {}) {
       const m = String(method).toUpperCase();
       if (typeof pattern !== "string" || !pattern.startsWith("/_platform/")) throw new Error(`route ${pattern}: must start with /_platform/`);
@@ -519,6 +615,8 @@ function createPlatform(deps) {
       }
     }
   };
+  registerBsky(platform);
+  return platform;
 }
 
 // src/db.mjs
@@ -716,12 +814,16 @@ function awsDeps(env) {
       async getObject(bucket, key) {
         const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
         return Buffer.from(await r.Body.transformToByteArray());
+      },
+      async deleteObject(bucket, key) {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
       }
     },
-    // Added by the tasks that use them (AI jobs, OpenAI, Bluesky, OAuth).
+    // The public Bluesky AppView, no token (bsky.mjs).
+    bsky: publicAppView(),
+    // Added by the tasks that use them (AI jobs, OpenAI, OAuth).
     lambda: null,
     openai: null,
-    bsky: null,
     oauth: null,
     clock: systemClock2,
     random: (n) => randomBytes(n),

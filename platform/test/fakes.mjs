@@ -1,7 +1,8 @@
 // Test stand-ins for the platform's dependencies. None of them needs the AWS
 // SDK or the network. The SSM and S3 fakes have the same small interfaces as
-// the adapters in src/handler.mjs: ssm.getParameter(name) -> string and
-// s3.getObject(bucket, key) -> Buffer, both throwing on any failure.
+// the adapters in src/handler.mjs: ssm.getParameter(name) -> string,
+// s3.getObject(bucket, key) -> Buffer and s3.deleteObject(bucket, key), all
+// throwing on any failure.
 import { readFileSync } from "node:fs";
 import { memoryDb } from "../src/db.mjs";
 import { createPlatform, sessionPk } from "../src/app.mjs";
@@ -60,6 +61,13 @@ export function fakeS3(objects = {}) {
       if (v === undefined) throw Object.assign(new Error("no such key"), { name: "NoSuchKey" });
       return Buffer.from(v);
     },
+    // Like S3, deleting a missing object succeeds.
+    async deleteObject(bucket, key) {
+      s3.calls++;
+      const v = s3.objects[`${bucket}/${key}`];
+      if (v instanceof Error) throw v;
+      delete s3.objects[`${bucket}/${key}`];
+    },
   };
   return s3;
 }
@@ -77,7 +85,8 @@ export function testConfig(over = {}) {
 
 // A platform on fakes: night-shift is registered, enabled and configured.
 // `create` is createPlatform from src (the default) or from the bundle.
-export function testPlatform({ config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform } = {}) {
+// `bsky` is the public AppView (a fake from the test), null by default.
+export function testPlatform({ config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform, bsky = null } = {}) {
   const clock = fixedClock();
   const db = memoryDb({ clock });
   const ssm = fakeSsm({
@@ -85,8 +94,8 @@ export function testPlatform({ config = testConfig(), manifest = NIGHT_SHIFT_MAN
     [ENV.ORIGIN_SECRET_PARAM]: ORIGIN_SECRET,
   });
   const s3 = fakeS3(manifest === null ? {} : { [`${BUCKET}/registry/${APP}.json`]: manifest });
-  const deps = { db, s3, ssm, lambda: null, openai: null, bsky: null, oauth: null, clock, random: null, env };
-  return { platform: create(deps), ...deps };
+  const deps = { db, s3, ssm, lambda: null, openai: null, bsky, oauth: null, clock, random: null, env };
+  return { platform: create(deps), deps, ...deps };
 }
 
 // A request as CloudFront forwards it for night-shift: origin secret and app set.

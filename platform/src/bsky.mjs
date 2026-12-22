@@ -1,0 +1,274 @@
+// Bluesky: the player's moots and own posts, read from the public AppView.
+//
+// The AppView client (deps.bsky) has one call:
+//
+//   bsky.get(nsid, params) -> parsed JSON
+//
+// It throws on a non-2xx answer, a timeout, or an NSID not in APPVIEW_CALLS.
+// An array param repeats (actors=a&actors=b). handler.mjs builds the real one
+// with publicAppView(); tests use a fake.
+//
+// What is kept, per player per app (playerPk):
+//   bsky#moots  { moots: [{ ref, did, handle, display_name, avatar }] }   24 h
+//   bsky#posts  { posts: [{ text }] }                                    24 h
+// `avatar` is a https://cdn.bsky.app/ URL or null, never the image. Mute and
+// block lists are used once, at login, and never stored. GET /bsky/moots
+// answers only { ref, handle, display_name }; a ref is opaque and per app.
+//
+// At login (Task 6's callback):
+//   1. ids = await candidateMoots(deps.bsky, did)
+//   2. fetch the authenticated getProfiles for ids, and getMutes
+//   3. await refreshMoots(deps, { app, did, candidates: ids, profiles, mutedDids, blockedByDids, blockingDids })
+// refreshMoots throws when it can't finish (ref secret unreadable, Db or S3
+// failing); the login must then fail closed (503) and set no session.
+import { createHash, createHmac } from "node:crypto";
+import { failure } from "./http.mjs";
+import { playerPk } from "./app.mjs";
+
+export const APPVIEW = "https://public.api.bsky.app/xrpc/";
+export const APPVIEW_CALLS = new Set([
+  "app.bsky.graph.getFollows",
+  "app.bsky.graph.getFollowers",
+  "app.bsky.actor.getProfiles",
+  "app.bsky.feed.getAuthorFeed",
+]);
+export const MOOTS_SK = "bsky#moots";
+export const POSTS_SK = "bsky#posts";
+export const MAX_MOOTS = 50;
+export const MAX_POSTS = 50;
+export const CACHE_SECONDS = 24 * 3600;
+const PAGE = 100;
+const MAX_PAGES = 20;
+const POST_PAGES = 3;
+const APPVIEW_TIMEOUT_MS = 5000;
+const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+const AVATAR_PREFIX = "https://cdn.bsky.app/";
+// Accounts that ask not to be shown, or that the network has taken down.
+const HIDDEN_LABELS = new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
+const DID_RE = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
+const REF_RE = /^[A-Za-z0-9_-]{16}$/;
+
+const sha16 = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+
+/** The real AppView client: GET over fetch, bounded by a timeout and a size limit. */
+export function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeoutMs = APPVIEW_TIMEOUT_MS } = {}) {
+  return {
+    async get(nsid, params = {}) {
+      if (!APPVIEW_CALLS.has(nsid)) throw new Error("not an allowed AppView call");
+      const url = new URL(nsid, base);
+      for (const [k, v] of Object.entries(params)) {
+        if (v === undefined || v === null) continue;
+        for (const one of Array.isArray(v) ? v : [v]) url.searchParams.append(k, String(one));
+      }
+      const res = await fetch(url, { method: "GET", headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) throw new Error(`AppView answered ${res.status}`);
+      const text = await res.text();
+      if (text.length > MAX_ANSWER_BYTES) throw new Error("AppView answer too large");
+      return JSON.parse(text);
+    },
+  };
+}
+
+// Every page of one list, at most MAX_PAGES of PAGE each.
+async function allPages(bsky, nsid, key, actor) {
+  const out = [];
+  let cursor;
+  for (let i = 0; i < MAX_PAGES; i++) {
+    const r = await bsky.get(nsid, { actor, limit: PAGE, ...(cursor ? { cursor } : {}) });
+    const items = Array.isArray(r?.[key]) ? r[key] : [];
+    for (const it of items) if (typeof it?.did === "string") out.push(it.did);
+    cursor = typeof r?.cursor === "string" && r.cursor !== "" ? r.cursor : undefined;
+    if (!cursor || items.length === 0) break;
+  }
+  return out;
+}
+
+/** The player's mutuals: follows that also follow back, in the player's follows order. */
+export async function candidateMoots(bsky, did) {
+  const follows = await allPages(bsky, "app.bsky.graph.getFollows", "follows", did);
+  const followers = new Set(await allPages(bsky, "app.bsky.graph.getFollowers", "followers", did));
+  const seen = new Set();
+  const out = [];
+  for (const d of follows) {
+    if (d === did || seen.has(d) || !followers.has(d)) continue;
+    seen.add(d);
+    out.push(d);
+  }
+  return out;
+}
+
+/** An opaque, per-app ID for a moot: the first 16 characters of base64url(HMAC-SHA256(secret, "app|did")). */
+export const mootRef = (refSecret, app, did) => createHmac("sha256", refSecret).update(`${app}|${did}`).digest("base64url").slice(0, 16);
+
+const text = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+
+/**
+ * The moot list: at most 50, without anyone muted, blocking or blocked by the
+ * player, deactivated (no profile), or labeled !no-unauthenticated. With
+ * `candidates`, the order is theirs and a candidate with no profile is left
+ * out; without it, the order is the profiles'.
+ */
+export function buildMootList({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret, app) {
+  if (typeof refSecret !== "string" || refSecret === "") throw new Error("no ref secret");
+  const excluded = new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
+  const byDid = new Map();
+  for (const p of Array.isArray(profiles) ? profiles : []) {
+    if (p && typeof p.did === "string" && !byDid.has(p.did)) byDid.set(p.did, p);
+  }
+  const order = Array.isArray(candidates) ? candidates : [...byDid.keys()];
+  const out = [];
+  const seen = new Set();
+  for (const did of order) {
+    if (out.length >= MAX_MOOTS) break;
+    if (typeof did !== "string" || !DID_RE.test(did) || seen.has(did) || excluded.has(did)) continue;
+    seen.add(did);
+    const p = byDid.get(did);
+    if (!p || typeof p.handle !== "string" || p.handle === "" || p.handle === "handle.invalid") continue;
+    if (p.viewer?.muted || p.viewer?.blockedBy || p.viewer?.blocking) continue;
+    if (Array.isArray(p.labels) && p.labels.some((l) => HIDDEN_LABELS.has(l?.val))) continue;
+    out.push({
+      ref: mootRef(refSecret, app, did),
+      did,
+      handle: text(p.handle, 253),
+      display_name: text(p.displayName, 640),
+      avatar: typeof p.avatar === "string" && p.avatar.startsWith(AVATAR_PREFIX) ? p.avatar : null,
+    });
+  }
+  return out;
+}
+
+// The ref secret, read once per warm Lambda (per SSM client). A failed read is not kept.
+const refSecrets = new WeakMap();
+export async function refSecret(ssm, param) {
+  const hit = refSecrets.get(ssm);
+  if (hit) return hit;
+  if (!param) throw new Error("no ref secret parameter");
+  const value = await ssm.getParameter(param);
+  if (typeof value !== "string" || value === "") throw new Error("empty ref secret");
+  refSecrets.set(ssm, value);
+  return value;
+}
+
+/**
+ * Deletes what the player has for moots no longer in `kept` (the new list,
+ * [{ ref, did }]): motif#<sha256(did)[:16]> items, gen#<recipe>#<hash>#<ref>#<p16>
+ * items, and media#<id> items with a `ref`, with their S3 objects. It works
+ * from what is in the partition, not from the old list, so it holds even when
+ * the old list has expired. Media objects are deleted only under the player's
+ * own media/<app>/<sha256(did)[:16]>/ prefix.
+ */
+export async function dropStale(db, s3, app, did, kept, bucket) {
+  const pk = playerPk(app, did);
+  const keptRefs = new Set(kept.map((m) => m.ref));
+  const keptMotifs = new Set(kept.map((m) => `motif#${sha16(m.did)}`));
+  const mediaDir = `media/${app}/${sha16(did)}/`;
+
+  for (const it of await db.query(pk, { skPrefix: "motif#" })) {
+    if (!keptMotifs.has(it.sk)) await db.delete(pk, it.sk);
+  }
+  for (const it of await db.query(pk, { skPrefix: "gen#" })) {
+    const parts = it.sk.split("#");
+    const ref = parts.length >= 5 ? parts[parts.length - 2] : "-";
+    if (ref !== "-" && !keptRefs.has(ref)) await db.delete(pk, it.sk);
+  }
+  for (const it of await db.query(pk, { skPrefix: "media#" })) {
+    if (typeof it.ref !== "string" || keptRefs.has(it.ref)) continue;
+    // The object first, so a failure leaves the item to find again next login.
+    if (typeof it.key === "string" && it.key.startsWith(mediaDir) && !it.key.includes("..")) {
+      if (!bucket) throw new Error("no bucket");
+      await s3.deleteObject(bucket, it.key);
+    }
+    await db.delete(pk, it.sk);
+  }
+}
+
+/**
+ * The login step: builds the moot list, drops what belonged to moots no
+ * longer in it, then stores it at bsky#moots for 24 h. Returns how many moots
+ * it kept. Throws when any part fails.
+ */
+export async function refreshMoots(deps, { app, did, candidates, profiles, mutedDids, blockedByDids, blockingDids }) {
+  const { db, s3, ssm, clock, env } = deps;
+  const secret = await refSecret(ssm, env.REF_SECRET_PARAM);
+  const moots = buildMootList({ candidates, profiles, mutedDids, blockedByDids, blockingDids }, secret, app);
+  await dropStale(db, s3, app, did, moots, env.BUCKET);
+  await db.put({ pk: playerPk(app, did), sk: MOOTS_SK, moots, expires_at: clock.now() + CACHE_SECONDS });
+  return moots.length;
+}
+
+/** The stored moot for a ref, or null (no list, expired, or not in it). Task 9 uses it. */
+export async function resolveRef(db, pk, ref) {
+  if (typeof ref !== "string" || !REF_RE.test(ref)) return null;
+  const item = await db.get(pk, MOOTS_SK);
+  if (!Array.isArray(item?.moots)) return null;
+  return item.moots.find((m) => m.ref === ref) ?? null;
+}
+
+// ?limit=: absent means the most; digits only, then 1 to max. null is a bad limit.
+function parseLimit(query, max) {
+  const raw = query?.limit;
+  if (raw === undefined) return max;
+  if (typeof raw !== "string" || !/^\d{1,6}$/.test(raw)) return null;
+  return Math.min(max, Math.max(1, Number(raw)));
+}
+
+const uses = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
+
+/** The player's own recent public posts, as text: no reposts, replies or other authors. */
+export async function fetchOwnPosts(bsky, did) {
+  const out = [];
+  const seen = new Set();
+  let cursor;
+  for (let i = 0; i < POST_PAGES && out.length < MAX_POSTS; i++) {
+    const r = await bsky.get("app.bsky.feed.getAuthorFeed", { actor: did, limit: PAGE, filter: "posts_no_replies", ...(cursor ? { cursor } : {}) });
+    const feed = Array.isArray(r?.feed) ? r.feed : [];
+    for (const item of feed) {
+      const post = item?.post;
+      const record = post?.record;
+      if (item.reason && item.reason.$type !== "app.bsky.feed.defs#reasonPin") continue;
+      if (post?.author?.did !== did || record?.$type !== "app.bsky.feed.post" || record.reply) continue;
+      if (typeof post.uri !== "string" || seen.has(post.uri)) continue;
+      seen.add(post.uri);
+      const t = text(record.text, 3000);
+      if (t === "") continue;
+      out.push({ text: t });
+      if (out.length >= MAX_POSTS) break;
+    }
+    cursor = typeof r?.cursor === "string" && r.cursor !== "" ? r.cursor : undefined;
+    if (!cursor || feed.length === 0) break;
+  }
+  return out;
+}
+
+async function getMoots(req, deps) {
+  if (!uses(req, "bsky.moots")) return failure(403, "forbidden");
+  const limit = parseLimit(req.query, MAX_MOOTS);
+  if (limit === null) return failure(400, "bad limit");
+  const item = await deps.db.get(req.player.pk, MOOTS_SK);
+  if (!Array.isArray(item?.moots)) return { status: 401, body: { relogin: true } };
+  return { status: 200, body: item.moots.slice(0, limit).map(({ ref, handle, display_name }) => ({ ref, handle, display_name })) };
+}
+
+async function getPosts(req, deps) {
+  if (!uses(req, "bsky.posts")) return failure(403, "forbidden");
+  const limit = parseLimit(req.query, MAX_POSTS);
+  if (limit === null) return failure(400, "bad limit");
+  const { db, bsky, clock } = deps;
+  let posts = (await db.get(req.player.pk, POSTS_SK))?.posts;
+  if (!Array.isArray(posts)) {
+    if (!bsky) return failure(503, "platform unavailable");
+    try {
+      posts = await fetchOwnPosts(bsky, req.player.did);
+    } catch {
+      return failure(502, "bluesky unavailable");
+    }
+    await db.put({ pk: req.player.pk, sk: POSTS_SK, posts, expires_at: clock.now() + CACHE_SECONDS });
+  }
+  return { status: 200, body: posts.slice(0, limit).map(({ text: t }) => ({ text: t })) };
+}
+
+/** Registers GET /_platform/v1/bsky/moots and /bsky/posts (signed-in calls). */
+export function registerBsky(platform) {
+  platform.route("GET", "/_platform/v1/bsky/moots", getMoots, { auth: true });
+  platform.route("GET", "/_platform/v1/bsky/posts", getPosts, { auth: true });
+}
