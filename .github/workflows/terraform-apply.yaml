@@ -74,6 +74,8 @@ jobs:
         uses: bitterbridge/github-actions/terraform-plan@v0.0.55
         env:
           GITHUB_TOKEN: ${{ steps.get-github-token.outputs.github-token }}
+          # The apps platform config (apps.tf): sensitive, so a secret, not a file.
+          TF_VAR_apps_config: ${{ secrets.APPS_CONFIG }}
         with:
           working-directory: '.'
 
@@ -83,6 +85,8 @@ jobs:
         if: ${{ inputs.apply && steps.terraform-plan.outputs.plan-did-change == 'true' }}
         env:
           GITHUB_TOKEN: ${{ steps.get-github-token.outputs.github-token }}
+          # The apps platform config (apps.tf): sensitive, so a secret, not a file.
+          TF_VAR_apps_config: ${{ secrets.APPS_CONFIG }}
         with:
           working-directory: '.'
           plan-file: ${{ steps.terraform-plan.outputs.plan-file }}

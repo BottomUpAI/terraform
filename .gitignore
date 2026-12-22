@@ -37,3 +37,6 @@ override.tf.json
 terraform.rc
 .terraform
 .terraform.lock.hcl
+
+# Platform dependencies (platform/dist is committed)
+node_modules/

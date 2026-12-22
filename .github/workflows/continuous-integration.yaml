@@ -45,6 +45,14 @@ jobs:
       - name: CloudFront function tests
         run: npm test
 
+      - name: Platform tests, and the committed bundle matches the source
+        run: |
+          npm ci --prefix platform
+          npm test --prefix platform
+          npm run build --prefix platform
+          git diff --exit-code platform/dist
+          test -z "$(git status --porcelain platform/dist)"
+
       - name: Read Terraform Version
         id: read-terraform-version
         uses: bitterbridge/github-actions/read-terraform-version@v0.0.55
@@ -62,5 +70,6 @@ jobs:
   plan:
     name: "Plan"
     uses: ./.github/workflows/terraform-apply.yaml
+    secrets: inherit
     with:
       apply: false
