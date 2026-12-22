@@ -33,6 +33,13 @@ mock_provider "aws" {
   }
 }
 mock_provider "github" {}
+mock_provider "random" {}
+mock_provider "archive" {}
+
+# The real value is the Actions secret APPS_CONFIG; tests use the "off" config.
+variables {
+  apps_config = jsonencode({ platform_enabled = false, apps = {} })
+}
 
 override_module {
   target = module.repositories
@@ -506,6 +513,15 @@ run "build_sites" {
     }
   }
 
+  override_resource {
+    target          = aws_s3_bucket.apps
+    override_during = plan
+    values = {
+      arn    = "arn:aws:s3:::apps.build.bitterbridge.net"
+      bucket = "apps.build.bitterbridge.net"
+    }
+  }
+
   assert {
     condition = (
       one(jsondecode(aws_iam_role.builds_deploy.assume_role_policy).Statement).Condition ==
@@ -525,9 +541,10 @@ run "build_sites" {
       ]) == toset([
       jsonencode([["s3:ListBucket"], "arn:aws:s3:::build.bitterbridge.net"]),
       jsonencode([["s3:DeleteObject", "s3:PutObject"], "arn:aws:s3:::build.bitterbridge.net/*"]),
+      jsonencode([["s3:DeleteObject", "s3:PutObject"], "arn:aws:s3:::apps.build.bitterbridge.net/registry/*"]),
       jsonencode([["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"], "arn:aws:cloudfront::123456789012:distribution/E000000000009"]),
     ])
-    error_message = "The builds role may only write the build bucket and invalidate the build distribution."
+    error_message = "The builds role may only write the build bucket and the apps registry, and invalidate the build distribution."
   }
 
   assert {
@@ -587,4 +604,380 @@ run "live_feed_writer" {
     condition     = one(jsondecode(aws_iam_user_policy.live_feed_writer.policy).Statement).Resource == "arn:aws:s3:::bottomuplabs.ai/live/v1/*"
     error_message = "live_feed_writer_resource_is_live_v1: the writer may only put under live/v1/ in the apex bucket."
   }
+}
+
+run "apps_platform" {
+  command = plan
+
+  override_data {
+    target = data.aws_route53_zone.build
+    values = { zone_id = "Z05771993PCEFB6U1GKLW", name = "bitterbridge.net" }
+  }
+
+  override_data {
+    target = data.aws_caller_identity.current
+    values = { account_id = "123456789012" }
+  }
+
+  override_resource {
+    target          = aws_s3_bucket.build
+    override_during = plan
+    values = {
+      arn                         = "arn:aws:s3:::build.bitterbridge.net"
+      bucket                      = "build.bitterbridge.net"
+      bucket_regional_domain_name = "build.bitterbridge.net.s3.us-east-1.amazonaws.com"
+    }
+  }
+
+  override_resource {
+    target          = aws_s3_bucket.apps
+    override_during = plan
+    values = {
+      arn    = "arn:aws:s3:::apps.build.bitterbridge.net"
+      bucket = "apps.build.bitterbridge.net"
+    }
+  }
+
+  override_resource {
+    target          = aws_dynamodb_table.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:dynamodb:us-east-1:123456789012:table/apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_lambda_function.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:lambda:us-east-1:123456789012:function:apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_cloudwatch_log_group.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/apps-platform"
+    }
+  }
+
+  # Decision 2: one strict CSP for every build.
+  assert {
+    condition = (
+      aws_cloudfront_response_headers_policy.build.security_headers_config[0].content_security_policy[0].content_security_policy ==
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'" &&
+      strcontains(aws_cloudfront_response_headers_policy.build.security_headers_config[0].content_security_policy[0].content_security_policy, "default-src 'self'") &&
+      strcontains(aws_cloudfront_response_headers_policy.build.security_headers_config[0].content_security_policy[0].content_security_policy, "connect-src 'self'") &&
+      strcontains(aws_cloudfront_response_headers_policy.build.security_headers_config[0].content_security_policy[0].content_security_policy, "frame-ancestors 'none'") &&
+      strcontains(aws_cloudfront_response_headers_policy.build.security_headers_config[0].content_security_policy[0].content_security_policy, "form-action 'none'")
+    )
+    error_message = "default behavior CSP is the strict policy"
+  }
+
+  assert {
+    condition = (
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/*"]).cache_policy_id == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
+    )
+    error_message = "platform behavior is never cached"
+  }
+
+  assert {
+    condition = (
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/*"]).target_origin_id == "apps-platform" &&
+      toset(one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/*"]).allowed_methods) ==
+      toset(["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]) &&
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/*"]).viewer_protocol_policy == "https-only"
+    )
+    error_message = "/_platform/* goes to the apps-platform origin, all methods, HTTPS only"
+  }
+
+  assert {
+    condition = (
+      one(one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/*"]).function_association).event_type == "viewer-request" &&
+      aws_cloudfront_function.build_platform_request.code == file("build/platform_request.js") &&
+      aws_cloudfront_function.build_platform_request.runtime == "cloudfront-js-2.0"
+    )
+    error_message = "platform_request.js runs on every /_platform/* viewer request"
+  }
+
+  assert {
+    condition = (
+      one([for o in aws_cloudfront_distribution.build.origin : o if o.origin_id == "apps-platform"]).custom_origin_config[0].origin_protocol_policy == "https-only" &&
+      toset([for h in one([for o in aws_cloudfront_distribution.build.origin : o if o.origin_id == "apps-platform"]).custom_header : h.name]) == toset(["X-Origin-Verify"]) &&
+      random_password.apps_origin_secret.length == 48 &&
+      random_password.apps_ref_secret.length == 48
+    )
+    error_message = "the platform origin is HTTPS only and carries the X-Origin-Verify secret"
+  }
+
+  assert {
+    condition     = one([for o in aws_cloudfront_distribution.build.origin : o if o.origin_id == "apps-platform"]).custom_origin_config[0].origin_read_timeout == 60
+    error_message = "CloudFront waits 60 s for the platform, past the login callback's 50 s deadline"
+  }
+
+  assert {
+    condition = (
+      aws_cloudfront_origin_request_policy.build_platform.headers_config[0].header_behavior == "whitelist" &&
+      toset(aws_cloudfront_origin_request_policy.build_platform.headers_config[0].headers[0].items) ==
+      toset(["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address"]) &&
+      aws_cloudfront_origin_request_policy.build_platform.cookies_config[0].cookie_behavior == "whitelist" &&
+      toset(aws_cloudfront_origin_request_policy.build_platform.cookies_config[0].cookies[0].items) == toset(["__Host-akmon_session", "__Host-akmon_login"]) &&
+      aws_cloudfront_origin_request_policy.build_platform.query_strings_config[0].query_string_behavior == "all"
+    )
+    error_message = "the platform gets only the headers and cookies it needs (session and pre-login)"
+  }
+
+  assert {
+    condition = (
+      anytrue([
+        for i in aws_cloudfront_response_headers_policy.build_platform.custom_headers_config[0].items :
+        i.header == "Cache-Control" && i.value == "no-store" && i.override
+      ]) &&
+      anytrue([
+        for i in aws_cloudfront_response_headers_policy.build_platform.custom_headers_config[0].items :
+        i.header == "X-Robots-Tag" && i.value == "noindex, nofollow"
+      ]) &&
+      aws_cloudfront_response_headers_policy.build_platform.security_headers_config[0].content_security_policy[0].content_security_policy == "default-src 'none'; frame-ancestors 'none'" &&
+      length(aws_cloudfront_response_headers_policy.build_platform.security_headers_config[0].content_type_options) == 1 &&
+      length(aws_cloudfront_response_headers_policy.build_platform.security_headers_config[0].strict_transport_security) == 1 &&
+      aws_cloudfront_response_headers_policy.build_platform.name == "build-bitterbridge-net-platform"
+    )
+    error_message = "platform behavior has no-store and default-src none"
+  }
+
+  assert {
+    condition = (
+      toset(flatten([
+        for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement :
+        [for r in flatten([s.Resource]) : r if startswith(r, "arn:aws:ssm")]
+        ])) == toset([
+        "arn:aws:ssm:us-east-1:123456789012:parameter/apps/*",
+        "arn:aws:ssm:us-east-1:123456789012:parameter/apps/keys/*",
+      ]) &&
+      alltrue([
+        for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement :
+        flatten([s.Resource]) == ["arn:aws:ssm:us-east-1:123456789012:parameter/apps/keys/*"]
+        if contains(flatten([s.Action]), "ssm:PutParameter")
+      ]) &&
+      length([
+        for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement : s
+        if contains(flatten([s.Action]), "ssm:PutParameter")
+      ]) == 1 &&
+      alltrue([
+        for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement :
+        s.Effect == "Allow" && !anytrue([for a in flatten([s.Action]) : strcontains(a, "*")])
+      ])
+    )
+    error_message = "platform role reads only /apps/* and writes only /apps/keys/*"
+  }
+
+  assert {
+    condition = (
+      contains(flatten([
+        for s in jsondecode(aws_iam_role_policy.builds_deploy.policy).Statement : flatten([s.Resource])
+      ]), "arn:aws:s3:::apps.build.bitterbridge.net/registry/*") &&
+      toset([
+        for r in flatten([for s in jsondecode(aws_iam_role_policy.builds_deploy.policy).Statement : flatten([s.Resource])]) :
+        r if strcontains(r, "apps.build.bitterbridge.net")
+      ]) == toset(["arn:aws:s3:::apps.build.bitterbridge.net/registry/*"]) &&
+      github_actions_variable.apps_bucket.repository == "builds" &&
+      github_actions_variable.apps_bucket.variable_name == "APPS_BUCKET"
+    )
+    error_message = "deploy role writes only registry/*"
+  }
+
+  assert {
+    condition = (
+      aws_dynamodb_table.apps_platform.name == "apps-platform" &&
+      aws_dynamodb_table.apps_platform.billing_mode == "PAY_PER_REQUEST" &&
+      aws_dynamodb_table.apps_platform.hash_key == "pk" &&
+      aws_dynamodb_table.apps_platform.range_key == "sk" &&
+      aws_dynamodb_table.apps_platform.ttl[0].attribute_name == "expires_at" &&
+      aws_dynamodb_table.apps_platform.ttl[0].enabled
+    )
+    error_message = "table expires items by expires_at"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_function.apps_platform.reserved_concurrent_executions == 10 &&
+      aws_cloudwatch_log_group.apps_platform.retention_in_days == 30 &&
+      aws_cloudwatch_log_group.apps_platform.name == "/aws/lambda/apps-platform"
+    )
+    error_message = "concurrency capped, logs kept 30 days"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_function.apps_platform.runtime == "nodejs22.x" &&
+      tolist(aws_lambda_function.apps_platform.architectures) == tolist(["arm64"]) &&
+      aws_lambda_function.apps_platform.memory_size == 512 &&
+      aws_lambda_function.apps_platform.timeout == 300 &&
+      aws_lambda_function_url.apps_platform.authorization_type == "NONE" &&
+      aws_lambda_function.apps_platform.environment[0].variables.DOMAIN == "build.bitterbridge.net" &&
+      aws_lambda_function.apps_platform.environment[0].variables.CONFIG_PARAM == "/apps/config" &&
+      aws_lambda_function.apps_platform.environment[0].variables.KEYS_PREFIX == "/apps/keys/" &&
+      aws_lambda_function.apps_platform.environment[0].variables.IMAGE_MODEL == "gpt-image-2.6-flare" &&
+      aws_lambda_function.apps_platform.environment[0].variables.IMAGE_QUALITY == "medium"
+    )
+    error_message = "the platform Lambda has the planned shape and settings"
+  }
+
+  assert {
+    condition = (
+      aws_s3_bucket.apps.bucket == "apps.build.bitterbridge.net" &&
+      aws_s3_bucket_public_access_block.apps.block_public_acls &&
+      aws_s3_bucket_public_access_block.apps.block_public_policy &&
+      aws_s3_bucket_public_access_block.apps.ignore_public_acls &&
+      aws_s3_bucket_public_access_block.apps.restrict_public_buckets &&
+      anytrue([
+        for r in aws_s3_bucket_lifecycle_configuration.apps.rule :
+        try(r.filter[0].prefix == "media/" && r.expiration[0].days == 31, false)
+      ])
+    )
+    error_message = "the media bucket is private and media expires after 31 days"
+  }
+
+  assert {
+    condition = (
+      local.apps_ceilings == { month_usd = 50, app_month_usd = 20, player_day_usd = 5, images_per_player_day = 20, texts_per_player_day = 40 } &&
+      aws_ssm_parameter.apps_config.type == "SecureString" &&
+      aws_ssm_parameter.apps_origin_secret.type == "SecureString" &&
+      aws_ssm_parameter.apps_ref_secret.type == "SecureString" &&
+      jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).ceilings.player_day_usd == 5
+    )
+    error_message = "secrets are SecureStrings and the config carries the ceilings"
+  }
+}
+
+run "apps_platform_secrets_and_invoke" {
+  command = plan
+
+  # The OpenAI key is never in state: no resource or data source in this
+  # repo manages or reads /apps/openai-api-key. Its name appears once, in a
+  # local, and that local is used once, as the Lambda's OPENAI_KEY_PARAM.
+  assert {
+    condition = (
+      sum([
+        for f in setunion(fileset(".", "*.tf"), fileset(".", "modules/**/*.tf")) :
+        length(regexall("openai-api-key", file(f)))
+      ]) == 1 &&
+      sum([
+        for f in setunion(fileset(".", "*.tf"), fileset(".", "modules/**/*.tf")) :
+        length(regexall("local\\.apps_openai_key_param", file(f)))
+      ]) == 1 &&
+      local.apps_openai_key_param == "/apps/openai-api-key" &&
+      aws_lambda_function.apps_platform.environment[0].variables.OPENAI_KEY_PARAM == "/apps/openai-api-key"
+    )
+    error_message = "the OpenAI key is never managed or read by Terraform"
+  }
+
+  # A NONE-auth function URL needs these two grants, and no more. The second
+  # is the line that stops any AWS account calling the Invoke API with a
+  # made-up event (the worker path): it holds only for calls via the URL.
+  assert {
+    condition = (
+      aws_lambda_permission.apps_platform_url.action == "lambda:InvokeFunctionUrl" &&
+      aws_lambda_permission.apps_platform_url.principal == "*" &&
+      aws_lambda_permission.apps_platform_url.function_url_auth_type == "NONE" &&
+      aws_lambda_permission.apps_platform_url.function_name == "apps-platform" &&
+      aws_lambda_permission.apps_platform_url_invoke.action == "lambda:InvokeFunction" &&
+      aws_lambda_permission.apps_platform_url_invoke.principal == "*" &&
+      aws_lambda_permission.apps_platform_url_invoke.invoked_via_function_url == true &&
+      aws_lambda_permission.apps_platform_url_invoke.function_name == "apps-platform" &&
+      aws_lambda_permission.apps_platform_url_invoke.source_arn == null &&
+      aws_lambda_permission.apps_platform_url_invoke.qualifier == null
+    )
+    error_message = "the function URL may be invoked by anyone, but the function itself only via the URL"
+  }
+}
+
+run "apps_config_over_ceiling" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = ["did:plc:abcdefghijklmnopqrstuvwx"]
+          caps           = { ai_usd_per_app_month = 10, ai_usd_per_player_day = 6 }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_bad_did" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = ["did:plc:NOT-A-DID"]
+          caps           = { ai_usd_per_app_month = 10, ai_usd_per_player_day = 1 }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+# The validations must still accept a real-shaped config: caps at the
+# ceilings, caps left out, did:plc and did:web, an empty allowlist.
+run "apps_config_valid" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = ["did:plc:abcdefghijklmnopqrstuvwx", "did:web:example.com"]
+          caps           = { ai_usd_per_app_month = 20, ai_usd_per_player_day = 5 }
+        }
+        box-breathing = {
+          enabled        = false
+          allowlist_dids = []
+        }
+      }
+    })
+  }
+
+  assert {
+    condition     = jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).apps["night-shift"].caps.ai_usd_per_player_day == 5
+    error_message = "a valid config reaches SSM as written"
+  }
+}
+
+run "apps_config_bad_name" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = false
+      apps             = { "Night_Shift" = { enabled = true, allowlist_dids = [] } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_not_json" {
+  command = plan
+
+  variables {
+    apps_config = "platform_enabled = false"
+  }
+
+  expect_failures = [var.apps_config]
 }

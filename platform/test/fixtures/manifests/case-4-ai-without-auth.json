@@ -1,0 +1,14 @@
+{
+  "platform": 1,
+  "title": "x",
+  "uses": [
+    "ai"
+  ],
+  "recipes": {
+    "r": {
+      "kind": "text",
+      "input": "none",
+      "template": "hello"
+    }
+  }
+}

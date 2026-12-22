@@ -22,6 +22,7 @@ jobs:
     name: "Terraform apply"
     needs: [setup]
     uses: ./.github/workflows/terraform-apply.yaml
+    secrets: inherit
     with:
       apply: true
 

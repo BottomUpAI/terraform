@@ -5,7 +5,7 @@
 # The zone (bitterbridge.net) was created by the registrar in this account and
 # is read here, not managed. Change build_zone/build_domain to move builds.
 #
-# Nathan DMs akmon a request; a builder on lefford makes a static site with
+# Nathan DMs akmon a request; a builder at home makes a static site with
 # Claude Code and pushes it to BottomUpAI/builds, one folder per build. That
 # repo's workflow copies <name>/site/ to this bucket under <name>/, and a
 # viewer-request function serves it at <name>.build.bitterbridge.net
@@ -14,11 +14,15 @@
 # record. Design: small-council plans/build-bot.md.
 #
 # Every response says noindex: a build is public to anyone with its link but
-# not indexed. The CSP leaves scripts and fetch alone (builds may use CDN
-# libraries and public APIs) and stops form posts, framing, plugins and <base>
-# tricks. It does not stop a script sending what a page collects, so the line
-# against credential-collecting pages is the builder's prompt and its checks
-# (no password fields, no off-site forms), not this header.
+# not indexed. Every build gets one strict CSP (a headers policy is per
+# behavior, not per host): everything from the build's own origin, no inline
+# scripts, no fetches or form posts elsewhere, no framing, plugins or <base>
+# tricks. Inline styles stay allowed for generated markup; with images locked
+# to the origin they leak nothing. The builder refuses inline scripts and
+# off-site scripts and stylesheets, so a build can't ship broken under it.
+#
+# /_platform/* on every build host goes to the app platform (apps.tf): never
+# cached, its own headers policy, and only the headers and cookie it needs.
 #
 # Builds share bitterbridge.net with whatever else lives there, so a build's
 # script could set a cookie for .bitterbridge.net; nothing there uses cookies.
@@ -26,8 +30,9 @@
 # The deploy role is trusted only for pushes to BottomUpAI/builds main, by
 # exact match. The workflow there copies files and runs nothing from the repo,
 # but whoever can push to that main (the builder's deploy key) could change the
-# workflow, so the real bound is this role's policy: the build bucket and an
-# invalidation of the build distribution.
+# workflow, so the real bound is this role's policy: the build bucket, the
+# apps registry (registry/* only) and an invalidation of the build
+# distribution.
 locals {
   build_zone           = "bitterbridge.net"
   build_domain         = "build.${local.build_zone}"
@@ -159,7 +164,7 @@ resource "aws_cloudfront_response_headers_policy" "build" {
     }
 
     content_security_policy {
-      content_security_policy = "form-action 'none'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+      content_security_policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
       override                = true
     }
   }
@@ -168,6 +173,79 @@ resource "aws_cloudfront_response_headers_policy" "build" {
     items {
       header   = "Permissions-Policy"
       value    = "camera=(), microphone=(), geolocation=(), payment=(), interest-cohort=()"
+      override = true
+    }
+
+    items {
+      header   = "X-Robots-Tag"
+      value    = "noindex, nofollow"
+      override = true
+    }
+  }
+}
+
+# Sets x-akmon-app from the host, dropping any client value, and drops any
+# client X-Origin-Verify.
+resource "aws_cloudfront_function" "build_platform_request" {
+  name    = "build-bitterbridge-net-platform-request"
+  runtime = "cloudfront-js-2.0"
+  comment = "Build host -> x-akmon-app for /_platform/*"
+  publish = true
+  code    = file("${path.module}/build/platform_request.js")
+}
+
+# Only what the platform reads goes to it. Host is left out on purpose: the
+# function URL needs its own.
+resource "aws_cloudfront_origin_request_policy" "build_platform" {
+  name    = "build-bitterbridge-net-platform"
+  comment = "App platform: the headers and cookies it needs, and the query"
+
+  headers_config {
+    header_behavior = "whitelist"
+    headers {
+      items = ["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address"]
+    }
+  }
+
+  cookies_config {
+    cookie_behavior = "whitelist"
+    # The session, and the short-lived pre-login cookie that binds a login's
+    # callback to the browser that started it.
+    cookies {
+      items = ["__Host-akmon_session", "__Host-akmon_login"]
+    }
+  }
+
+  query_strings_config {
+    query_string_behavior = "all"
+  }
+}
+
+resource "aws_cloudfront_response_headers_policy" "build_platform" {
+  name = "build-bitterbridge-net-platform"
+
+  security_headers_config {
+    strict_transport_security {
+      access_control_max_age_sec = 63072000
+      include_subdomains         = true
+      preload                    = true
+      override                   = true
+    }
+
+    content_type_options {
+      override = true
+    }
+
+    content_security_policy {
+      content_security_policy = "default-src 'none'; frame-ancestors 'none'"
+      override                = true
+    }
+  }
+
+  custom_headers_config {
+    items {
+      header   = "Cache-Control"
+      value    = "no-store"
       override = true
     }
 
@@ -194,6 +272,25 @@ resource "aws_cloudfront_distribution" "build" {
     origin_access_control_id = aws_cloudfront_origin_access_control.build.id
   }
 
+  origin {
+    origin_id   = "apps-platform"
+    domain_name = trimsuffix(trimprefix(aws_lambda_function_url.apps_platform.function_url, "https://"), "/")
+
+    custom_origin_config {
+      http_port              = 80
+      https_port             = 443
+      origin_protocol_policy = "https-only"
+      origin_ssl_protocols   = ["TLSv1.2"]
+      # The login callback runs up to its 50 s deadline (platform/src/auth.mjs); 60 is the most without a quota request.
+      origin_read_timeout = 60
+    }
+
+    custom_header {
+      name  = "X-Origin-Verify"
+      value = random_password.apps_origin_secret.result
+    }
+  }
+
   default_cache_behavior {
     target_origin_id           = "build-s3"
     allowed_methods            = ["GET", "HEAD", "OPTIONS"]
@@ -206,6 +303,23 @@ resource "aws_cloudfront_distribution" "build" {
     function_association {
       event_type   = "viewer-request"
       function_arn = aws_cloudfront_function.build_viewer_request.arn
+    }
+  }
+
+  ordered_cache_behavior {
+    path_pattern               = "/_platform/*"
+    target_origin_id           = "apps-platform"
+    allowed_methods            = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+    cached_methods             = ["GET", "HEAD"]
+    compress                   = true
+    viewer_protocol_policy     = "https-only"
+    cache_policy_id            = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # CachingDisabled
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.build_platform.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.build_platform.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.build_platform_request.arn
     }
   }
 
@@ -274,6 +388,12 @@ resource "aws_iam_role_policy" "builds_deploy" {
         Resource = "${aws_s3_bucket.build.arn}/*"
       },
       {
+        # The deploy workflow copies each app's manifest to the registry.
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:DeleteObject"]
+        Resource = "${aws_s3_bucket.apps.arn}/registry/*"
+      },
+      {
         Effect   = "Allow"
         Action   = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"]
         Resource = aws_cloudfront_distribution.build.arn
@@ -292,6 +412,12 @@ resource "github_actions_variable" "build_distribution_id" {
   repository    = "builds"
   variable_name = "BUILD_DISTRIBUTION_ID"
   value         = aws_cloudfront_distribution.build.id
+}
+
+resource "github_actions_variable" "apps_bucket" {
+  repository    = "builds"
+  variable_name = "APPS_BUCKET"
+  value         = aws_s3_bucket.apps.bucket
 }
 
 resource "github_actions_variable" "build_deploy_role" {

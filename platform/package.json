@@ -1,0 +1,25 @@
+{
+  "name": "apps-platform",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-dynamodb": "3.1195.0",
+    "@aws-sdk/client-lambda": "3.1195.0",
+    "@aws-sdk/client-s3": "3.1195.0",
+    "@aws-sdk/client-ssm": "3.1195.0",
+    "@aws-sdk/lib-dynamodb": "3.1195.0",
+    "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "@atproto-labs/fetch-node": "0.6.1",
+    "@atproto/jwk-jose": "0.3.0",
+    "@atproto/oauth-client-node": "0.6.1"
+  }
+}
