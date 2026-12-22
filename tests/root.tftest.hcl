@@ -838,12 +838,53 @@ run "apps_platform" {
     condition = (
       local.apps_ceilings == { month_usd = 50, app_month_usd = 20, player_day_usd = 5, images_per_player_day = 20, texts_per_player_day = 40 } &&
       aws_ssm_parameter.apps_config.type == "SecureString" &&
-      aws_ssm_parameter.apps_openai_api_key.type == "SecureString" &&
       aws_ssm_parameter.apps_origin_secret.type == "SecureString" &&
       aws_ssm_parameter.apps_ref_secret.type == "SecureString" &&
       jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).ceilings.player_day_usd == 5
     )
     error_message = "secrets are SecureStrings and the config carries the ceilings"
+  }
+}
+
+run "apps_platform_secrets_and_invoke" {
+  command = plan
+
+  # The OpenAI key is never in state: no resource or data source in this
+  # repo manages or reads /apps/openai-api-key. Its name appears once, in a
+  # local, and that local is used once, as the Lambda's OPENAI_KEY_PARAM.
+  assert {
+    condition = (
+      sum([
+        for f in setunion(fileset(".", "*.tf"), fileset(".", "modules/**/*.tf")) :
+        length(regexall("openai-api-key", file(f)))
+      ]) == 1 &&
+      sum([
+        for f in setunion(fileset(".", "*.tf"), fileset(".", "modules/**/*.tf")) :
+        length(regexall("local\\.apps_openai_key_param", file(f)))
+      ]) == 1 &&
+      local.apps_openai_key_param == "/apps/openai-api-key" &&
+      aws_lambda_function.apps_platform.environment[0].variables.OPENAI_KEY_PARAM == "/apps/openai-api-key"
+    )
+    error_message = "the OpenAI key is never managed or read by Terraform"
+  }
+
+  # A NONE-auth function URL needs these two grants, and no more. The second
+  # is the line that stops any AWS account calling the Invoke API with a
+  # made-up event (the worker path): it holds only for calls via the URL.
+  assert {
+    condition = (
+      aws_lambda_permission.apps_platform_url.action == "lambda:InvokeFunctionUrl" &&
+      aws_lambda_permission.apps_platform_url.principal == "*" &&
+      aws_lambda_permission.apps_platform_url.function_url_auth_type == "NONE" &&
+      aws_lambda_permission.apps_platform_url.function_name == "apps-platform" &&
+      aws_lambda_permission.apps_platform_url_invoke.action == "lambda:InvokeFunction" &&
+      aws_lambda_permission.apps_platform_url_invoke.principal == "*" &&
+      aws_lambda_permission.apps_platform_url_invoke.invoked_via_function_url == true &&
+      aws_lambda_permission.apps_platform_url_invoke.function_name == "apps-platform" &&
+      aws_lambda_permission.apps_platform_url_invoke.source_arn == null &&
+      aws_lambda_permission.apps_platform_url_invoke.qualifier == null
+    )
+    error_message = "the function URL may be invoked by anyone, but the function itself only via the URL"
   }
 }
 

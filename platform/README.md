@@ -24,7 +24,7 @@ Environment, set in `apps.tf`:
 | `BUCKET` | `apps.build.bitterbridge.net` (`registry/<name>.json`, `media/`) |
 | `DOMAIN` | `build.bitterbridge.net` |
 | `CONFIG_PARAM` | `/apps/config`: `apps_config` plus the fixed `ceilings` |
-| `OPENAI_KEY_PARAM` | `/apps/openai-api-key` (set by hand; Terraform writes `unset`) |
+| `OPENAI_KEY_PARAM` | `/apps/openai-api-key`, put by hand (below); Terraform never manages it |
 | `ORIGIN_SECRET_PARAM` | `/apps/origin-secret`, the value CloudFront sends as `X-Origin-Verify` |
 | `REF_SECRET_PARAM` | `/apps/ref-secret` |
 | `KEYS_PREFIX` | `/apps/keys/`, where the platform keeps each app's key |
@@ -33,3 +33,14 @@ Environment, set in `apps.tf`:
 | `PRICES` | JSON, dollars per million tokens: `text_in`, `text_out`, `image_in` (the image model's text input), `image_out` |
 
 The role can read `/apps/*`, write only `/apps/keys/*`, use the table, read `registry/*`, read and write `media/*`, invoke itself (for AI jobs) and write its logs. Nothing else.
+
+## The OpenAI key (at rollout)
+
+Terraform names `/apps/openai-api-key` but never creates or reads it, so the key is never in Terraform state or a plan. Put it once at rollout, and again to rotate it, with AWS credentials that can write `/apps/*`:
+
+```sh
+aws ssm put-parameter --region us-east-1 --name /apps/openai-api-key \
+  --type SecureString --overwrite --value "$OPENAI_API_KEY"
+```
+
+Use the `apps` project's own key. Until the parameter exists, the platform can't read it and every AI call fails closed.

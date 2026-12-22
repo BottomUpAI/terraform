@@ -24,12 +24,19 @@
 #
 # Data: one DynamoDB table (items expire by expires_at) and one private bucket
 # with registry/<name>.json (written by the builds deploy role) and media/
-# (written by the platform, kept 31 days). Secrets live only in SSM under
-# /apps/, readable only by the platform role.
+# (written by the platform, kept 31 days). Secrets live in SSM under /apps/,
+# readable only by the platform role. The OpenAI key is the one Terraform
+# never touches, so it never reaches state.
 locals {
   apps_bucket      = "apps.${local.build_domain}"
   apps_ssm_prefix  = "/apps/"
   apps_keys_prefix = "/apps/keys/"
+
+  # The apps project's OpenAI key. Terraform names it and never manages it:
+  # it is put by hand at rollout (platform/README.md), so neither the key nor
+  # a placeholder is ever in state or plan. The role's ssm:GetParameter on
+  # /apps/* covers it; until it is put, AI calls fail closed.
+  apps_openai_key_param = "/apps/openai-api-key"
 
   apps_ceilings = {
     month_usd             = 50
@@ -183,18 +190,6 @@ resource "aws_ssm_parameter" "apps_config" {
   value = jsonencode(merge(jsondecode(var.apps_config), { ceilings = local.apps_ceilings }))
 }
 
-# Set by hand after the first apply (the apps project's own key); Terraform
-# only makes the parameter and never reads the real value back.
-resource "aws_ssm_parameter" "apps_openai_api_key" {
-  name  = "/apps/openai-api-key"
-  type  = "SecureString"
-  value = "unset"
-
-  lifecycle {
-    ignore_changes = [value]
-  }
-}
-
 resource "aws_ssm_parameter" "apps_origin_secret" {
   name  = "/apps/origin-secret"
   type  = "SecureString"
@@ -333,7 +328,7 @@ resource "aws_lambda_function" "apps_platform" {
       BUCKET              = aws_s3_bucket.apps.bucket
       DOMAIN              = local.build_domain
       CONFIG_PARAM        = aws_ssm_parameter.apps_config.name
-      OPENAI_KEY_PARAM    = aws_ssm_parameter.apps_openai_api_key.name
+      OPENAI_KEY_PARAM    = local.apps_openai_key_param
       ORIGIN_SECRET_PARAM = aws_ssm_parameter.apps_origin_secret.name
       REF_SECRET_PARAM    = aws_ssm_parameter.apps_ref_secret.name
       KEYS_PREFIX         = local.apps_keys_prefix
