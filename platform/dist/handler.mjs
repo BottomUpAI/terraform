@@ -20465,7 +20465,6 @@ async function hideMoot(req, deps) {
       if ((await db.query(pk, { skPrefix: HIDDEN_PREFIX })).length >= MAX_HIDDEN) return failure(409, "too many hidden");
       await db.put({ pk, sk, hidden_at: clock.now() });
     }
-    if (moot) await db.put({ ...item, moots: item.moots.filter((m) => m.ref !== ref) });
     const motif = moot && typeof moot.did === "string" ? `motif#${sha16(moot.did)}` : null;
     await dropWhere(db, s3, req.app, req.player.did, env.BUCKET, (r) => r === ref, (m) => m === motif);
   } catch {

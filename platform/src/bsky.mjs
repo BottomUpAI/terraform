@@ -473,13 +473,15 @@ async function getPosts(req, deps) {
 const unavailable = () => ({ ...failure(503, "platform unavailable"), reason: "store_failed" });
 
 /**
- * POST /bsky/moots/<ref>/hide: 204. The moot leaves the stored list at once,
- * its creatures, jobs, media and motifs go (as dropStale deletes them), and a
- * hidden#<ref> item keeps it out of every later answer and login until DELETE
- * /bsky/moots/hidden. Hiding a hidden ref again is 204 (and deletes again,
- * the motif too while the moot is still in the stored list).
- * 404 unknown ref (not in the list, not hidden), 401 { relogin: true } (no
- * list), 409 too many hidden (MAX_HIDDEN already), 503 (Db or S3 failing).
+ * POST /bsky/moots/<ref>/hide: 204. A hidden#<ref> item is written first, and
+ * from then on GET /bsky/moots and resolveRef leave the moot out (the stored
+ * list itself is left as it is until the next login). Then its creatures,
+ * jobs, media and motif go (as dropStale deletes them), and every later login
+ * leaves it out until DELETE /bsky/moots/hidden. Hiding a hidden ref again is
+ * 204 and deletes again (the motif too while the stored list still holds the
+ * moot; a later login has dropped it already). 404 unknown ref (not in the
+ * list, not hidden), 401 { relogin: true } (no list), 409 too many hidden
+ * (MAX_HIDDEN already), 503 (Db or S3 failing).
  */
 async function hideMoot(req, deps) {
   if (!uses(req, "bsky.moots")) return failure(403, "forbidden");
@@ -498,8 +500,9 @@ async function hideMoot(req, deps) {
       // First: from here on no answer lists it and no run can name it.
       await db.put({ pk, sk, hidden_at: clock.now() });
     }
-    // Tidy the stored list (the hidden item already keeps it out); then what was made.
-    if (moot) await db.put({ ...item, moots: item.moots.filter((m) => m.ref !== ref) });
+    // The stored list is never written here (only a login writes it), so a
+    // login that runs meanwhile keeps what it dropped. The moot stays in the
+    // stored list until the next login, so a re-hide still knows its motif key.
     const motif = moot && typeof moot.did === "string" ? `motif#${sha16(moot.did)}` : null;
     await dropWhere(db, s3, req.app, req.player.did, env.BUCKET, (r) => r === ref, (m) => m === motif);
   } catch {

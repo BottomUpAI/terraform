@@ -9,6 +9,7 @@ import {
   MAX_HIDDEN,
   MOOTS_SK,
   POSTS_SK,
+  blockedMoots,
   buildMootList,
   candidateMoots,
   dropStale,
@@ -421,6 +422,25 @@ test("dropStale drops a dropped moot's jobs, text ones included", async () => {
   assert.deepEqual((await db.query(pk, { skPrefix: "job#" })).map((i) => i.sk), ["job#bbbb", "job#cccc"]);
 });
 
+test("blockedMoots bounds every call with its own signal", async () => {
+  const calls = [];
+  const bsky = {
+    async get(nsid, params, opts) {
+      calls.push(opts?.signal);
+      return { actor: DID_A, relationships: params.others.map((did) => ({ did })) };
+    },
+  };
+  const deadline = new AbortController();
+  const candidates = Array.from({ length: 65 }, (_, i) => fakeDid(i + 1));
+  assert.deepEqual(await blockedMoots(bsky, DID_A, candidates, { signal: deadline.signal }), []);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((s) => s === deadline.signal), "each call gets the signal");
+  // Once it has fired, no further round starts.
+  deadline.abort(new Error("deadline"));
+  await assert.rejects(blockedMoots(bsky, DID_A, candidates, { signal: deadline.signal }), /deadline/);
+  assert.equal(calls.length, 3);
+});
+
 // --- Hiding a moot -------------------------------------------------------------------
 
 const HIDE = (ref) => `/_platform/v1/bsky/moots/${ref}/hide`;
@@ -523,6 +543,44 @@ test("a login that races a hide can't bring the hidden moot back", async (t) => 
   const run = await h.platform.handle(request({ method: "POST", path: "/_platform/v1/ai/run", headers: SAME_SITE, cookies: h.cookies, body: JSON.stringify({ recipe: "creature", ref: two.ref, params: {} }) }));
   assert.equal(run.status, 404);
   assert.deepEqual(body(run), { error: "unknown ref" });
+});
+
+test("a hide never puts back a moot that a login running meanwhile dropped as blocked", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(3);
+  const [one, two, three] = h.moots;
+  // The hide of 1 has read the stored list; a whole login, in which 3 now
+  // blocks the player, runs inside its read of hidden#<ref>.
+  const get = h.db.get.bind(h.db);
+  let raced = false;
+  h.db.get = async (pk, sk) => {
+    if (!raced && sk === `hidden#${one.ref}`) {
+      raced = true;
+      h.clock.advance(60);
+      await refreshMoots(h.deps, { app: APP, did: DID_A, candidates: h.ids.map(fakeDid), profiles: h.ids.map((i) => profile(i)), ...lists({ blockedDids: [fakeDid(3)] }) });
+    }
+    return get(pk, sk);
+  };
+  assert.equal((await h.hide(one.ref)).status, 204);
+  assert.ok(raced, "the login ran inside the hide");
+  assert.deepEqual((await h.db.get(h.pk, MOOTS_SK)).moots.map((m) => m.ref), [one.ref, two.ref], "the login's list stands");
+  assert.deepEqual(await h.listed(), [two.ref]);
+  assert.equal(await resolveRef(h.db, h.pk, three.ref), null, "the blocked moot stays out");
+  assert.equal(await resolveRef(h.db, h.pk, one.ref), null, "the hidden moot stays out");
+  assert.ok(!(await hasCreature(h.db, h.s3, h.pk, three, 2)));
+  assert.ok(!(await hasCreature(h.db, h.s3, h.pk, one, 0)));
+  assert.ok(await hasCreature(h.db, h.s3, h.pk, two, 1));
+});
+
+test("a re-hide deletes a motif written after the first hide", async (t) => {
+  quietly(t);
+  const h = await hidePlatform(2);
+  const [one] = h.moots;
+  assert.equal((await h.hide(one.ref)).status, 204);
+  // A job that died before taking back its write left the motif.
+  await h.db.put({ pk: h.pk, sk: `motif#${hash16(one.did)}`, motifs: "late" });
+  assert.equal((await h.hide(one.ref)).status, 204);
+  assert.equal(await h.db.get(h.pk, `motif#${hash16(one.did)}`), null);
 });
 
 test("a hidden moot stays out of later logins until unhide-all", async (t) => {
