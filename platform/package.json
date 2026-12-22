@@ -11,6 +11,7 @@
   },
   "devDependencies": {
     "@aws-sdk/client-dynamodb": "3.1195.0",
+    "@aws-sdk/client-lambda": "3.1195.0",
     "@aws-sdk/client-s3": "3.1195.0",
     "@aws-sdk/client-ssm": "3.1195.0",
     "@aws-sdk/lib-dynamodb": "3.1195.0",

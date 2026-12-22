@@ -24,6 +24,11 @@ export const ENV = {
   OPENAI_KEY_PARAM: "/apps/openai-api-key",
   REF_SECRET_PARAM: "/apps/ref-secret",
   KEYS_PREFIX: "/apps/keys/",
+  IMAGE_MODEL: "image-model-test",
+  IMAGE_QUALITY: "medium",
+  TEXT_MODEL: "text-model-test",
+  // The prices in apps.tf, dollars per million tokens.
+  PRICES: JSON.stringify({ text_in: 0.1, text_out: 0.5, image_in: 5, image_out: 30 }),
 };
 
 export const NIGHT_SHIFT_MANIFEST = readFileSync(new URL("./fixtures/manifests/case-1-valid.json", import.meta.url));
@@ -60,6 +65,7 @@ export function fakeSsm(params = {}) {
 }
 
 // objects: { "<bucket>/<key>": Buffer | string }. A missing object, or an Error, throws.
+// putObject and copyObject (onto itself) record what they did in `puts` and `copies`.
 export function fakeS3(objects = {}) {
   const s3 = {
     objects: { ...objects },
@@ -77,6 +83,21 @@ export function fakeS3(objects = {}) {
       const v = s3.objects[`${bucket}/${key}`];
       if (v instanceof Error) throw v;
       delete s3.objects[`${bucket}/${key}`];
+    },
+    puts: [],
+    async putObject(bucket, key, body, contentType) {
+      s3.calls++;
+      if (s3.objects[`${bucket}/${key}`] instanceof Error) throw s3.objects[`${bucket}/${key}`];
+      s3.objects[`${bucket}/${key}`] = Buffer.from(body);
+      s3.puts.push({ key, contentType });
+    },
+    copies: [],
+    async copyObject(bucket, key) {
+      s3.calls++;
+      const v = s3.objects[`${bucket}/${key}`];
+      if (v instanceof Error) throw v;
+      if (v === undefined) throw Object.assign(new Error("no such key"), { name: "NoSuchKey" });
+      s3.copies.push(key);
     },
   };
   return s3;
@@ -96,16 +117,18 @@ export function testConfig(over = {}) {
 // A platform on fakes: night-shift is registered, enabled and configured.
 // `create` is createPlatform from src (the default) or from the bundle.
 // `bsky` is the public AppView, `oauth` the OAuth client factory and `handles`
-// the handle resolver (fakes from the test), null by default.
-export function testPlatform({ config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform, bsky = null, oauth = null, handles = null } = {}) {
+// the handle resolver, `openai` the OpenAI client, `lambda` the self-invoker and
+// `avatars` the avatar reader (fakes from the test), null by default. `makeDb`
+// builds the Db from the clock (memoryDb by default).
+export function testPlatform({ makeDb = (clock) => memoryDb({ clock }), config = testConfig(), manifest = NIGHT_SHIFT_MANIFEST, env = ENV, create = createPlatform, bsky = null, oauth = null, handles = null, openai = null, lambda = null, avatars = null } = {}) {
   const clock = fixedClock();
-  const db = memoryDb({ clock });
+  const db = makeDb(clock);
   const ssm = fakeSsm({
     [ENV.CONFIG_PARAM]: typeof config === "string" ? config : JSON.stringify(config),
     [ENV.ORIGIN_SECRET_PARAM]: ORIGIN_SECRET,
   });
   const s3 = fakeS3(manifest === null ? {} : { [`${BUCKET}/registry/${APP}.json`]: manifest });
-  const deps = { db, s3, ssm, lambda: null, openai: null, bsky, oauth, handles, clock, random: null, env };
+  const deps = { db, s3, ssm, lambda, openai, avatars, bsky, oauth, handles, clock, random: null, env };
   return { platform: create(deps), deps, ...deps };
 }
 

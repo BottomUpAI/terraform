@@ -277,20 +277,37 @@ async function getMoots(req, deps) {
   return { status: 200, body: item.moots.slice(0, limit).map(({ ref, handle, display_name }) => ({ ref, handle, display_name })) };
 }
 
+/**
+ * The player's posts ([{ text }]): from bsky#posts, or fetched and kept 24 h.
+ * Throws when it can't: an error with status 503 (no AppView client) or 502
+ * (the AppView failed); a Db failure is thrown as it is. GET /bsky/posts and
+ * the AI themes step (ai.mjs) both read posts through here.
+ */
+export async function playerPosts({ db, bsky, clock }, pk, did) {
+  const cached = (await db.get(pk, POSTS_SK))?.posts;
+  if (Array.isArray(cached)) return cached;
+  if (!bsky) throw Object.assign(new Error("no AppView client"), { status: 503 });
+  let posts;
+  try {
+    posts = await fetchOwnPosts(bsky, did);
+  } catch {
+    throw Object.assign(new Error("AppView failed"), { status: 502 });
+  }
+  await db.put({ pk, sk: POSTS_SK, posts, expires_at: clock.now() + CACHE_SECONDS });
+  return posts;
+}
+
 async function getPosts(req, deps) {
   if (!uses(req, "bsky.posts")) return failure(403, "forbidden");
   const limit = parseLimit(req.query, MAX_POSTS);
   if (limit === null) return failure(400, "bad limit");
-  const { db, bsky, clock } = deps;
-  let posts = (await db.get(req.player.pk, POSTS_SK))?.posts;
-  if (!Array.isArray(posts)) {
-    if (!bsky) return failure(503, "platform unavailable");
-    try {
-      posts = await fetchOwnPosts(bsky, req.player.did);
-    } catch {
-      return failure(502, "bluesky unavailable");
-    }
-    await db.put({ pk: req.player.pk, sk: POSTS_SK, posts, expires_at: clock.now() + CACHE_SECONDS });
+  let posts;
+  try {
+    posts = await playerPosts(deps, req.player.pk, req.player.did);
+  } catch (err) {
+    if (err?.status === 503) return failure(503, "platform unavailable");
+    if (err?.status === 502) return failure(502, "bluesky unavailable");
+    throw err;
   }
   return { status: 200, body: posts.slice(0, limit).map(({ text: t }) => ({ text: t })) };
 }

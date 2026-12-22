@@ -79,7 +79,9 @@ function monthExpiry(month) {
   return Date.UTC(+m[1], +m[2], 1) / 1000 + MONTH_TTL_DAYS * DAY_SECONDS;
 }
 
-const checkPrices = (p) => (isObject(p) && PRICE_KEYS.every((k) => isAmount(p[k])) ? p : null);
+// Every price must be above zero: a $0 price would reserve $0, and a $0 reserve fits under a $0 cap.
+const isPrice = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
+const checkPrices = (p) => (isObject(p) && PRICE_KEYS.every((k) => isPrice(p[k])) ? p : null);
 
 /** The PRICES env (JSON, dollars per million tokens), or null when it is missing or malformed. */
 export function loadPrices(env = process.env) {
@@ -175,15 +177,18 @@ const UNAVAILABLE = Object.freeze({ ok: false, reason: "unavailable" });
 
 /**
  * Reserve `usd` (dollars; reserveUsd's figure) and one call of `kind` for
- * `did` in `app`. caps: effectiveCaps(...) in dollars; null refuses.
+ * `did` in `app`. caps: effectiveCaps(...) in dollars; null refuses, and so
+ * does a `usd` that isn't above zero.
  * -> { ok: true, id, reservation } | { ok: false, reason: "budget" | "count" | "tripped" | "unavailable" }
  * Keep `reservation` and hand it to settle() once the call is over.
  */
 export async function reserve(db, { app, did, kind, usd, caps, day, month } = {}) {
   const capsMicro = checkCaps(caps);
   const keys = meterKeys({ app, did, day, month });
-  if (!capsMicro || !keys || !Object.hasOwn(COUNT_FIELD, kind) || !isAmount(usd)) return UNAVAILABLE;
-  const micro = toMicro(usd);
+  // A call always costs something, so a reserve of $0 (or less) is a mistake upstream, never a free pass.
+  if (!capsMicro || !keys || !Object.hasOwn(COUNT_FIELD, kind) || !isAmount(usd) || !(usd > 0)) return UNAVAILABLE;
+  // At least one micro-dollar, so a tiny amount can't round down to a free call.
+  const micro = Math.max(1, toMicro(usd));
   const count = COUNT_FIELD[kind];
   const op = (k, cap, extra = {}) => ({
     pk: k.pk,

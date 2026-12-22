@@ -321,3 +321,24 @@ test("loadPrices and the UTC period strings", () => {
   assert.equal(utcDay(t + 1), "2027-01-01");
   assert.equal(utcMonth(t + 1), "2027-01");
 });
+
+test("zero prices are refused", async () => {
+  for (const k of ["text_in", "text_out", "image_in", "image_out"]) {
+    const zero = { ...PRICES, [k]: 0 };
+    assert.equal(loadPrices({ PRICES: JSON.stringify(zero) }), null, k);
+    assert.throws(() => reserveUsd("image", { promptChars: 1, prices: zero }), TypeError, k);
+    assert.throws(() => reserveUsd("text", { promptChars: 1, maxTokens: 1, prices: zero }), TypeError, k);
+    const db = memoryDb({ clock: clock() });
+    assert.deepEqual(await remaining(db, { app: APP, did: DID_A, caps: FULL, day: DAY, month: MONTH, prices: zero }), { images: 0, texts: 0 }, k);
+  }
+});
+
+test("reserve refuses a zero or negative amount, even under a $0 cap", async () => {
+  const db = memoryDb({ clock: clock() });
+  const none = { month_usd: 0, app_month_usd: 0, player_day_usd: 0 };
+  for (const usd of [0, -0, -1, 1e-12]) {
+    assert.deepEqual(await reserve(db, args({ usd, caps: none })), { ok: false, reason: usd > 0 ? "budget" : "unavailable" }, String(usd));
+  }
+  assert.deepEqual(await reserve(db, args({ usd: 0 })), { ok: false, reason: "unavailable" });
+  assert.equal(await db.get(playerDay().pk, playerDay().sk), null);
+});

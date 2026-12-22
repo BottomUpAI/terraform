@@ -12,13 +12,16 @@
 import { randomBytes } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { DeleteObjectCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { createPlatform } from "./app.mjs";
 import { atprotoHandles, atprotoOAuth } from "./auth.mjs";
 import { publicAppView } from "./bsky.mjs";
 import { dynamoDb } from "./db.mjs";
 import { fromUrlEvent, toUrlResult } from "./http.mjs";
+import { avatarReader } from "./media.mjs";
+import { openaiApi } from "./openai.mjs";
 
 export { createPlatform };
 
@@ -28,6 +31,7 @@ function awsDeps(env) {
   const ssmClient = new SSMClient({});
   const s3Client = new S3Client({});
   const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+  const lambdaClient = new LambdaClient({});
   return {
     db: dynamoDb({ client: docClient, table: env.TABLE, clock: systemClock }),
     ssm: {
@@ -51,15 +55,34 @@ function awsDeps(env) {
       async deleteObject(bucket, key) {
         await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
       },
+      // Generated media only (media.mjs); the role can write media/* and nothing else.
+      async putObject(bucket, key, body, contentType) {
+        await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType }));
+      },
+      // A copy onto itself, which restarts the object's lifecycle clock. S3 allows
+      // that only with a metadata change, so the content type is set again.
+      async copyObject(bucket, key) {
+        const source = `${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
+        await s3Client.send(new CopyObjectCommand({ Bucket: bucket, Key: key, CopySource: source, MetadataDirective: "REPLACE", ContentType: "image/png" }));
+      },
     },
     // The public Bluesky AppView, no token (bsky.mjs).
     bsky: publicAppView(),
     // Bluesky login (auth.mjs): the per-app OAuth client and handle resolution.
     oauth: atprotoOAuth(),
     handles: atprotoHandles(),
-    // Added by the tasks that use them (AI jobs, OpenAI).
-    lambda: null,
-    openai: null,
+    // AI jobs run in their own invocation: the function invokes itself, async
+    // (apps.tf lets the role invoke this function and no other).
+    lambda: {
+      async invokeSelf(payload) {
+        const name = env.AWS_LAMBDA_FUNCTION_NAME;
+        if (!name) throw new Error("no function name");
+        await lambdaClient.send(new InvokeCommand({ FunctionName: name, InvocationType: "Event", Payload: Buffer.from(JSON.stringify(payload)) }));
+      },
+    },
+    // OpenAI over fetch (openai.mjs), and moots' avatars from the Bluesky CDN (media.mjs).
+    openai: openaiApi(),
+    avatars: avatarReader(),
     clock: systemClock,
     random: (n) => randomBytes(n),
     env,

@@ -77,3 +77,30 @@ export function toUrlResult(res) {
   if (res.cookies?.length) out.cookies = res.cookies;
   return out;
 }
+
+/**
+ * A fetch Response's body as a Buffer, counting bytes as they arrive: past
+ * `maxBytes` the stream is cancelled and it throws, whatever the headers said.
+ */
+export async function readCapped(res, maxBytes) {
+  const declared = Number(res.headers?.get?.("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error("answer too large");
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("answer too large");
+    }
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return Buffer.concat(chunks, total);
+}
