@@ -85,6 +85,16 @@ export function runContract(label, makeDb) {
     assert.deepEqual((await db.query("p", { limit: 2 })).map((i) => i.sk), ["d", "e"]);
   });
 
+  test(name("query refuses a limit that is not an integer of at least 1"), async () => {
+    const { db } = await fresh();
+    await db.put({ pk: "p", sk: "a" });
+    for (const limit of [0, -1, 1.5, NaN, "2", null]) {
+      await assert.rejects(db.query("p", { limit }), /limit/, `limit ${String(limit)}`);
+    }
+    assert.equal((await db.query("p", { limit: 1 })).length, 1);
+    assert.equal((await db.query("p", { limit: undefined })).length, 1);
+  });
+
   test(name("query pages past one response"), async () => {
     const { db } = await fresh();
     const big = "x".repeat(20_000);

@@ -39,6 +39,13 @@ function checkKey(pk, sk) {
   }
 }
 
+// DynamoDB rejects Limit < 1, so both implementations refuse it up front.
+function checkLimit(limit) {
+  if (limit !== undefined && !(Number.isSafeInteger(limit) && limit >= 1)) {
+    throw new TypeError("limit must be an integer of at least 1");
+  }
+}
+
 // Shared by both implementations so they refuse the same bad input.
 function checkOps(ops) {
   if (!Array.isArray(ops) || ops.length === 0) throw new TypeError("addWithCaps needs at least one op");
@@ -53,11 +60,11 @@ function checkOps(ops) {
     if (Object.keys(add).length === 0) throw new TypeError("addWithCaps: each op needs an add");
     for (const [f, v] of Object.entries(add)) {
       if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
-      if (!Number.isInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
+      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
     }
     for (const [f, v] of Object.entries(op.caps ?? {})) {
       if (!(f in add)) throw new TypeError(`addWithCaps: cap on ${f} without an add`);
-      if (!Number.isInteger(v)) throw new TypeError(`addWithCaps: caps.${f} must be an integer`);
+      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: caps.${f} must be an integer`);
     }
     for (const f of Object.keys(op.set ?? {})) {
       if (f === "pk" || f === "sk" || f in add) throw new TypeError(`addWithCaps: cannot set ${f}`);
@@ -93,6 +100,7 @@ export function dynamoDb({ client, table, clock }) {
 
   async function query(pk, { skPrefix, limit } = {}) {
     checkKey(pk, "x");
+    checkLimit(limit);
     const out = [];
     let start;
     do {
@@ -229,6 +237,7 @@ export function memoryDb({ clock }) {
 
   async function query(pk, { skPrefix, limit } = {}) {
     checkKey(pk, "x");
+    checkLimit(limit);
     const t = now();
     const out = [...(parts.get(pk)?.values() ?? [])]
       .filter((it) => isLive(it, t) && (!skPrefix || it.sk.startsWith(skPrefix)))

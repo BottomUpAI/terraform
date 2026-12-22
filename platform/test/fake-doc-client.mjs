@@ -112,6 +112,9 @@ export function fakeDocClient() {
           tbl(inp.TableName).delete(k(inp.Key.pk, inp.Key.sk));
           return {};
         case "QueryCommand": {
+          if (inp.Limit !== undefined && !(inp.Limit >= 1)) {
+            throw conditionalError("ValidationException"); // DynamoDB: Limit must be >= 1
+          }
           const names = inp.ExpressionAttributeNames ?? {};
           const values = inp.ExpressionAttributeValues ?? {};
           let rows = [...tbl(inp.TableName).values()]

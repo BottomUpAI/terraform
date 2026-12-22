@@ -4,6 +4,8 @@ The Lambda behind `/_platform/*` on every `<name>.build.bitterbridge.net` build.
 
 Stage 1 starts as a stub: every request answers 503 `{"error":"platform off"}`.
 
+The data layer is `src/db.mjs` (`dynamoDb` and `memoryDb`). `test/db.contract.mjs` is the one contract both must meet. Set `DDB_ENDPOINT` (for example `http://localhost:8000`, with `docker run -p 8000:8000 amazon/dynamodb-local`) to run it on a real DynamoDB API as well; CI does. Without it, the DynamoDB adapter runs only against an in-memory stand-in client, which is not a DynamoDB.
+
 ## Build and test
 
 ```sh
