@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { playerPk, sessionPk } from "../src/app.mjs";
-import { SCOPE, clientMetadata } from "../src/auth.mjs";
+import { CALLBACK_DEADLINE_MS, SCOPE, boundFetch, clientMetadata } from "../src/auth.mjs";
 import { MOOTS_SK } from "../src/bsky.mjs";
 import { getOrCreateKey } from "../src/keys.mjs";
 import { APP, DID_A, DID_B, DOMAIN, ENV, SAME_SITE, fakeSsm, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
@@ -416,6 +416,155 @@ test("a failed Bluesky read at callback is 503 with no session", async (t) => {
     assert.equal(oauth.signOuts, 1);
     assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null);
   }
+});
+
+test("a moot muted or blocked only in the player's own view is left out", async (t) => {
+  quietly(t);
+  const follows = [1, 2, 3, 4, 5].map(fakeDid);
+  const list = { uri: "at://did:plc:listownerxxxxxxxxxxxxxxxx/app.bsky.graph.list/1", name: "a list" };
+  const viewers = [{}, { muted: true }, { mutedByList: list }, { blockingByList: list }, {}];
+  const profiles = follows.map((d, i) => ({ did: d, handle: `moot-${i + 1}.test`, viewer: viewers[i] }));
+  // getMutes names none of them: list mutes are not in it.
+  const oauth = fakeOAuth({ mutes: [], profiles });
+  const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
+  assert.equal((await loginAndCallback(p)).status, 302);
+  const moots = (await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots;
+  assert.deepEqual(moots.map((m) => m.did), [fakeDid(1), fakeDid(5)]);
+});
+
+test("more mutes than the page limit is 503 with no session", async (t) => {
+  quietly(t);
+  const follows = [fakeDid(1)];
+  const profiles = [{ did: fakeDid(1), handle: "moot-1.test", viewer: {} }];
+  // Exactly 20 pages is read in full.
+  const full = fakeOAuth({ mutes: Array.from({ length: 2000 }, (_, i) => fakeDid(1000 + i)), profiles });
+  const ok = authPlatform({ oauth: full, appView: fakeAppView({ follows, followers: follows }) });
+  assert.equal((await loginAndCallback(ok)).status, 302);
+  assert.equal(full.authCalls.filter((c) => c.nsid === "app.bsky.graph.getMutes").length, 20);
+  // One more, and page 20 still has a cursor: fail closed.
+  const over = fakeOAuth({ mutes: Array.from({ length: 2001 }, (_, i) => fakeDid(1000 + i)), profiles });
+  const p = authPlatform({ oauth: over, appView: fakeAppView({ follows, followers: follows }) });
+  const writes = recordWrites(p.db);
+  const cb = await loginAndCallback(p);
+  assert.equal(cb.status, 503);
+  assert.equal(sessionCookie(cb), null);
+  assert.ok(![...writes].some((k) => k.startsWith("session#")), "no session written");
+  assert.equal(await p.db.get(playerPk(APP, DID_A), MOOTS_SK), null);
+  assert.equal(over.signOuts, 1);
+  assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null);
+});
+
+// Waits on `signal` (which must be given), and says when it started waiting.
+function waiter() {
+  let reached;
+  const w = { reached: new Promise((r) => (reached = r)), signals: [] };
+  w.wait = (signal) => {
+    assert.ok(signal instanceof AbortSignal, "the deadline's signal is passed");
+    w.signals.push(signal);
+    reached();
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  };
+  return w;
+}
+
+test("a callback past its deadline is 503 and writes no session", async (t) => {
+  quietly(t);
+  const follows = [fakeDid(1)];
+  const profiles = [{ did: fakeDid(1), handle: "moot-1.test", viewer: {} }];
+  const cases = {
+    // An authenticated read that hangs, cut off by the signal it was given.
+    "authenticated read": (p, w) => {
+      const client = p.oauth.client.bind(p.oauth);
+      p.oauth.client = (o) => {
+        const c = client(o);
+        const cb = c.callback;
+        c.callback = async (params) => {
+          const r = await cb(params);
+          r.session.get = (nsid, q, opts) => w.wait(opts?.signal);
+          return r;
+        };
+        return c;
+      };
+    },
+    // An AppView read that hangs.
+    "AppView read": (p, w) => {
+      p.deps.bsky.get = (nsid, q, opts) => w.wait(opts?.signal);
+    },
+    // The OAuth client's own fetches, which get the signal when it is built.
+    "OAuth client": (p, w) => {
+      const client = p.oauth.client.bind(p.oauth);
+      p.oauth.client = (o) => {
+        const c = client(o);
+        const cb = c.callback;
+        c.callback = async (params) => {
+          await w.wait(o.signal);
+          return cb(params);
+        };
+        return c;
+      };
+    },
+    // A step that cannot be cut off, which ends after the deadline: checked after it.
+    "slow step": (p, w) => {
+      const client = p.oauth.client.bind(p.oauth);
+      p.oauth.client = (o) => {
+        const c = client(o);
+        const cb = c.callback;
+        c.callback = async (params) => {
+          const r = await cb(params);
+          w.signals.push(o.signal);
+          await new Promise((res) => {
+            setTimeout(res, CALLBACK_DEADLINE_MS + 1000);
+            w.wait(new AbortController().signal);
+          });
+          return r;
+        };
+        return c;
+      };
+    },
+  };
+  for (const [name, breakIt] of Object.entries(cases)) {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const oauth = fakeOAuth({ profiles });
+    const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
+    assert.equal((await login(p.platform)).status, 302);
+    const w = waiter();
+    breakIt(p, w);
+    const writes = recordWrites(p.db);
+    const pending = p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" } }));
+    await w.reached;
+    t.mock.timers.tick(CALLBACK_DEADLINE_MS - 1);
+    assert.ok(!w.signals[0].aborted, `${name}: not before the deadline`);
+    t.mock.timers.tick(1001);
+    const cb = await pending;
+    assert.equal(cb.status, 503, name);
+    assert.equal(sessionCookie(cb), null, name);
+    assert.ok(![...writes].some((k) => k.startsWith("session#") || k.endsWith("|account")), `${name}: ${[...writes].join(",")}`);
+    assert.equal(await p.db.get(playerPk(APP, DID_A), "account"), null, name);
+    assert.equal(oauth.signOuts, name === "OAuth client" ? 0 : 1, `${name}: signed out`);
+    assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null, name);
+    t.mock.timers.reset();
+  }
+});
+
+test("the OAuth client's fetch obeys the deadline, then signOut's own bound", async () => {
+  const seen = [];
+  const inner = async (input, init) => {
+    seen.push(init?.signal);
+    return new Response("{}");
+  };
+  let bound;
+  const f = boundFetch(inner, () => bound);
+  await f("https://pds.test/x", { redirect: "error" });
+  assert.equal(seen[0], undefined, "no bound, no signal added");
+  const deadline = new AbortController();
+  bound = deadline.signal;
+  await f(new Request("https://pds.test/x"));
+  await f("https://pds.test/x", { signal: new AbortController().signal });
+  deadline.abort();
+  assert.ok(seen[1].aborted && seen[2].aborted, "both follow the deadline");
+  bound = new AbortController().signal;
+  await f("https://pds.test/x");
+  assert.ok(!seen[3].aborted, "a fresh bound for signOut");
 });
 
 test("a callback with an unknown or reused state is refused", async (t) => {

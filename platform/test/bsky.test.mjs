@@ -460,4 +460,10 @@ test("the AppView client asks only for known calls, with a timeout, and throws o
     });
   const hang = publicAppView({ fetch: hangingFetch, timeoutMs: 20 });
   await assert.rejects(hang.get("app.bsky.graph.getFollows", { actor: DID_A }));
+  // So is one whose caller's signal (the login's deadline) ends first.
+  const caller = new AbortController();
+  const slow = publicAppView({ fetch: hangingFetch, timeoutMs: 60_000 });
+  const pending = slow.get("app.bsky.graph.getFollows", { actor: DID_A }, { signal: caller.signal });
+  caller.abort(new Error("deadline"));
+  await assert.rejects(pending, /deadline/);
 });

@@ -279,6 +279,8 @@ resource "aws_cloudfront_distribution" "build" {
       https_port             = 443
       origin_protocol_policy = "https-only"
       origin_ssl_protocols   = ["TLSv1.2"]
+      # The login callback runs up to its 50 s deadline (platform/src/auth.mjs); 60 is the most without a quota request.
+      origin_read_timeout = 60
     }
 
     custom_header {

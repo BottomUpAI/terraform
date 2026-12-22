@@ -2,7 +2,7 @@
 //
 // The AppView client (deps.bsky) has one call:
 //
-//   bsky.get(nsid, params) -> parsed JSON
+//   bsky.get(nsid, params, { signal }?) -> parsed JSON
 //
 // It throws on a non-2xx answer, a timeout, or an NSID not in APPVIEW_CALLS.
 // An array param repeats (actors=a&actors=b). handler.mjs builds the real one
@@ -53,14 +53,14 @@ const sha16 = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 /** The real AppView client: GET over fetch, bounded by a timeout and a size limit. */
 export function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeoutMs = APPVIEW_TIMEOUT_MS } = {}) {
   return {
-    async get(nsid, params = {}) {
+    async get(nsid, params = {}, { signal } = {}) {
       if (!APPVIEW_CALLS.has(nsid)) throw new Error("not an allowed AppView call");
       const url = new URL(nsid, base);
       for (const [k, v] of Object.entries(params)) {
         if (v === undefined || v === null) continue;
         for (const one of Array.isArray(v) ? v : [v]) url.searchParams.append(k, String(one));
       }
-      const res = await fetch(url, { method: "GET", headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+      const res = await fetch(url, { method: "GET", headers: { accept: "application/json" }, redirect: "error", signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs) });
       if (!res.ok) throw new Error(`AppView answered ${res.status}`);
       const text = await res.text();
       if (text.length > MAX_ANSWER_BYTES) throw new Error("AppView answer too large");

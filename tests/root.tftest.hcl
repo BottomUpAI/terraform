@@ -712,6 +712,11 @@ run "apps_platform" {
   }
 
   assert {
+    condition     = one([for o in aws_cloudfront_distribution.build.origin : o if o.origin_id == "apps-platform"]).custom_origin_config[0].origin_read_timeout == 60
+    error_message = "CloudFront waits 60 s for the platform, past the login callback's 50 s deadline"
+  }
+
+  assert {
     condition = (
       aws_cloudfront_origin_request_policy.build_platform.headers_config[0].header_behavior == "whitelist" &&
       toset(aws_cloudfront_origin_request_policy.build_platform.headers_config[0].headers[0].items) ==

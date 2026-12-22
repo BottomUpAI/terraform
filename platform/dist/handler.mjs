@@ -20040,6 +20040,829 @@ async function loadManifest(s3, name, clock = systemClock, bucket = process.env.
 // src/auth.mjs
 import { randomBytes as randomBytes3 } from "node:crypto";
 
+// node_modules/@atproto-labs/fetch-node/dist/unicast.js
+var import_ipaddr2 = __toESM(require_ipaddr(), 1);
+import { isIP as isIP2 } from "node:net";
+
+// node_modules/@atproto-labs/fetch/dist/util.js
+function isIp(hostname) {
+  if (hostname.match(/^\d+\.\d+\.\d+\.\d+$/))
+    return true;
+  if (hostname.startsWith("[") && hostname.endsWith("]"))
+    return true;
+  return false;
+}
+var ifString = (v) => typeof v === "string" ? v : void 0;
+var MaxBytesTransformStream = class extends TransformStream {
+  /**
+   * @param createError - Builds the error the stream fails with once more than
+   * `maxBytes` were read.
+   */
+  constructor(maxBytes, createError = () => new Error("Response too large")) {
+    if (!(maxBytes >= 0)) {
+      throw new TypeError("maxBytes must be a non-negative number");
+    }
+    let bytesRead = 0;
+    super({
+      transform: (chunk, ctrl) => {
+        if ((bytesRead += chunk.length) <= maxBytes) {
+          ctrl.enqueue(chunk);
+        } else {
+          ctrl.error(createError());
+        }
+      }
+    });
+  }
+};
+function logCancellationError(err) {
+  console.warn("Failed to cancel response body", err);
+}
+function throwIfAborted(signal) {
+  if (!signal)
+    return;
+  if (typeof signal.throwIfAborted === "function") {
+    signal.throwIfAborted();
+    return;
+  }
+  if (signal.aborted)
+    throw getAbortReason(signal);
+}
+function getAbortReason(signal) {
+  if ("reason" in signal)
+    return signal.reason;
+  return buildAbortReason();
+}
+function buildAbortReason(message2 = "Aborted", name = "AbortError") {
+  if (typeof DOMException !== "function") {
+    return Object.assign(new Error(message2), { name });
+  }
+  return new DOMException(message2, name);
+}
+
+// node_modules/@atproto-labs/fetch/dist/cancel-body.js
+async function cancelBody(body, onCancellationError) {
+  if (body.body && !body.bodyUsed && !body.body.locked && // Support for alternative fetch implementations
+  typeof body.body.cancel === "function") {
+    if (typeof onCancellationError === "function") {
+      void body.body.cancel().catch(onCancellationError);
+    } else if (onCancellationError === "log") {
+      void body.body.cancel().catch(logCancellationError);
+    } else {
+      await body.body.cancel();
+    }
+  }
+}
+
+// node_modules/@atproto-labs/fetch/dist/fetch-error.js
+var FetchError = class extends Error {
+  constructor(statusCode, message2, options) {
+    super(message2, options);
+    this.statusCode = statusCode;
+  }
+  get expose() {
+    return true;
+  }
+};
+
+// node_modules/@atproto-labs/fetch/dist/fetch.js
+function toRequestTransformer(requestTransformer) {
+  return function(input, init) {
+    return requestTransformer.call(this, asRequest(input, init));
+  };
+}
+function asRequest(input, init) {
+  if (!init && input instanceof Request)
+    return input;
+  return new Request(input, init);
+}
+
+// node_modules/@atproto-labs/fetch/dist/fetch-request.js
+var FetchRequestError = class _FetchRequestError extends FetchError {
+  constructor(request, statusCode, message2, options) {
+    if (statusCode == null || !message2) {
+      const info = extractInfo(extractRootCause(options?.cause));
+      statusCode ??= info[0];
+      message2 ||= info[1];
+    }
+    super(statusCode, message2, options);
+    this.request = request;
+  }
+  get expose() {
+    return this.statusCode !== 500;
+  }
+  static from(request, cause) {
+    if (cause instanceof _FetchRequestError)
+      return cause;
+    return new _FetchRequestError(request, void 0, void 0, { cause });
+  }
+};
+function extractRootCause(err) {
+  if (err instanceof TypeError && err.message === "fetch failed" && err.cause !== void 0) {
+    return err.cause;
+  }
+  return err;
+}
+function extractInfo(err) {
+  if (typeof err === "string" && err.length > 0) {
+    return [500, err];
+  }
+  if (!(err instanceof Error)) {
+    return [500, "Failed to fetch"];
+  }
+  switch (err.message) {
+    case "failed to fetch the data URL":
+      return [400, err.message];
+    case "unexpected redirect":
+    case "cors failure":
+    case "blocked":
+    case "proxy authentication required":
+      return [502, err.message];
+  }
+  const code = "code" in err ? err.code : void 0;
+  if (typeof code === "string") {
+    switch (true) {
+      case code === "ENOTFOUND":
+        return [400, "Invalid hostname"];
+      case code === "ECONNREFUSED":
+        return [502, "Connection refused"];
+      case code === "DEPTH_ZERO_SELF_SIGNED_CERT":
+        return [502, "Self-signed certificate"];
+      case code.startsWith("ERR_TLS"):
+        return [502, "TLS error"];
+      case code.startsWith("ECONN"):
+        return [502, "Connection error"];
+      default:
+        return [500, `${code} error`];
+    }
+  }
+  return [500, err.message];
+}
+function checkProtocolPolicy(url, protocols) {
+  const { protocol, port } = url;
+  const config = Object.hasOwn(protocols, protocol) ? protocols[protocol] : void 0;
+  if (!config) {
+    return `Forbidden protocol "${protocol}"`;
+  } else if (config === true) {
+    return void 0;
+  } else if (!config["allowCustomPort"] && port !== "") {
+    return `Custom ${protocol} ports not allowed`;
+  }
+  return void 0;
+}
+function checkHostHeaderPolicy(url) {
+  const { protocol, hostname } = url;
+  if (protocol !== "http:" && protocol !== "https:") {
+    return `"${protocol}" requests are not allowed`;
+  }
+  if (!hostname || isIp(hostname)) {
+    return "Invalid hostname";
+  }
+  return void 0;
+}
+function checkForbiddenDomainNamePolicy(url, denySet) {
+  const { hostname } = url;
+  if (denySet.has(hostname)) {
+    return "Forbidden hostname";
+  }
+  let curDot = hostname.indexOf(".");
+  while (curDot !== -1) {
+    const subdomain = hostname.slice(curDot + 1);
+    if (denySet.has(`*.${subdomain}`)) {
+      return "Forbidden hostname";
+    }
+    curDot = hostname.indexOf(".", curDot + 1);
+  }
+  return void 0;
+}
+function protocolCheckRequestTransform(protocols) {
+  return (input, init) => {
+    const request = asRequest(input, init);
+    const reason = checkProtocolPolicy(new URL(request.url), protocols);
+    if (reason)
+      throw new FetchRequestError(request, 400, reason);
+    return request;
+  };
+}
+function explicitRedirectCheckRequestTransform() {
+  return (input, init) => {
+    const request = asRequest(input, init);
+    if (init?.redirect != null)
+      return request;
+    if (request.redirect === "follow") {
+      throw new FetchRequestError(request, 500, 'Request redirect must be "error" or "manual"');
+    }
+    return request;
+  };
+}
+function requireHostHeaderTransform() {
+  return (input, init) => {
+    const request = asRequest(input, init);
+    const reason = checkHostHeaderPolicy(new URL(request.url));
+    if (reason)
+      throw new FetchRequestError(request, 400, reason);
+    return request;
+  };
+}
+var DEFAULT_FORBIDDEN_DOMAIN_NAMES = Object.freeze([
+  "example.com",
+  "*.example.com",
+  "example.org",
+  "*.example.org",
+  "example.net",
+  "*.example.net",
+  "googleusercontent.com",
+  "*.googleusercontent.com"
+]);
+function forbiddenDomainNameRequestTransform(denyList = DEFAULT_FORBIDDEN_DOMAIN_NAMES) {
+  const denySet = new Set(denyList);
+  if (denySet.size === 0) {
+    return asRequest;
+  }
+  return async (input, init) => {
+    const request = asRequest(input, init);
+    const reason = checkForbiddenDomainNamePolicy(new URL(request.url), denySet);
+    if (reason)
+      throw new FetchRequestError(request, 403, reason);
+    return request;
+  };
+}
+
+// node_modules/@atproto-labs/pipe/dist/pipe.js
+function pipe(...pipeline) {
+  return pipeline.reduce(pipeTwo);
+}
+function pipeTwo(first, second) {
+  return async (...args) => second(await first(...args));
+}
+
+// node_modules/@atproto-labs/fetch/dist/transformed-response.js
+var TransformedResponse = class extends Response {
+  #response;
+  constructor(response, transform) {
+    if (!response.body) {
+      throw new TypeError("Response body is not available");
+    }
+    if (response.bodyUsed) {
+      throw new TypeError("Response body is already used");
+    }
+    super(response.body.pipeThrough(transform), {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers
+    });
+    this.#response = response;
+  }
+  /**
+   * Some props can't be set through ResponseInit, so we need to proxy them
+   */
+  get url() {
+    return this.#response.url;
+  }
+  get redirected() {
+    return this.#response.redirected;
+  }
+  get type() {
+    return this.#response.type;
+  }
+  get statusText() {
+    return this.#response.statusText;
+  }
+};
+
+// node_modules/@atproto-labs/fetch/dist/fetch-response.js
+var JSON_MIME = /^application\/(?:[^()<>@,;:/[\]\\?={} \t]+\+)?json$/i;
+var FetchResponseError = class _FetchResponseError extends FetchError {
+  constructor(response, statusCode = response.status, message2 = response.statusText, options) {
+    super(statusCode, message2, options);
+    this.response = response;
+  }
+  static async from(response, customMessage = extractResponseMessage, statusCode = response.status, options) {
+    const message2 = typeof customMessage === "string" ? customMessage : typeof customMessage === "function" ? await customMessage(response) : void 0;
+    return new _FetchResponseError(response, statusCode, message2, options);
+  }
+};
+var extractResponseMessage = async (response) => {
+  const mimeType = extractMime(response);
+  if (!mimeType)
+    return void 0;
+  try {
+    if (mimeType === "text/plain") {
+      return await response.text();
+    } else if (JSON_MIME.test(mimeType)) {
+      const json = await response.json();
+      if (typeof json === "string")
+        return json;
+      if (typeof json === "object" && json != null) {
+        if ("error_description" in json) {
+          const errorDescription = ifString(json.error_description);
+          if (errorDescription)
+            return errorDescription;
+        }
+        if ("error" in json) {
+          const error = ifString(json.error);
+          if (error)
+            return error;
+        }
+        if ("message" in json) {
+          const message2 = ifString(json.message);
+          if (message2)
+            return message2;
+        }
+      }
+    }
+  } catch {
+  }
+  return void 0;
+};
+async function peekJson(response, maxSize = Infinity) {
+  const type = extractMime(response);
+  if (type !== "application/json")
+    return void 0;
+  checkLength(response, maxSize);
+  const clonedResponse = response.clone();
+  if (!clonedResponse.body || maxSize === Infinity) {
+    return clonedResponse.json();
+  }
+  const bytes = await readStreamBytes(clonedResponse.body, maxSize);
+  if (!bytes) {
+    throw new FetchResponseError(response, 502, "Response too large");
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+async function readStreamBytes(stream, maxBytes) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let length = 0;
+  for (let r = await reader.read(); !r.done; r = await reader.read()) {
+    length += r.value.byteLength;
+    if (length > maxBytes) {
+      reader.cancel().catch(logCancellationError);
+      return null;
+    }
+    chunks.push(r.value);
+  }
+  if (chunks.length === 1)
+    return chunks[0];
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+function checkLength(response, maxBytes) {
+  if (!(maxBytes >= 0)) {
+    throw new TypeError("maxBytes must be a non-negative number");
+  }
+  const length = extractLength(response);
+  if (length != null && length > maxBytes) {
+    throw new FetchResponseError(response, 502, "Response too large");
+  }
+  return length;
+}
+function extractLength(response) {
+  const contentLength = response.headers.get("Content-Length");
+  if (contentLength == null)
+    return void 0;
+  if (!/^\d+$/.test(contentLength)) {
+    throw new FetchResponseError(response, 502, "Invalid Content-Length");
+  }
+  const length = Number(contentLength);
+  if (!Number.isSafeInteger(length)) {
+    throw new FetchResponseError(response, 502, "Content-Length too large");
+  }
+  return length;
+}
+function extractMime(response) {
+  const contentType = response.headers.get("Content-Type");
+  if (contentType == null)
+    return void 0;
+  return contentType.split(";", 1)[0].trim();
+}
+function cancelBodyOnError(transformer, onCancellationError = logCancellationError) {
+  return async (response) => {
+    try {
+      return await transformer(response);
+    } catch (err) {
+      await cancelBody(response, onCancellationError ?? void 0);
+      throw err;
+    }
+  };
+}
+function fetchOkProcessor(customMessage) {
+  return cancelBodyOnError((response) => {
+    return fetchOkTransformer(response, customMessage);
+  });
+}
+async function fetchOkTransformer(response, customMessage) {
+  if (response.ok)
+    return response;
+  throw await FetchResponseError.from(response, customMessage);
+}
+function fetchMaxSizeProcessor(maxBytes) {
+  if (maxBytes === Infinity)
+    return (response) => response;
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+    throw new TypeError("maxBytes must be a 0, Infinity or a positive number");
+  }
+  return cancelBodyOnError((response) => {
+    return fetchResponseMaxSizeChecker(response, maxBytes);
+  });
+}
+function fetchResponseMaxSizeChecker(response, maxBytes) {
+  if (maxBytes === Infinity)
+    return response;
+  checkLength(response, maxBytes);
+  if (!response.body)
+    return response;
+  const transform = new MaxBytesTransformStream(maxBytes, () => new FetchResponseError(response, 502, "Response too large"));
+  return new TransformedResponse(response, transform);
+}
+function fetchTypeProcessor(expectedMime, contentTypeRequired = true) {
+  const isExpected = typeof expectedMime === "string" ? (mimeType) => mimeType === expectedMime : expectedMime instanceof RegExp ? (mimeType) => expectedMime.test(mimeType) : expectedMime;
+  return cancelBodyOnError((response) => {
+    return fetchResponseTypeChecker(response, isExpected, contentTypeRequired);
+  });
+}
+async function fetchResponseTypeChecker(response, isExpectedMime, contentTypeRequired = true) {
+  const mimeType = extractMime(response);
+  if (mimeType) {
+    if (!isExpectedMime(mimeType.toLowerCase())) {
+      throw await FetchResponseError.from(response, `Unexpected response Content-Type (${mimeType})`, 502);
+    }
+  } else if (contentTypeRequired) {
+    throw await FetchResponseError.from(response, "Missing response Content-Type header", 502);
+  }
+  return response;
+}
+async function fetchResponseJsonTransformer(response) {
+  const text3 = await response.text();
+  try {
+    const json = JSON.parse(text3);
+    return { response, json };
+  } catch (cause) {
+    throw new FetchResponseError(response, 502, "Unable to parse response as JSON", { cause });
+  }
+}
+function fetchJsonProcessor(expectedMime = JSON_MIME, contentTypeRequired = true) {
+  return pipe(fetchTypeProcessor(expectedMime, contentTypeRequired), cancelBodyOnError(fetchResponseJsonTransformer));
+}
+function fetchJsonValidatorProcessor(schema, params) {
+  if ("parseAsync" in schema && typeof schema.parseAsync === "function") {
+    return async (jsonResponse) => schema.parseAsync(jsonResponse.json, params);
+  }
+  if ("parse" in schema && typeof schema.parse === "function") {
+    return async (jsonResponse) => schema.parse(jsonResponse.json, params);
+  }
+  throw new TypeError("Invalid schema");
+}
+var fetchJsonZodProcessor = fetchJsonValidatorProcessor;
+
+// node_modules/@atproto-labs/fetch/dist/fetch-wrap.js
+var timedFetch = (timeout = 6e4, fetch = globalThis.fetch) => {
+  if (timeout === Infinity)
+    return fetch;
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    throw new TypeError("Timeout must be positive");
+  }
+  return toRequestTransformer(async function(request) {
+    throwIfAborted(request.signal);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const onAbort = () => {
+      controller.abort(getAbortReason(request.signal));
+    };
+    const onTimeout = () => {
+      controller.abort(buildAbortReason("The operation was aborted due to timeout", "TimeoutError"));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      request.signal?.removeEventListener("abort", onAbort);
+    };
+    const timer = setTimeout(onTimeout, timeout);
+    if (typeof timer === "object")
+      timer.unref?.();
+    request.signal?.addEventListener("abort", onAbort);
+    signal.addEventListener("abort", cleanup);
+    const response = await fetch.call(this, request, { signal });
+    if (!response.body) {
+      cleanup();
+      return response;
+    } else {
+      const transform = new TransformStream({ flush: cleanup });
+      return new TransformedResponse(response, transform);
+    }
+  });
+};
+function bindFetch(fetch = globalThis.fetch, context = globalThis) {
+  return toRequestTransformer(async (request) => {
+    try {
+      return await fetch.call(context, request);
+    } catch (err) {
+      throw FetchRequestError.from(request, err);
+    }
+  });
+}
+
+// node_modules/@atproto-labs/fetch-node/dist/dispatch.js
+var import_undici_v6 = __toESM(require_undici_v6(), 1);
+
+// undici-stub:undici_v7
+var Agent = class {
+  constructor() {
+    throw new Error("this bundle carries undici 6 only (nodejs22.x)");
+  }
+};
+
+// undici-stub:undici_v8
+var Agent2 = class {
+  constructor() {
+    throw new Error("this bundle carries undici 6 only (nodejs22.x)");
+  }
+};
+
+// node_modules/@atproto-labs/fetch-node/dist/util.js
+var import_ipaddr = __toESM(require_ipaddr(), 1);
+var { IPv4, IPv6 } = import_ipaddr.default;
+function parseIpHostname(hostname) {
+  if (IPv4.isIPv4(hostname)) {
+    return IPv4.parse(hostname);
+  }
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    return IPv6.parse(hostname.slice(1, -1));
+  }
+  return void 0;
+}
+function isUnicastIpHostname(hostname) {
+  const ip = parseIpHostname(hostname);
+  return ip ? ip.range() === "unicast" : void 0;
+}
+function parseVersion(version) {
+  const match = version?.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!match)
+    return void 0;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+function compareVersions(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] < b[i])
+      return -1;
+    if (a[i] > b[i])
+      return 1;
+  }
+  return 0;
+}
+
+// node_modules/@atproto-labs/fetch-node/dist/dispatch.js
+function createDispatcherFetch({ fetch = globalThis.fetch, checkUrl, lookup: lookup2 } = {}) {
+  const dispatcher = buildDispatcher({ checkUrl, lookup: lookup2 });
+  const wrappedFetch = async function dispatcherFetch(input, init) {
+    if (init != null && "dispatcher" in init && init.dispatcher != null) {
+      const request = asRequest(input, init);
+      await request.body?.cancel();
+      const cause = new FetchRequestError(request, 500, "SSRF protection cannot be used with a custom request dispatcher");
+      throw new TypeError("fetch failed", { cause });
+    }
+    return fetch.call(this, input, {
+      ...init,
+      // @ts-ignore There is a type mismatch because of undici version
+      // differences, but we know this is safe because we are using the correct
+      // Agent class for the undici version.
+      dispatcher
+    });
+  };
+  Object.defineProperty(wrappedFetch, Symbol.asyncDispose, {
+    value: async () => dispatcher.destroy(),
+    enumerable: false,
+    configurable: true
+  });
+  return wrappedFetch;
+}
+function buildDispatcher({ checkUrl, lookup: lookup2 }) {
+  const nodeUndiciVersion = parseVersion(process.versions.undici);
+  if (!nodeUndiciVersion || // https://github.com/nodejs/undici/pull/2928
+  compareVersions(nodeUndiciVersion, [6, 11, 1]) < 0) {
+    throw new Error("Unicast SSRF protection requires Node.js 20.6+");
+  }
+  const connect = lookup2 ? { lookup: lookup2 } : void 0;
+  const agent = nodeUndiciVersion[0] === 6 ? new import_undici_v6.Agent({ connect }) : nodeUndiciVersion[0] === 7 ? new Agent({ connect }) : nodeUndiciVersion[0] === 8 ? new Agent2({ connect }) : null;
+  if (!agent) {
+    throw new Error("This version of @atproto-labs/fetch-node does not support your version of undici. Please upgrade @atproto-labs/fetch-node, and use a version of NodeJS that uses undici 6, 7, or 8 internally.");
+  }
+  const composable = agent;
+  if (!checkUrl)
+    return composable;
+  if (typeof composable.compose !== "function") {
+    throw new Error(`The undici version bundled with this NodeJS release (${process.versions.undici}) does not support dispatcher interceptors, which are required to validate redirect hops. Please upgrade NodeJS.`);
+  }
+  return composable.compose(urlCheckInterceptor(checkUrl));
+}
+function urlCheckInterceptor(checkUrl) {
+  return (dispatch) => (opts, handler2) => {
+    const url = new URL(String(opts.origin));
+    const reason = checkUrl(url);
+    if (reason) {
+      throw new Error(`Blocked by url policy (${url.origin}): ${reason}`);
+    }
+    return dispatch(opts, handler2);
+  };
+}
+
+// node_modules/@atproto-labs/fetch-node/dist/lookup.js
+import dns, { promises } from "node:dns";
+import { isIP } from "node:net";
+function createResolverLookup(options) {
+  const resolver = options instanceof promises.Resolver ? options : new promises.Resolver({
+    ...options,
+    timeout: options?.timeout ?? 2e3,
+    tries: options?.tries ?? 2
+  });
+  return (hostname, { family = 0, all = false }, callback) => {
+    const only = family === "IPv4" ? 4 : family === "IPv6" ? 6 : family;
+    resolveAddresses(resolver, hostname, only).then((addresses) => process.nextTick(() => {
+      if (all)
+        callback(null, addresses);
+      else
+        callback(null, addresses[0].address, addresses[0].family);
+    }), (err) => process.nextTick(callback, err, all ? [] : ""));
+  };
+}
+async function resolveAddresses(resolver, hostname, family) {
+  const version = isIP(hostname);
+  if (version !== 0) {
+    if (family === 0 || family === version) {
+      return [{ address: hostname, family: version }];
+    }
+    throw notFoundError(hostname);
+  }
+  const [v4, v6] = await Promise.allSettled([
+    family === 6 ? [] : resolver.resolve4(hostname),
+    family === 4 ? [] : resolver.resolve6(hostname)
+  ]);
+  const addresses = [
+    ...(v4.status === "fulfilled" ? v4.value : []).map((address) => ({
+      address,
+      family: 4
+    })),
+    ...(v6.status === "fulfilled" ? v6.value : []).map((address) => ({
+      address,
+      family: 6
+    }))
+  ];
+  if (addresses.length > 0)
+    return addresses;
+  for (const result of [v4, v6]) {
+    if (result.status === "rejected" && !NO_ADDRESS_CODES.has(result.reason?.code)) {
+      throw result.reason;
+    }
+  }
+  throw notFoundError(hostname);
+}
+var NO_ADDRESS_CODES = /* @__PURE__ */ new Set(["ENOTFOUND", "ENODATA"]);
+function notFoundError(hostname) {
+  return Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), {
+    code: "ENOTFOUND",
+    hostname
+  });
+}
+var systemDnsLookup = (
+  // @NOTE Read from the module object on every call, so that instrumentation
+  // patching `dns.lookup` after this module is loaded still applies (a named
+  // import of a builtin is only updated by `syncBuiltinESMExports()`).
+  (hostname, options, callback) => dns.lookup(hostname, options, callback)
+);
+
+// node_modules/@atproto-labs/fetch-node/dist/unicast.js
+var { IPv4: IPv42, IPv6: IPv62 } = import_ipaddr2.default;
+function checkUnicastPolicy(url) {
+  if (url.hostname && isUnicastIpHostname(url.hostname) === false) {
+    return "Hostname is a non-unicast address";
+  }
+  return void 0;
+}
+var unicastLookup = createUnicastLookup({
+  lookup: systemDnsLookup
+});
+function createUnicastLookup({ lookup: lookup2 = createResolverLookup() } = {}) {
+  return (hostname, options, callback) => {
+    if (isLocalHostname(hostname)) {
+      callback(new Error("Hostname is not a public domain"), []);
+      return;
+    }
+    lookup2(hostname, options, (err, address, family) => {
+      if (err) {
+        callback(err, address, family);
+        return;
+      }
+      const ips = Array.isArray(address) ? address.map((entry) => parseLookupAddress(entry?.address)) : [parseLookupAddress(address)];
+      if (ips.length === 0) {
+        callback(new Error("Hostname did not resolve to any address"), address, family);
+      } else if (ips.includes(null)) {
+        callback(new Error("Hostname resolved to an invalid address"), address, family);
+      } else if (ips.some(isNotUnicast)) {
+        callback(new Error("Hostname resolved to non-unicast address"), address, family);
+      } else if (Array.isArray(address)) {
+        callback(null, address.map((entry) => ({ ...entry, family: isIP2(entry.address) })));
+      } else {
+        callback(null, address, isIP2(address));
+      }
+    });
+  };
+}
+function isLocalHostname(hostname) {
+  const parts = hostname.split(".");
+  if (parts.length < 2)
+    return true;
+  const tld = parts.at(-1).toLowerCase();
+  return tld === "test" || tld === "local" || tld === "localhost" || tld === "invalid" || tld === "example";
+}
+function isNotUnicast(ip) {
+  return ip?.range() !== "unicast";
+}
+function parseLookupAddress(address) {
+  if (typeof address !== "string")
+    return null;
+  const version = isIP2(address);
+  if (version === 0)
+    return null;
+  const ip = version === 4 ? IPv42.parse(address) : IPv62.parse(address);
+  if (ip instanceof IPv62 && ip.isIPv4MappedAddress()) {
+    return ip.toIPv4Address();
+  } else {
+    return ip;
+  }
+}
+
+// node_modules/@atproto-labs/fetch-node/dist/safe.js
+function createSafeFetch({
+  fetch = globalThis.fetch,
+  lookup: lookup2,
+  responseMaxSize = 512 * 1024,
+  // 512kB
+  ssrfProtection = true,
+  allowCustomPort = !ssrfProtection,
+  allowData = false,
+  allowHttp = !ssrfProtection,
+  allowIpHost = true,
+  allowPrivateIps = !ssrfProtection,
+  timeout = 1e4,
+  forbiddenDomainNames = DEFAULT_FORBIDDEN_DOMAIN_NAMES,
+  allowImplicitRedirect = false
+} = {}) {
+  const protocols = {
+    "about:": false,
+    "data:": allowData,
+    "file:": false,
+    "http:": allowHttp && { allowCustomPort },
+    "https:": { allowCustomPort }
+  };
+  const forbiddenDomainNameSet = new Set(forbiddenDomainNames);
+  const checkUrl = (url) => checkProtocolPolicy(url, protocols) ?? (allowIpHost ? void 0 : checkHostHeaderPolicy(url)) ?? checkForbiddenDomainNamePolicy(url, forbiddenDomainNameSet) ?? (allowPrivateIps ? void 0 : checkUnicastPolicy(url));
+  const innerFetch = createDispatcherFetch({
+    fetch,
+    checkUrl,
+    lookup: allowPrivateIps ? lookup2 : createUnicastLookup({ lookup: lookup2 })
+  });
+  const composedFetch = pipe(
+    /**
+     * Require explicit {@link RequestInit['redirect']} mode
+     */
+    allowImplicitRedirect ? asRequest : explicitRedirectCheckRequestTransform(),
+    /**
+     * Only requests that will be issued with a "Host" header are allowed.
+     */
+    allowIpHost ? asRequest : requireHostHeaderTransform(),
+    protocolCheckRequestTransform(protocols),
+    /**
+     * Disallow fetching from domains we know are not atproto/OIDC client
+     * implementation. Note that other domains can be blocked by providing a
+     * custom fetch function combined with another
+     * forbiddenDomainNameRequestTransform.
+     */
+    forbiddenDomainNameRequestTransform(forbiddenDomainNames),
+    /**
+     * Since we will be fetching from the network based on user provided
+     * input, let's mitigate resource exhaustion attacks by setting a timeout.
+     *
+     * @note This budget covers the entire redirect chain, since `fetch()`
+     * follows redirects within this single call.
+     */
+    timedFetch(timeout, innerFetch),
+    /**
+     * Since we will be fetching user owned data, we need to make sure that an
+     * attacker cannot force us to download a large amounts of data.
+     */
+    fetchMaxSizeProcessor(responseMaxSize)
+  );
+  Object.defineProperty(composedFetch, Symbol.asyncDispose, {
+    value: async () => innerFetch[Symbol.asyncDispose](),
+    enumerable: false,
+    configurable: true
+  });
+  return composedFetch;
+}
+
 // node_modules/@atproto-labs/handle-resolver/dist/handle-resolver-error.js
 var HandleResolverError = class extends Error {
   constructor() {
@@ -26253,829 +27076,6 @@ function createHandleResolver(options) {
   return new CachedHandleResolver(typeof handleResolver === "string" || handleResolver instanceof URL ? new XrpcHandleResolver(handleResolver, options) : handleResolver, handleCache, onHandleCacheError);
 }
 
-// node_modules/@atproto-labs/fetch-node/dist/unicast.js
-var import_ipaddr2 = __toESM(require_ipaddr(), 1);
-import { isIP as isIP2 } from "node:net";
-
-// node_modules/@atproto-labs/fetch/dist/util.js
-function isIp(hostname) {
-  if (hostname.match(/^\d+\.\d+\.\d+\.\d+$/))
-    return true;
-  if (hostname.startsWith("[") && hostname.endsWith("]"))
-    return true;
-  return false;
-}
-var ifString = (v) => typeof v === "string" ? v : void 0;
-var MaxBytesTransformStream = class extends TransformStream {
-  /**
-   * @param createError - Builds the error the stream fails with once more than
-   * `maxBytes` were read.
-   */
-  constructor(maxBytes, createError = () => new Error("Response too large")) {
-    if (!(maxBytes >= 0)) {
-      throw new TypeError("maxBytes must be a non-negative number");
-    }
-    let bytesRead = 0;
-    super({
-      transform: (chunk, ctrl) => {
-        if ((bytesRead += chunk.length) <= maxBytes) {
-          ctrl.enqueue(chunk);
-        } else {
-          ctrl.error(createError());
-        }
-      }
-    });
-  }
-};
-function logCancellationError(err) {
-  console.warn("Failed to cancel response body", err);
-}
-function throwIfAborted(signal) {
-  if (!signal)
-    return;
-  if (typeof signal.throwIfAborted === "function") {
-    signal.throwIfAborted();
-    return;
-  }
-  if (signal.aborted)
-    throw getAbortReason(signal);
-}
-function getAbortReason(signal) {
-  if ("reason" in signal)
-    return signal.reason;
-  return buildAbortReason();
-}
-function buildAbortReason(message2 = "Aborted", name = "AbortError") {
-  if (typeof DOMException !== "function") {
-    return Object.assign(new Error(message2), { name });
-  }
-  return new DOMException(message2, name);
-}
-
-// node_modules/@atproto-labs/fetch/dist/cancel-body.js
-async function cancelBody(body, onCancellationError) {
-  if (body.body && !body.bodyUsed && !body.body.locked && // Support for alternative fetch implementations
-  typeof body.body.cancel === "function") {
-    if (typeof onCancellationError === "function") {
-      void body.body.cancel().catch(onCancellationError);
-    } else if (onCancellationError === "log") {
-      void body.body.cancel().catch(logCancellationError);
-    } else {
-      await body.body.cancel();
-    }
-  }
-}
-
-// node_modules/@atproto-labs/fetch/dist/fetch-error.js
-var FetchError = class extends Error {
-  constructor(statusCode, message2, options) {
-    super(message2, options);
-    this.statusCode = statusCode;
-  }
-  get expose() {
-    return true;
-  }
-};
-
-// node_modules/@atproto-labs/fetch/dist/fetch.js
-function toRequestTransformer(requestTransformer) {
-  return function(input, init) {
-    return requestTransformer.call(this, asRequest(input, init));
-  };
-}
-function asRequest(input, init) {
-  if (!init && input instanceof Request)
-    return input;
-  return new Request(input, init);
-}
-
-// node_modules/@atproto-labs/fetch/dist/fetch-request.js
-var FetchRequestError = class _FetchRequestError extends FetchError {
-  constructor(request, statusCode, message2, options) {
-    if (statusCode == null || !message2) {
-      const info = extractInfo(extractRootCause(options?.cause));
-      statusCode ??= info[0];
-      message2 ||= info[1];
-    }
-    super(statusCode, message2, options);
-    this.request = request;
-  }
-  get expose() {
-    return this.statusCode !== 500;
-  }
-  static from(request, cause) {
-    if (cause instanceof _FetchRequestError)
-      return cause;
-    return new _FetchRequestError(request, void 0, void 0, { cause });
-  }
-};
-function extractRootCause(err) {
-  if (err instanceof TypeError && err.message === "fetch failed" && err.cause !== void 0) {
-    return err.cause;
-  }
-  return err;
-}
-function extractInfo(err) {
-  if (typeof err === "string" && err.length > 0) {
-    return [500, err];
-  }
-  if (!(err instanceof Error)) {
-    return [500, "Failed to fetch"];
-  }
-  switch (err.message) {
-    case "failed to fetch the data URL":
-      return [400, err.message];
-    case "unexpected redirect":
-    case "cors failure":
-    case "blocked":
-    case "proxy authentication required":
-      return [502, err.message];
-  }
-  const code = "code" in err ? err.code : void 0;
-  if (typeof code === "string") {
-    switch (true) {
-      case code === "ENOTFOUND":
-        return [400, "Invalid hostname"];
-      case code === "ECONNREFUSED":
-        return [502, "Connection refused"];
-      case code === "DEPTH_ZERO_SELF_SIGNED_CERT":
-        return [502, "Self-signed certificate"];
-      case code.startsWith("ERR_TLS"):
-        return [502, "TLS error"];
-      case code.startsWith("ECONN"):
-        return [502, "Connection error"];
-      default:
-        return [500, `${code} error`];
-    }
-  }
-  return [500, err.message];
-}
-function checkProtocolPolicy(url, protocols) {
-  const { protocol, port } = url;
-  const config = Object.hasOwn(protocols, protocol) ? protocols[protocol] : void 0;
-  if (!config) {
-    return `Forbidden protocol "${protocol}"`;
-  } else if (config === true) {
-    return void 0;
-  } else if (!config["allowCustomPort"] && port !== "") {
-    return `Custom ${protocol} ports not allowed`;
-  }
-  return void 0;
-}
-function checkHostHeaderPolicy(url) {
-  const { protocol, hostname } = url;
-  if (protocol !== "http:" && protocol !== "https:") {
-    return `"${protocol}" requests are not allowed`;
-  }
-  if (!hostname || isIp(hostname)) {
-    return "Invalid hostname";
-  }
-  return void 0;
-}
-function checkForbiddenDomainNamePolicy(url, denySet) {
-  const { hostname } = url;
-  if (denySet.has(hostname)) {
-    return "Forbidden hostname";
-  }
-  let curDot = hostname.indexOf(".");
-  while (curDot !== -1) {
-    const subdomain = hostname.slice(curDot + 1);
-    if (denySet.has(`*.${subdomain}`)) {
-      return "Forbidden hostname";
-    }
-    curDot = hostname.indexOf(".", curDot + 1);
-  }
-  return void 0;
-}
-function protocolCheckRequestTransform(protocols) {
-  return (input, init) => {
-    const request = asRequest(input, init);
-    const reason = checkProtocolPolicy(new URL(request.url), protocols);
-    if (reason)
-      throw new FetchRequestError(request, 400, reason);
-    return request;
-  };
-}
-function explicitRedirectCheckRequestTransform() {
-  return (input, init) => {
-    const request = asRequest(input, init);
-    if (init?.redirect != null)
-      return request;
-    if (request.redirect === "follow") {
-      throw new FetchRequestError(request, 500, 'Request redirect must be "error" or "manual"');
-    }
-    return request;
-  };
-}
-function requireHostHeaderTransform() {
-  return (input, init) => {
-    const request = asRequest(input, init);
-    const reason = checkHostHeaderPolicy(new URL(request.url));
-    if (reason)
-      throw new FetchRequestError(request, 400, reason);
-    return request;
-  };
-}
-var DEFAULT_FORBIDDEN_DOMAIN_NAMES = Object.freeze([
-  "example.com",
-  "*.example.com",
-  "example.org",
-  "*.example.org",
-  "example.net",
-  "*.example.net",
-  "googleusercontent.com",
-  "*.googleusercontent.com"
-]);
-function forbiddenDomainNameRequestTransform(denyList = DEFAULT_FORBIDDEN_DOMAIN_NAMES) {
-  const denySet = new Set(denyList);
-  if (denySet.size === 0) {
-    return asRequest;
-  }
-  return async (input, init) => {
-    const request = asRequest(input, init);
-    const reason = checkForbiddenDomainNamePolicy(new URL(request.url), denySet);
-    if (reason)
-      throw new FetchRequestError(request, 403, reason);
-    return request;
-  };
-}
-
-// node_modules/@atproto-labs/pipe/dist/pipe.js
-function pipe(...pipeline) {
-  return pipeline.reduce(pipeTwo);
-}
-function pipeTwo(first, second) {
-  return async (...args) => second(await first(...args));
-}
-
-// node_modules/@atproto-labs/fetch/dist/transformed-response.js
-var TransformedResponse = class extends Response {
-  #response;
-  constructor(response, transform) {
-    if (!response.body) {
-      throw new TypeError("Response body is not available");
-    }
-    if (response.bodyUsed) {
-      throw new TypeError("Response body is already used");
-    }
-    super(response.body.pipeThrough(transform), {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers
-    });
-    this.#response = response;
-  }
-  /**
-   * Some props can't be set through ResponseInit, so we need to proxy them
-   */
-  get url() {
-    return this.#response.url;
-  }
-  get redirected() {
-    return this.#response.redirected;
-  }
-  get type() {
-    return this.#response.type;
-  }
-  get statusText() {
-    return this.#response.statusText;
-  }
-};
-
-// node_modules/@atproto-labs/fetch/dist/fetch-response.js
-var JSON_MIME = /^application\/(?:[^()<>@,;:/[\]\\?={} \t]+\+)?json$/i;
-var FetchResponseError = class _FetchResponseError extends FetchError {
-  constructor(response, statusCode = response.status, message2 = response.statusText, options) {
-    super(statusCode, message2, options);
-    this.response = response;
-  }
-  static async from(response, customMessage = extractResponseMessage, statusCode = response.status, options) {
-    const message2 = typeof customMessage === "string" ? customMessage : typeof customMessage === "function" ? await customMessage(response) : void 0;
-    return new _FetchResponseError(response, statusCode, message2, options);
-  }
-};
-var extractResponseMessage = async (response) => {
-  const mimeType = extractMime(response);
-  if (!mimeType)
-    return void 0;
-  try {
-    if (mimeType === "text/plain") {
-      return await response.text();
-    } else if (JSON_MIME.test(mimeType)) {
-      const json = await response.json();
-      if (typeof json === "string")
-        return json;
-      if (typeof json === "object" && json != null) {
-        if ("error_description" in json) {
-          const errorDescription = ifString(json.error_description);
-          if (errorDescription)
-            return errorDescription;
-        }
-        if ("error" in json) {
-          const error = ifString(json.error);
-          if (error)
-            return error;
-        }
-        if ("message" in json) {
-          const message2 = ifString(json.message);
-          if (message2)
-            return message2;
-        }
-      }
-    }
-  } catch {
-  }
-  return void 0;
-};
-async function peekJson(response, maxSize = Infinity) {
-  const type = extractMime(response);
-  if (type !== "application/json")
-    return void 0;
-  checkLength(response, maxSize);
-  const clonedResponse = response.clone();
-  if (!clonedResponse.body || maxSize === Infinity) {
-    return clonedResponse.json();
-  }
-  const bytes = await readStreamBytes(clonedResponse.body, maxSize);
-  if (!bytes) {
-    throw new FetchResponseError(response, 502, "Response too large");
-  }
-  return JSON.parse(new TextDecoder().decode(bytes));
-}
-async function readStreamBytes(stream, maxBytes) {
-  const reader = stream.getReader();
-  const chunks = [];
-  let length = 0;
-  for (let r = await reader.read(); !r.done; r = await reader.read()) {
-    length += r.value.byteLength;
-    if (length > maxBytes) {
-      reader.cancel().catch(logCancellationError);
-      return null;
-    }
-    chunks.push(r.value);
-  }
-  if (chunks.length === 1)
-    return chunks[0];
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
-function checkLength(response, maxBytes) {
-  if (!(maxBytes >= 0)) {
-    throw new TypeError("maxBytes must be a non-negative number");
-  }
-  const length = extractLength(response);
-  if (length != null && length > maxBytes) {
-    throw new FetchResponseError(response, 502, "Response too large");
-  }
-  return length;
-}
-function extractLength(response) {
-  const contentLength = response.headers.get("Content-Length");
-  if (contentLength == null)
-    return void 0;
-  if (!/^\d+$/.test(contentLength)) {
-    throw new FetchResponseError(response, 502, "Invalid Content-Length");
-  }
-  const length = Number(contentLength);
-  if (!Number.isSafeInteger(length)) {
-    throw new FetchResponseError(response, 502, "Content-Length too large");
-  }
-  return length;
-}
-function extractMime(response) {
-  const contentType = response.headers.get("Content-Type");
-  if (contentType == null)
-    return void 0;
-  return contentType.split(";", 1)[0].trim();
-}
-function cancelBodyOnError(transformer, onCancellationError = logCancellationError) {
-  return async (response) => {
-    try {
-      return await transformer(response);
-    } catch (err) {
-      await cancelBody(response, onCancellationError ?? void 0);
-      throw err;
-    }
-  };
-}
-function fetchOkProcessor(customMessage) {
-  return cancelBodyOnError((response) => {
-    return fetchOkTransformer(response, customMessage);
-  });
-}
-async function fetchOkTransformer(response, customMessage) {
-  if (response.ok)
-    return response;
-  throw await FetchResponseError.from(response, customMessage);
-}
-function fetchMaxSizeProcessor(maxBytes) {
-  if (maxBytes === Infinity)
-    return (response) => response;
-  if (!Number.isFinite(maxBytes) || maxBytes < 0) {
-    throw new TypeError("maxBytes must be a 0, Infinity or a positive number");
-  }
-  return cancelBodyOnError((response) => {
-    return fetchResponseMaxSizeChecker(response, maxBytes);
-  });
-}
-function fetchResponseMaxSizeChecker(response, maxBytes) {
-  if (maxBytes === Infinity)
-    return response;
-  checkLength(response, maxBytes);
-  if (!response.body)
-    return response;
-  const transform = new MaxBytesTransformStream(maxBytes, () => new FetchResponseError(response, 502, "Response too large"));
-  return new TransformedResponse(response, transform);
-}
-function fetchTypeProcessor(expectedMime, contentTypeRequired = true) {
-  const isExpected = typeof expectedMime === "string" ? (mimeType) => mimeType === expectedMime : expectedMime instanceof RegExp ? (mimeType) => expectedMime.test(mimeType) : expectedMime;
-  return cancelBodyOnError((response) => {
-    return fetchResponseTypeChecker(response, isExpected, contentTypeRequired);
-  });
-}
-async function fetchResponseTypeChecker(response, isExpectedMime, contentTypeRequired = true) {
-  const mimeType = extractMime(response);
-  if (mimeType) {
-    if (!isExpectedMime(mimeType.toLowerCase())) {
-      throw await FetchResponseError.from(response, `Unexpected response Content-Type (${mimeType})`, 502);
-    }
-  } else if (contentTypeRequired) {
-    throw await FetchResponseError.from(response, "Missing response Content-Type header", 502);
-  }
-  return response;
-}
-async function fetchResponseJsonTransformer(response) {
-  const text3 = await response.text();
-  try {
-    const json = JSON.parse(text3);
-    return { response, json };
-  } catch (cause) {
-    throw new FetchResponseError(response, 502, "Unable to parse response as JSON", { cause });
-  }
-}
-function fetchJsonProcessor(expectedMime = JSON_MIME, contentTypeRequired = true) {
-  return pipe(fetchTypeProcessor(expectedMime, contentTypeRequired), cancelBodyOnError(fetchResponseJsonTransformer));
-}
-function fetchJsonValidatorProcessor(schema, params) {
-  if ("parseAsync" in schema && typeof schema.parseAsync === "function") {
-    return async (jsonResponse) => schema.parseAsync(jsonResponse.json, params);
-  }
-  if ("parse" in schema && typeof schema.parse === "function") {
-    return async (jsonResponse) => schema.parse(jsonResponse.json, params);
-  }
-  throw new TypeError("Invalid schema");
-}
-var fetchJsonZodProcessor = fetchJsonValidatorProcessor;
-
-// node_modules/@atproto-labs/fetch/dist/fetch-wrap.js
-var timedFetch = (timeout = 6e4, fetch = globalThis.fetch) => {
-  if (timeout === Infinity)
-    return fetch;
-  if (!Number.isFinite(timeout) || timeout <= 0) {
-    throw new TypeError("Timeout must be positive");
-  }
-  return toRequestTransformer(async function(request) {
-    throwIfAborted(request.signal);
-    const controller = new AbortController();
-    const signal = controller.signal;
-    const onAbort = () => {
-      controller.abort(getAbortReason(request.signal));
-    };
-    const onTimeout = () => {
-      controller.abort(buildAbortReason("The operation was aborted due to timeout", "TimeoutError"));
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      request.signal?.removeEventListener("abort", onAbort);
-    };
-    const timer = setTimeout(onTimeout, timeout);
-    if (typeof timer === "object")
-      timer.unref?.();
-    request.signal?.addEventListener("abort", onAbort);
-    signal.addEventListener("abort", cleanup);
-    const response = await fetch.call(this, request, { signal });
-    if (!response.body) {
-      cleanup();
-      return response;
-    } else {
-      const transform = new TransformStream({ flush: cleanup });
-      return new TransformedResponse(response, transform);
-    }
-  });
-};
-function bindFetch(fetch = globalThis.fetch, context = globalThis) {
-  return toRequestTransformer(async (request) => {
-    try {
-      return await fetch.call(context, request);
-    } catch (err) {
-      throw FetchRequestError.from(request, err);
-    }
-  });
-}
-
-// node_modules/@atproto-labs/fetch-node/dist/dispatch.js
-var import_undici_v6 = __toESM(require_undici_v6(), 1);
-
-// undici-stub:undici_v7
-var Agent = class {
-  constructor() {
-    throw new Error("this bundle carries undici 6 only (nodejs22.x)");
-  }
-};
-
-// undici-stub:undici_v8
-var Agent2 = class {
-  constructor() {
-    throw new Error("this bundle carries undici 6 only (nodejs22.x)");
-  }
-};
-
-// node_modules/@atproto-labs/fetch-node/dist/util.js
-var import_ipaddr = __toESM(require_ipaddr(), 1);
-var { IPv4, IPv6 } = import_ipaddr.default;
-function parseIpHostname(hostname) {
-  if (IPv4.isIPv4(hostname)) {
-    return IPv4.parse(hostname);
-  }
-  if (hostname.startsWith("[") && hostname.endsWith("]")) {
-    return IPv6.parse(hostname.slice(1, -1));
-  }
-  return void 0;
-}
-function isUnicastIpHostname(hostname) {
-  const ip = parseIpHostname(hostname);
-  return ip ? ip.range() === "unicast" : void 0;
-}
-function parseVersion(version) {
-  const match = version?.match(/^(\d+)\.(\d+)\.(\d+)$/);
-  if (!match)
-    return void 0;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-function compareVersions(a, b) {
-  for (let i = 0; i < 3; i++) {
-    if (a[i] < b[i])
-      return -1;
-    if (a[i] > b[i])
-      return 1;
-  }
-  return 0;
-}
-
-// node_modules/@atproto-labs/fetch-node/dist/dispatch.js
-function createDispatcherFetch({ fetch = globalThis.fetch, checkUrl, lookup: lookup2 } = {}) {
-  const dispatcher = buildDispatcher({ checkUrl, lookup: lookup2 });
-  const wrappedFetch = async function dispatcherFetch(input, init) {
-    if (init != null && "dispatcher" in init && init.dispatcher != null) {
-      const request = asRequest(input, init);
-      await request.body?.cancel();
-      const cause = new FetchRequestError(request, 500, "SSRF protection cannot be used with a custom request dispatcher");
-      throw new TypeError("fetch failed", { cause });
-    }
-    return fetch.call(this, input, {
-      ...init,
-      // @ts-ignore There is a type mismatch because of undici version
-      // differences, but we know this is safe because we are using the correct
-      // Agent class for the undici version.
-      dispatcher
-    });
-  };
-  Object.defineProperty(wrappedFetch, Symbol.asyncDispose, {
-    value: async () => dispatcher.destroy(),
-    enumerable: false,
-    configurable: true
-  });
-  return wrappedFetch;
-}
-function buildDispatcher({ checkUrl, lookup: lookup2 }) {
-  const nodeUndiciVersion = parseVersion(process.versions.undici);
-  if (!nodeUndiciVersion || // https://github.com/nodejs/undici/pull/2928
-  compareVersions(nodeUndiciVersion, [6, 11, 1]) < 0) {
-    throw new Error("Unicast SSRF protection requires Node.js 20.6+");
-  }
-  const connect = lookup2 ? { lookup: lookup2 } : void 0;
-  const agent = nodeUndiciVersion[0] === 6 ? new import_undici_v6.Agent({ connect }) : nodeUndiciVersion[0] === 7 ? new Agent({ connect }) : nodeUndiciVersion[0] === 8 ? new Agent2({ connect }) : null;
-  if (!agent) {
-    throw new Error("This version of @atproto-labs/fetch-node does not support your version of undici. Please upgrade @atproto-labs/fetch-node, and use a version of NodeJS that uses undici 6, 7, or 8 internally.");
-  }
-  const composable = agent;
-  if (!checkUrl)
-    return composable;
-  if (typeof composable.compose !== "function") {
-    throw new Error(`The undici version bundled with this NodeJS release (${process.versions.undici}) does not support dispatcher interceptors, which are required to validate redirect hops. Please upgrade NodeJS.`);
-  }
-  return composable.compose(urlCheckInterceptor(checkUrl));
-}
-function urlCheckInterceptor(checkUrl) {
-  return (dispatch) => (opts, handler2) => {
-    const url = new URL(String(opts.origin));
-    const reason = checkUrl(url);
-    if (reason) {
-      throw new Error(`Blocked by url policy (${url.origin}): ${reason}`);
-    }
-    return dispatch(opts, handler2);
-  };
-}
-
-// node_modules/@atproto-labs/fetch-node/dist/lookup.js
-import dns, { promises } from "node:dns";
-import { isIP } from "node:net";
-function createResolverLookup(options) {
-  const resolver = options instanceof promises.Resolver ? options : new promises.Resolver({
-    ...options,
-    timeout: options?.timeout ?? 2e3,
-    tries: options?.tries ?? 2
-  });
-  return (hostname, { family = 0, all = false }, callback) => {
-    const only = family === "IPv4" ? 4 : family === "IPv6" ? 6 : family;
-    resolveAddresses(resolver, hostname, only).then((addresses) => process.nextTick(() => {
-      if (all)
-        callback(null, addresses);
-      else
-        callback(null, addresses[0].address, addresses[0].family);
-    }), (err) => process.nextTick(callback, err, all ? [] : ""));
-  };
-}
-async function resolveAddresses(resolver, hostname, family) {
-  const version = isIP(hostname);
-  if (version !== 0) {
-    if (family === 0 || family === version) {
-      return [{ address: hostname, family: version }];
-    }
-    throw notFoundError(hostname);
-  }
-  const [v4, v6] = await Promise.allSettled([
-    family === 6 ? [] : resolver.resolve4(hostname),
-    family === 4 ? [] : resolver.resolve6(hostname)
-  ]);
-  const addresses = [
-    ...(v4.status === "fulfilled" ? v4.value : []).map((address) => ({
-      address,
-      family: 4
-    })),
-    ...(v6.status === "fulfilled" ? v6.value : []).map((address) => ({
-      address,
-      family: 6
-    }))
-  ];
-  if (addresses.length > 0)
-    return addresses;
-  for (const result of [v4, v6]) {
-    if (result.status === "rejected" && !NO_ADDRESS_CODES.has(result.reason?.code)) {
-      throw result.reason;
-    }
-  }
-  throw notFoundError(hostname);
-}
-var NO_ADDRESS_CODES = /* @__PURE__ */ new Set(["ENOTFOUND", "ENODATA"]);
-function notFoundError(hostname) {
-  return Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), {
-    code: "ENOTFOUND",
-    hostname
-  });
-}
-var systemDnsLookup = (
-  // @NOTE Read from the module object on every call, so that instrumentation
-  // patching `dns.lookup` after this module is loaded still applies (a named
-  // import of a builtin is only updated by `syncBuiltinESMExports()`).
-  (hostname, options, callback) => dns.lookup(hostname, options, callback)
-);
-
-// node_modules/@atproto-labs/fetch-node/dist/unicast.js
-var { IPv4: IPv42, IPv6: IPv62 } = import_ipaddr2.default;
-function checkUnicastPolicy(url) {
-  if (url.hostname && isUnicastIpHostname(url.hostname) === false) {
-    return "Hostname is a non-unicast address";
-  }
-  return void 0;
-}
-var unicastLookup = createUnicastLookup({
-  lookup: systemDnsLookup
-});
-function createUnicastLookup({ lookup: lookup2 = createResolverLookup() } = {}) {
-  return (hostname, options, callback) => {
-    if (isLocalHostname(hostname)) {
-      callback(new Error("Hostname is not a public domain"), []);
-      return;
-    }
-    lookup2(hostname, options, (err, address, family) => {
-      if (err) {
-        callback(err, address, family);
-        return;
-      }
-      const ips = Array.isArray(address) ? address.map((entry) => parseLookupAddress(entry?.address)) : [parseLookupAddress(address)];
-      if (ips.length === 0) {
-        callback(new Error("Hostname did not resolve to any address"), address, family);
-      } else if (ips.includes(null)) {
-        callback(new Error("Hostname resolved to an invalid address"), address, family);
-      } else if (ips.some(isNotUnicast)) {
-        callback(new Error("Hostname resolved to non-unicast address"), address, family);
-      } else if (Array.isArray(address)) {
-        callback(null, address.map((entry) => ({ ...entry, family: isIP2(entry.address) })));
-      } else {
-        callback(null, address, isIP2(address));
-      }
-    });
-  };
-}
-function isLocalHostname(hostname) {
-  const parts = hostname.split(".");
-  if (parts.length < 2)
-    return true;
-  const tld = parts.at(-1).toLowerCase();
-  return tld === "test" || tld === "local" || tld === "localhost" || tld === "invalid" || tld === "example";
-}
-function isNotUnicast(ip) {
-  return ip?.range() !== "unicast";
-}
-function parseLookupAddress(address) {
-  if (typeof address !== "string")
-    return null;
-  const version = isIP2(address);
-  if (version === 0)
-    return null;
-  const ip = version === 4 ? IPv42.parse(address) : IPv62.parse(address);
-  if (ip instanceof IPv62 && ip.isIPv4MappedAddress()) {
-    return ip.toIPv4Address();
-  } else {
-    return ip;
-  }
-}
-
-// node_modules/@atproto-labs/fetch-node/dist/safe.js
-function createSafeFetch({
-  fetch = globalThis.fetch,
-  lookup: lookup2,
-  responseMaxSize = 512 * 1024,
-  // 512kB
-  ssrfProtection = true,
-  allowCustomPort = !ssrfProtection,
-  allowData = false,
-  allowHttp = !ssrfProtection,
-  allowIpHost = true,
-  allowPrivateIps = !ssrfProtection,
-  timeout = 1e4,
-  forbiddenDomainNames = DEFAULT_FORBIDDEN_DOMAIN_NAMES,
-  allowImplicitRedirect = false
-} = {}) {
-  const protocols = {
-    "about:": false,
-    "data:": allowData,
-    "file:": false,
-    "http:": allowHttp && { allowCustomPort },
-    "https:": { allowCustomPort }
-  };
-  const forbiddenDomainNameSet = new Set(forbiddenDomainNames);
-  const checkUrl = (url) => checkProtocolPolicy(url, protocols) ?? (allowIpHost ? void 0 : checkHostHeaderPolicy(url)) ?? checkForbiddenDomainNamePolicy(url, forbiddenDomainNameSet) ?? (allowPrivateIps ? void 0 : checkUnicastPolicy(url));
-  const innerFetch = createDispatcherFetch({
-    fetch,
-    checkUrl,
-    lookup: allowPrivateIps ? lookup2 : createUnicastLookup({ lookup: lookup2 })
-  });
-  const composedFetch = pipe(
-    /**
-     * Require explicit {@link RequestInit['redirect']} mode
-     */
-    allowImplicitRedirect ? asRequest : explicitRedirectCheckRequestTransform(),
-    /**
-     * Only requests that will be issued with a "Host" header are allowed.
-     */
-    allowIpHost ? asRequest : requireHostHeaderTransform(),
-    protocolCheckRequestTransform(protocols),
-    /**
-     * Disallow fetching from domains we know are not atproto/OIDC client
-     * implementation. Note that other domains can be blocked by providing a
-     * custom fetch function combined with another
-     * forbiddenDomainNameRequestTransform.
-     */
-    forbiddenDomainNameRequestTransform(forbiddenDomainNames),
-    /**
-     * Since we will be fetching from the network based on user provided
-     * input, let's mitigate resource exhaustion attacks by setting a timeout.
-     *
-     * @note This budget covers the entire redirect chain, since `fetch()`
-     * follows redirects within this single call.
-     */
-    timedFetch(timeout, innerFetch),
-    /**
-     * Since we will be fetching user owned data, we need to make sure that an
-     * attacker cannot force us to download a large amounts of data.
-     */
-    fetchMaxSizeProcessor(responseMaxSize)
-  );
-  Object.defineProperty(composedFetch, Symbol.asyncDispose, {
-    value: async () => innerFetch[Symbol.asyncDispose](),
-    enumerable: false,
-    configurable: true
-  });
-  return composedFetch;
-}
-
 // node_modules/@atproto-labs/handle-resolver-node/dist/node-resolve-txt-factory.js
 import { Resolver, lookup, resolveTxt } from "node:dns/promises";
 import { isIP as isIP3 } from "node:net";
@@ -32934,14 +32934,14 @@ var DID_RE = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
 var sha16 = (s) => createHash4("sha256").update(s).digest("hex").slice(0, 16);
 function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeoutMs = APPVIEW_TIMEOUT_MS } = {}) {
   return {
-    async get(nsid, params = {}) {
+    async get(nsid, params = {}, { signal } = {}) {
       if (!APPVIEW_CALLS.has(nsid)) throw new Error("not an allowed AppView call");
       const url = new URL(nsid, base);
       for (const [k, v] of Object.entries(params)) {
         if (v === void 0 || v === null) continue;
         for (const one of Array.isArray(v) ? v : [v]) url.searchParams.append(k, String(one));
       }
-      const res = await fetch(url, { method: "GET", headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+      const res = await fetch(url, { method: "GET", headers: { accept: "application/json" }, redirect: "error", signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs) });
       if (!res.ok) throw new Error(`AppView answered ${res.status}`);
       const text3 = await res.text();
       if (text3.length > MAX_ANSWER_BYTES) throw new Error("AppView answer too large");
@@ -33210,6 +33210,9 @@ var MUTES_PAGE = 100;
 var MUTES_MAX_PAGES = 20;
 var TIMEOUT_MS = 5e3;
 var AUTHORIZE_TIMEOUT_MS = 1e4;
+var OAUTH_FETCH_TIMEOUT_MS = 1e4;
+var SIGN_OUT_MS = 5e3;
+var CALLBACK_DEADLINE_MS = 5e4;
 var MAX_ANSWER_BYTES2 = 4 * 1024 * 1024;
 var HANDLE_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 var BAD_TLDS = /* @__PURE__ */ new Set(["alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion"]);
@@ -33248,14 +33251,15 @@ function clientMetadata(app, domain, title) {
 var sessionCookie = (value, maxAge) => `${SESSION_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
 var keyName = (env, app) => `${env.KEYS_PREFIX}${app}`;
 var ready = (deps) => Boolean(deps.oauth && deps.env?.DOMAIN && deps.env?.KEYS_PREFIX);
-function oauthClient(req, deps, key) {
+function oauthClient(req, deps, key, signal) {
   const { db, clock, env } = deps;
   return deps.oauth.client({
     app: req.app,
     metadata: clientMetadata(req.app, env.DOMAIN, req.manifest.title),
     key,
     stateStore: stateStore(db, clock, req.app),
-    sessionStore: sessionStore(db, clock, req.app)
+    sessionStore: sessionStore(db, clock, req.app),
+    ...signal ? { signal } : {}
   });
 }
 async function metadataRoute(req, deps) {
@@ -33303,12 +33307,13 @@ async function loginRoute(req, deps) {
   if (!url.startsWith("https://")) return failure(502, "bluesky unavailable");
   return { status: 302, headers: { location: url } };
 }
-async function viewerProfiles(session, dids) {
+async function viewerProfiles(session, dids, signal) {
   const batches = [];
   for (let i = 0; i < dids.length; i += PROFILES_PER_CALL) batches.push(dids.slice(i, i + PROFILES_PER_CALL));
   const out = [];
   for (let i = 0; i < batches.length; i += PROFILE_CALLS_AT_ONCE) {
-    const answers = await Promise.all(batches.slice(i, i + PROFILE_CALLS_AT_ONCE).map((actors) => session.get("app.bsky.actor.getProfiles", { actors })));
+    signal.throwIfAborted();
+    const answers = await Promise.all(batches.slice(i, i + PROFILE_CALLS_AT_ONCE).map((actors) => session.get("app.bsky.actor.getProfiles", { actors }, { signal })));
     for (const r of answers) {
       if (!Array.isArray(r?.profiles)) throw new Error("getProfiles answered without profiles");
       out.push(...r.profiles);
@@ -33316,18 +33321,20 @@ async function viewerProfiles(session, dids) {
   }
   return out;
 }
-async function mutedDids(session) {
+async function mutedDids(session, signal) {
   const out = [];
   let cursor;
   for (let i = 0; i < MUTES_MAX_PAGES; i++) {
-    const r = await session.get("app.bsky.graph.getMutes", { limit: MUTES_PAGE, ...cursor ? { cursor } : {} });
+    signal.throwIfAborted();
+    const r = await session.get("app.bsky.graph.getMutes", { limit: MUTES_PAGE, ...cursor ? { cursor } : {} }, { signal });
     if (!Array.isArray(r?.mutes)) throw new Error("getMutes answered without mutes");
     for (const m of r.mutes) if (typeof m?.did === "string") out.push(m.did);
     cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
-    if (!cursor || r.mutes.length === 0) break;
+    if (!cursor || r.mutes.length === 0) return out;
   }
-  return out;
+  throw new Error("more mutes than the page limit");
 }
+var viewerDids = (profiles, ...flags) => profiles.filter((p) => typeof p?.did === "string" && flags.some((f) => p.viewer?.[f])).map((p) => p.did);
 function loginState(state, did) {
   try {
     const s = JSON.parse(state);
@@ -33339,19 +33346,31 @@ function loginState(state, did) {
 async function callbackRoute(req, deps) {
   if (!usesAuth(req)) return notFound();
   if (!ready(deps)) return unavailable();
-  const { db, clock, bsky } = deps;
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new Error("callback deadline")), CALLBACK_DEADLINE_MS);
+  try {
+    return await callbackSteps(req, deps, deadline.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function callbackSteps(req, deps, signal) {
+  const { db, clock } = deps;
+  const bsky = { get: (nsid, params2) => deps.bsky.get(nsid, params2, { signal }) };
   let key;
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
     return unavailable();
   }
+  if (signal.aborted) return unavailable();
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(req.query ?? {})) if (typeof v === "string") params.set(k, v);
   let signedIn;
   try {
-    signedIn = await oauthClient(req, deps, key).callback(params);
+    signedIn = await oauthClient(req, deps, key, signal).callback(params);
   } catch {
+    if (signal.aborted) return unavailable();
     return failure(400, "login failed");
   }
   const { did, session } = signedIn;
@@ -33359,24 +33378,28 @@ async function callbackRoute(req, deps) {
     if (!isDid2(did) || !req.settings.allowlist.has(did)) return failure(403, "not invited");
     const cookie = randomBytes3(32).toString("base64url");
     try {
+      signal.throwIfAborted();
       if (uses2(req, "bsky.moots")) {
         const ids = await candidateMoots(bsky, did);
-        const profiles = await viewerProfiles(session, ids);
-        const muted = await mutedDids(session);
+        const profiles = await viewerProfiles(session, ids, signal);
+        const muted = await mutedDids(session, signal);
+        signal.throwIfAborted();
         await refreshMoots(deps, {
           app: req.app,
           did,
           candidates: ids,
           profiles,
-          mutedDids: muted,
-          blockedByDids: profiles.filter((p) => p?.viewer?.blockedBy).map((p) => p.did),
-          blockingDids: profiles.filter((p) => p?.viewer?.blocking).map((p) => p.did)
+          // getMutes has direct mutes only; each candidate's own view also has list mutes and list blocks.
+          mutedDids: [...muted, ...viewerDids(profiles, "muted", "mutedByList")],
+          blockedByDids: viewerDids(profiles, "blockedBy"),
+          blockingDids: viewerDids(profiles, "blocking", "blockingByList")
         });
       }
       const own = (await bsky.get("app.bsky.actor.getProfiles", { actors: [did] }))?.profiles?.find((p) => p?.did === did);
       const viewHandle = normalizeHandle2(own?.handle);
       const handle = viewHandle ?? loginState(signedIn.state, did);
       const now = clock.now();
+      signal.throwIfAborted();
       await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text2(own?.displayName, 640), last_login: now });
       await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now + SESSION_SECONDS });
     } catch {
@@ -33429,7 +33452,7 @@ var authRoutes = [
 function registerAuth(platform) {
   for (const [method, pattern, fn, opts] of authRoutes) platform.route(method, pattern, fn, opts);
 }
-async function authedGet(session, nsid, params = {}) {
+async function authedGet(session, nsid, params = {}, { signal } = {}) {
   if (!AUTHED_CALLS.has(nsid)) throw new Error("not an allowed authenticated call");
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -33440,21 +33463,39 @@ async function authedGet(session, nsid, params = {}) {
     method: "GET",
     headers: { accept: "application/json", "atproto-proxy": APPVIEW_SERVICE },
     redirect: "error",
-    signal: AbortSignal.timeout(TIMEOUT_MS)
+    signal: signal ? AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), signal]) : AbortSignal.timeout(TIMEOUT_MS)
   });
   if (!res.ok) throw new Error(`PDS answered ${res.status}`);
   const body = await res.text();
   if (body.length > MAX_ANSWER_BYTES2) throw new Error("answer too large");
   return JSON.parse(body);
 }
-function atprotoOAuth() {
+function guardedFetch() {
+  return createSafeFetch({
+    ssrfProtection: true,
+    allowImplicitRedirect: true,
+    timeout: OAUTH_FETCH_TIMEOUT_MS,
+    responseMaxSize: MAX_ANSWER_BYTES2
+  });
+}
+function boundFetch(fetch, bound) {
+  return (input, init) => {
+    const extra = bound();
+    if (!extra) return fetch(input, init);
+    const own = init?.signal ?? (input instanceof Request ? input.signal : void 0);
+    return fetch(input, { ...init, signal: own ? AbortSignal.any([own, extra]) : extra });
+  };
+}
+function atprotoOAuth({ fetch = guardedFetch() } = {}) {
   return {
-    client({ metadata, key, stateStore: states, sessionStore: sessions }) {
+    client({ metadata, key, stateStore: states, sessionStore: sessions, signal }) {
+      let bound = signal;
       const client = new NodeOAuthClient({
         clientMetadata: metadata,
         keyset: [key],
         stateStore: states,
         sessionStore: sessions,
+        fetch: boundFetch(fetch, () => bound),
         // One login is one request; nothing refreshes a token.
         requestLock: requestLocalLock
       });
@@ -33468,8 +33509,11 @@ function atprotoOAuth() {
             did: session.did,
             state,
             session: {
-              get: (nsid, p) => authedGet(session, nsid, p),
-              signOut: () => session.signOut()
+              get: (nsid, p, opts) => authedGet(session, nsid, p, opts),
+              signOut: () => {
+                bound = AbortSignal.timeout(SIGN_OUT_MS);
+                return session.signOut();
+              }
             }
           };
         }
