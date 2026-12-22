@@ -6,7 +6,7 @@ const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome
 // text (a library's message can carry handles, DIDs and URLs). Anything else
 // is logged as "internal".
 export const REASONS = new Set([
-  "scope_refused", // the authorization server or the PDS refused the rpc: scope
+  "scope_refused", // the authorization server refused the scope
   "login_denied", // the player, or the server, said no at Bluesky
   "par_failed", // the pushed authorization request failed
   "token_failed", // the code exchange failed
@@ -18,8 +18,7 @@ export const REASONS = new Set([
   "deadline", // the callback ran past its deadline
   "appview_failed", // a public AppView read failed
   "appview_malformed", // an AppView answer wasn't the expected shape
-  "profiles_failed", // the authenticated getProfiles read failed
-  "profiles_unauthenticated", // getProfiles answered without the viewer's own state
+  "relationships_failed", // a public getRelationships read (blocks) failed
   "store_failed", // a table or bucket write failed
   "revoke_failed", // signing the token out failed (best effort)
   "internal",

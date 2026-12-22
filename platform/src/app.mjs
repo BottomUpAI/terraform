@@ -17,7 +17,8 @@
 //
 // The platform's own calls are registered at the end of createPlatform
 // (auth.mjs: the OAuth documents, login, callback, /v1/me and logout;
-// bsky.mjs: GET /v1/bsky/moots and /v1/bsky/posts; ai.mjs: POST /v1/ai/run,
+// bsky.mjs: GET /v1/bsky/moots and /v1/bsky/posts, POST
+// /v1/bsky/moots/:ref/hide, DELETE /v1/bsky/moots/hidden; ai.mjs: POST /v1/ai/run,
 // GET /v1/ai/jobs/:id, GET /v1/ai/budget and the "ai" worker; media.mjs:
 // GET /v1/media/:id; store.mjs: GET /v1/store, GET, PUT and DELETE
 // /v1/store/:key; erase.mjs: DELETE /v1/me). Later tasks add calls with .route(method, pattern, fn, { auth, mutating })

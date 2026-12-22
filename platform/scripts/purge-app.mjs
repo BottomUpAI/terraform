@@ -7,7 +7,8 @@
 //
 // It deletes, for <name> only:
 //   - every player partition, app#<name>/player#<did> (store, account, moots,
-//     posts, jobs, gens, motifs, media items, session pointers, day meters)
+//     hidden moots, posts, jobs, gens, motifs, media items, session pointers,
+//     day meters)
 //   - every session whose app is <name> (session#<sha256(cookie)> / session)
 //   - the OAuth client's in-flight items (oauth#state#* / app#<name>,
 //     oauth#session#<name>#*)

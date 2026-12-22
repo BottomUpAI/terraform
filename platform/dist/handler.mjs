@@ -20135,9 +20135,12 @@ var APPVIEW_CALLS = /* @__PURE__ */ new Set([
   "app.bsky.graph.getFollows",
   "app.bsky.graph.getFollowers",
   "app.bsky.actor.getProfiles",
-  "app.bsky.feed.getAuthorFeed"
+  "app.bsky.feed.getAuthorFeed",
+  "app.bsky.graph.getRelationships"
 ]);
 var MOOTS_SK = "bsky#moots";
+var HIDDEN_PREFIX = "hidden#";
+var MAX_HIDDEN = 2e3;
 var POSTS_SK = "bsky#posts";
 var MAX_MOOTS = 50;
 var MAX_POSTS = 50;
@@ -20145,6 +20148,8 @@ var CACHE_SECONDS2 = 24 * 3600;
 var PAGE = 100;
 var MAX_PAGES = 20;
 var POST_PAGES = 3;
+var RELATIONSHIPS_PER_CALL = 30;
+var RELATIONSHIP_CALLS_AT_ONCE = 4;
 var APPVIEW_TIMEOUT_MS = 5e3;
 var MAX_ANSWER_BYTES = 4 * 1024 * 1024;
 var AVATAR_PREFIX = "https://cdn.bsky.app/";
@@ -20173,7 +20178,7 @@ var malformed = (what) => Object.assign(new Error(`${what} answer malformed`), {
 var failed = (err) => err?.reason ? err : Object.assign(new Error("AppView failed"), { reason: "appview_failed", cause: err });
 var isObject3 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 async function allPages(bsky, nsid, key, actor) {
-  const dids = [];
+  const items = [];
   let cursor;
   for (let i = 0; i < MAX_PAGES; i++) {
     let r;
@@ -20185,32 +20190,78 @@ async function allPages(bsky, nsid, key, actor) {
     if (!isObject3(r) || !Array.isArray(r[key])) throw malformed(nsid);
     for (const it of r[key]) {
       if (!isObject3(it) || typeof it.did !== "string") throw malformed(nsid);
-      dids.push(it.did);
+      items.push(it);
     }
     if (r.cursor != null && typeof r.cursor !== "string") throw malformed(nsid);
     cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
-    if (!cursor || r[key].length === 0) return { dids, truncated: false };
+    if (!cursor || r[key].length === 0) return { items, truncated: false };
   }
-  return { dids, truncated: true };
+  return { items, truncated: true };
 }
 async function candidateMoots(bsky, did) {
   const follows = await allPages(bsky, "app.bsky.graph.getFollows", "follows", did);
   const followers = await allPages(bsky, "app.bsky.graph.getFollowers", "followers", did);
-  const back = new Set(followers.dids);
+  const back = new Set(followers.items.map((it) => it.did));
   const seen = /* @__PURE__ */ new Set();
   const ids = [];
-  for (const d of follows.dids) {
+  const profiles = [];
+  for (const p of follows.items) {
+    const d = p.did;
     if (d === did || seen.has(d) || !back.has(d)) continue;
     seen.add(d);
     ids.push(d);
+    profiles.push(p);
   }
-  return { ids, truncated: follows.truncated || followers.truncated };
+  return { ids, truncated: follows.truncated || followers.truncated, profiles };
+}
+var BLOCK_FIELDS = ["blocking", "blockedBy", "blockingByList", "blockedByList"];
+var relFailed = (err) => err?.reason ? err : Object.assign(new Error("getRelationships failed"), { reason: "relationships_failed", cause: err });
+async function blockedMoots(bsky, did, candidates, { signal } = {}) {
+  const batches = [];
+  for (let i = 0; i < candidates.length; i += RELATIONSHIPS_PER_CALL) batches.push(candidates.slice(i, i + RELATIONSHIPS_PER_CALL));
+  const out = [];
+  for (let i = 0; i < batches.length; i += RELATIONSHIP_CALLS_AT_ONCE) {
+    signal?.throwIfAborted();
+    const round = batches.slice(i, i + RELATIONSHIP_CALLS_AT_ONCE);
+    let answers;
+    try {
+      answers = await Promise.all(round.map((others) => bsky.get("app.bsky.graph.getRelationships", { actor: did, others })));
+    } catch (err) {
+      throw relFailed(err);
+    }
+    for (const [j, r] of answers.entries()) out.push(...checkRelationships(r, did, round[j]));
+  }
+  return out;
+}
+function checkRelationships(r, did, asked) {
+  const bad = () => malformed("getRelationships");
+  if (!isObject3(r) || r.actor !== did || !Array.isArray(r.relationships)) throw bad();
+  const want = new Set(asked);
+  const got = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const it of r.relationships) {
+    if (!isObject3(it)) throw bad();
+    if (it.notFound === true) {
+      if (it.$type !== void 0 && it.$type !== "app.bsky.graph.defs#notFoundActor") throw bad();
+      if (typeof it.actor !== "string" || !want.has(it.actor)) throw bad();
+      got.add(it.actor);
+      out.push(it.actor);
+      continue;
+    }
+    if (it.$type !== void 0 && it.$type !== "app.bsky.graph.defs#relationship") throw bad();
+    if (typeof it.did !== "string" || !want.has(it.did)) throw bad();
+    for (const f of BLOCK_FIELDS) if (it[f] !== void 0 && typeof it[f] !== "string") throw bad();
+    got.add(it.did);
+    if (BLOCK_FIELDS.some((f) => it[f] !== void 0)) out.push(it.did);
+  }
+  for (const d of want) if (!got.has(d)) throw bad();
+  return out;
 }
 var mootRef = (refSecret2, app, did) => createHmac("sha256", refSecret2).update(`${app}|${did}`).digest("base64url").slice(0, 16);
 var text = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
-function buildMootList({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret2, app) {
+function buildMootList({ candidates, profiles, blockedDids = [], hiddenDids = [] }, refSecret2, app) {
   if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
-  const excluded = /* @__PURE__ */ new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
+  const excluded = /* @__PURE__ */ new Set([...blockedDids, ...hiddenDids]);
   const byDid = /* @__PURE__ */ new Map();
   for (const p of Array.isArray(profiles) ? profiles : []) {
     if (p && typeof p.did === "string" && !byDid.has(p.did)) byDid.set(p.did, p);
@@ -20224,7 +20275,6 @@ function buildMootList({ candidates, profiles, mutedDids = [], blockedByDids = [
     seen.add(did);
     const p = byDid.get(did);
     if (!p || typeof p.handle !== "string" || p.handle === "" || p.handle === "handle.invalid") continue;
-    if (p.viewer?.muted || p.viewer?.blockedBy || p.viewer?.blocking) continue;
     if (Array.isArray(p.labels) && p.labels.some((l) => HIDDEN_LABELS.has(l?.val))) continue;
     out.push({
       ref: mootRef(refSecret2, app, did),
@@ -20236,21 +20286,14 @@ function buildMootList({ candidates, profiles, mutedDids = [], blockedByDids = [
   }
   return out;
 }
-function keptMoots({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret2, app) {
+function keptMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSecret2, app) {
   if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
-  const excluded = /* @__PURE__ */ new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
-  const byDid = /* @__PURE__ */ new Map();
-  for (const p of Array.isArray(profiles) ? profiles : []) {
-    if (p && typeof p.did === "string" && !byDid.has(p.did)) byDid.set(p.did, p);
-  }
-  const order = Array.isArray(candidates) ? candidates : [...byDid.keys()];
+  const excluded = /* @__PURE__ */ new Set([...blockedDids, ...hiddenDids]);
   const out = [];
   const seen = /* @__PURE__ */ new Set();
-  for (const did of order) {
+  for (const did of Array.isArray(candidates) ? candidates : []) {
     if (typeof did !== "string" || !DID_RE.test(did) || seen.has(did) || excluded.has(did)) continue;
     seen.add(did);
-    const v = byDid.get(did)?.viewer;
-    if (v?.muted || v?.blockedBy || v?.blocking) continue;
     out.push({ ref: mootRef(refSecret2, app, did), did });
   }
   return out;
@@ -20265,12 +20308,9 @@ async function refSecret(ssm, param) {
   refSecrets.set(ssm, value);
   return value;
 }
-function excludedMoots({ candidates, profiles, mutedDids = [], blockedByDids = [], blockingDids = [] }, refSecret2, app) {
+function excludedMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSecret2, app) {
   if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
-  const excluded = /* @__PURE__ */ new Set([...mutedDids, ...blockedByDids, ...blockingDids]);
-  for (const p of Array.isArray(profiles) ? profiles : []) {
-    if (p && typeof p.did === "string" && (p.viewer?.muted || p.viewer?.blockedBy || p.viewer?.blocking)) excluded.add(p.did);
-  }
+  const excluded = /* @__PURE__ */ new Set([...blockedDids, ...hiddenDids]);
   const out = [];
   const seen = /* @__PURE__ */ new Set();
   for (const did of Array.isArray(candidates) ? candidates : []) {
@@ -20313,14 +20353,20 @@ async function dropWhere(db, s3, app, did, bucket, dropRef, dropMotif) {
     await db.delete(pk, it.sk);
   }
 }
-async function refreshMoots(deps, { app, did, candidates, truncated = false, profiles, mutedDids, blockedByDids, blockingDids }) {
+async function hiddenRefs(db, pk) {
+  return new Set((await db.query(pk, { skPrefix: HIDDEN_PREFIX })).map((it) => it.sk.slice(HIDDEN_PREFIX.length)));
+}
+async function refreshMoots(deps, { app, did, candidates, truncated = false, profiles, blockedDids }) {
   const { db, s3, ssm, clock, env } = deps;
   const secret = await refSecret(ssm, env.REF_SECRET_PARAM);
-  const lists = { candidates, profiles, mutedDids, blockedByDids, blockingDids };
+  const pk = playerPk(app, did);
+  const hidden = await hiddenRefs(db, pk);
+  const hiddenDids = (Array.isArray(candidates) ? candidates : []).filter((d) => typeof d === "string" && hidden.has(mootRef(secret, app, d)));
+  const lists = { candidates, profiles, blockedDids, hiddenDids };
   const moots = buildMootList(lists, secret, app);
   if (truncated) await dropOnly(db, s3, app, did, excludedMoots(lists, secret, app), env.BUCKET);
   else await dropStale(db, s3, app, did, keptMoots(lists, secret, app), env.BUCKET);
-  await db.put({ pk: playerPk(app, did), sk: MOOTS_SK, moots, expires_at: clock.now() + CACHE_SECONDS2 });
+  await db.put({ pk, sk: MOOTS_SK, moots, expires_at: clock.now() + CACHE_SECONDS2 });
   return moots.length;
 }
 async function resolveRef(db, pk, ref) {
@@ -20398,16 +20444,53 @@ async function getPosts(req, deps) {
   }
   return { status: 200, body: posts.slice(0, limit).map(({ text: t }) => ({ text: t })) };
 }
+var unavailable = () => ({ ...failure(503, "platform unavailable"), reason: "store_failed" });
+async function hideMoot(req, deps) {
+  if (!uses(req, "bsky.moots")) return failure(403, "forbidden");
+  const ref = req.params?.ref;
+  if (typeof ref !== "string" || !REF_RE.test(ref)) return failure(404, "unknown ref");
+  const { db, s3, clock, env } = deps;
+  const pk = req.player.pk;
+  const sk = `${HIDDEN_PREFIX}${ref}`;
+  try {
+    const item = await db.get(pk, MOOTS_SK);
+    if (!Array.isArray(item?.moots)) return { status: 401, body: { relogin: true } };
+    const moot = item.moots.find((m) => m.ref === ref);
+    let hidden = await db.get(pk, sk);
+    if (!hidden) {
+      if (!moot) return failure(404, "unknown ref");
+      if ((await db.query(pk, { skPrefix: HIDDEN_PREFIX })).length >= MAX_HIDDEN) return failure(409, "too many hidden");
+      hidden = { pk, sk, motif: `motif#${sha16(moot.did)}`, hidden_at: clock.now() };
+      await db.put(hidden);
+    }
+    if (moot) await db.put({ ...item, moots: item.moots.filter((m) => m.ref !== ref) });
+    await dropWhere(db, s3, req.app, req.player.did, env.BUCKET, (r) => r === ref, (m) => m === hidden.motif);
+  } catch {
+    return unavailable();
+  }
+  return { status: 204 };
+}
+async function unhideAll(req, deps) {
+  if (!uses(req, "bsky.moots")) return failure(403, "forbidden");
+  try {
+    for (const it of await deps.db.query(req.player.pk, { skPrefix: HIDDEN_PREFIX })) await deps.db.delete(req.player.pk, it.sk);
+  } catch {
+    return unavailable();
+  }
+  return { status: 204 };
+}
 function registerBsky(platform) {
   platform.route("GET", "/_platform/v1/bsky/moots", getMoots, { auth: true });
   platform.route("GET", "/_platform/v1/bsky/posts", getPosts, { auth: true });
+  platform.route("POST", "/_platform/v1/bsky/moots/:ref/hide", hideMoot, { auth: true });
+  platform.route("DELETE", "/_platform/v1/bsky/moots/hidden", unhideAll, { auth: true });
 }
 
 // src/log.mjs
 var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason"];
 var REASONS = /* @__PURE__ */ new Set([
   "scope_refused",
-  // the authorization server or the PDS refused the rpc: scope
+  // the authorization server refused the scope
   "login_denied",
   // the player, or the server, said no at Bluesky
   "par_failed",
@@ -20430,10 +20513,8 @@ var REASONS = /* @__PURE__ */ new Set([
   // a public AppView read failed
   "appview_malformed",
   // an AppView answer wasn't the expected shape
-  "profiles_failed",
-  // the authenticated getProfiles read failed
-  "profiles_unauthenticated",
-  // getProfiles answered without the viewer's own state
+  "relationships_failed",
+  // a public getRelationships read (blocks) failed
   "store_failed",
   // a table or bucket write failed
   "revoke_failed",
@@ -34264,15 +34345,11 @@ function registerStore(platform) {
 }
 
 // src/auth.mjs
-var APPVIEW_SERVICE = "did:web:api.bsky.app#bsky_appview";
-var SCOPE = "atproto rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview";
+var SCOPE = "atproto";
 var SESSION_SECONDS = 7 * 86400;
 var ACCOUNT_SK = "account";
 var LOGIN_COOKIE = "__Host-akmon_login";
 var LOGIN_COOKIE_SECONDS = 600;
-var AUTHED_CALLS = /* @__PURE__ */ new Set(["app.bsky.actor.getProfiles"]);
-var PROFILES_PER_CALL = 25;
-var PROFILE_CALLS_AT_ONCE = 4;
 var TIMEOUT_MS = 5e3;
 var AUTHORIZE_TIMEOUT_MS = 1e4;
 var OAUTH_FETCH_TIMEOUT_MS = 1e4;
@@ -34286,7 +34363,7 @@ var isDid2 = (v) => typeof v === "string" && DID_RE2.test(v);
 var usesAuth = (req) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes("auth");
 var uses4 = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
 var notFound = () => failure(404, "not found");
-var unavailable = () => failure(503, "platform unavailable");
+var unavailable2 = () => failure(503, "platform unavailable");
 var text2 = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
 function normalizeHandle2(raw) {
   if (typeof raw !== "string") return null;
@@ -34357,24 +34434,24 @@ function oauthClient(req, deps, key, signal) {
 }
 async function metadataRoute(req, deps) {
   if (!usesAuth(req)) return notFound();
-  if (!deps.env?.DOMAIN) return unavailable();
+  if (!deps.env?.DOMAIN) return unavailable2();
   return { status: 200, body: clientMetadata(req.app, deps.env.DOMAIN, req.manifest.title) };
 }
 async function jwksRoute(req, deps) {
   if (!usesAuth(req)) return notFound();
-  if (!deps.env?.KEYS_PREFIX) return unavailable();
+  if (!deps.env?.KEYS_PREFIX) return unavailable2();
   let key;
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return because(unavailable(), "key_failed");
+    return because(unavailable2(), "key_failed");
   }
   const { kty, crv, x, y, kid, alg } = key.publicJwk;
   return { status: 200, body: { keys: [{ kty, crv, x, y, kid, alg, use: "sig" }] } };
 }
 async function loginRoute(req, deps) {
   if (!usesAuth(req)) return notFound();
-  if (!ready(deps) || !deps.handles) return unavailable();
+  if (!ready(deps) || !deps.handles) return unavailable2();
   const handle = normalizeHandle2(req.query?.handle);
   if (!handle) return failure(400, "couldn't find that handle");
   let did = null;
@@ -34389,7 +34466,7 @@ async function loginRoute(req, deps) {
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return because(unavailable(), "key_failed");
+    return because(unavailable2(), "key_failed");
   }
   const nonce = randomBytes4(32).toString("base64url");
   let url;
@@ -34402,35 +34479,6 @@ async function loginRoute(req, deps) {
   return { status: 302, headers: { location: url }, cookies: [loginCookie(nonce, LOGIN_COOKIE_SECONDS)] };
 }
 var isObject7 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-function checkViewer(p) {
-  if (!isObject7(p) || typeof p.did !== "string") throw tagged(null, "appview_malformed");
-  const v = p.viewer;
-  if (!isObject7(v) || typeof v.muted !== "boolean" || typeof v.blockedBy !== "boolean") throw tagged(null, "profiles_unauthenticated");
-  if (v.blocking !== void 0 && typeof v.blocking !== "string") throw tagged(null, "appview_malformed");
-  if (v.mutedByList !== void 0 && !isObject7(v.mutedByList)) throw tagged(null, "appview_malformed");
-  if (v.blockingByList !== void 0 && !isObject7(v.blockingByList)) throw tagged(null, "appview_malformed");
-}
-async function viewerProfiles(session, dids, signal) {
-  const batches = [];
-  for (let i = 0; i < dids.length; i += PROFILES_PER_CALL) batches.push(dids.slice(i, i + PROFILES_PER_CALL));
-  const out = [];
-  for (let i = 0; i < batches.length; i += PROFILE_CALLS_AT_ONCE) {
-    signal.throwIfAborted();
-    let answers;
-    try {
-      answers = await Promise.all(batches.slice(i, i + PROFILE_CALLS_AT_ONCE).map((actors) => session.get("app.bsky.actor.getProfiles", { actors }, { signal })));
-    } catch (err) {
-      throw tagged(err, signal.aborted ? "deadline" : "profiles_failed");
-    }
-    for (const r of answers) {
-      if (!Array.isArray(r?.profiles)) throw tagged(null, "appview_malformed");
-      for (const p of r.profiles) checkViewer(p);
-      out.push(...r.profiles);
-    }
-  }
-  return out;
-}
-var viewerDids = (profiles, ...flags) => profiles.filter((p) => typeof p?.did === "string" && flags.some((f) => p.viewer?.[f])).map((p) => p.did);
 function appState(state) {
   try {
     const s = JSON.parse(state);
@@ -34461,7 +34509,7 @@ async function callbackRoute(req, deps) {
 }
 async function callbackAnswer(req, deps) {
   if (!usesAuth(req)) return notFound();
-  if (!ready(deps)) return unavailable();
+  if (!ready(deps)) return unavailable2();
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(new Error("callback deadline")), CALLBACK_DEADLINE_MS);
   try {
@@ -34477,16 +34525,16 @@ async function callbackSteps(req, deps, signal) {
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
   } catch {
-    return because(unavailable(), "key_failed");
+    return because(unavailable2(), "key_failed");
   }
-  if (signal.aborted) return because(unavailable(), "deadline");
+  if (signal.aborted) return because(unavailable2(), "deadline");
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(req.query ?? {})) if (typeof v === "string") params.set(k, v);
   let signedIn;
   try {
     signedIn = await oauthClient(req, deps, key, signal).callback(params);
   } catch (err) {
-    if (signal.aborted) return because(unavailable(), "deadline");
+    if (signal.aborted) return because(unavailable2(), "deadline");
     return because(failure(400, "login failed"), callbackReason(err));
   }
   const { did, session } = signedIn;
@@ -34498,18 +34546,15 @@ async function callbackSteps(req, deps, signal) {
       signal.throwIfAborted();
       if (uses4(req, "bsky.moots")) {
         const found = await candidateMoots(bsky, did);
-        const profiles = await viewerProfiles(session, found.ids, signal);
+        const blockedDids = await blockedMoots(bsky, did, found.ids, { signal });
         signal.throwIfAborted();
         await refreshMoots(deps, {
           app: req.app,
           did,
           candidates: found.ids,
           truncated: found.truncated,
-          profiles,
-          // The player's own view of each candidate: muted directly or by a list, blocking directly or by a list.
-          mutedDids: viewerDids(profiles, "muted", "mutedByList"),
-          blockedByDids: viewerDids(profiles, "blockedBy"),
-          blockingDids: viewerDids(profiles, "blocking", "blockingByList")
+          profiles: found.profiles,
+          blockedDids
         }).catch((err) => {
           throw tagged(err, "store_failed");
         });
@@ -34532,7 +34577,7 @@ async function callbackSteps(req, deps, signal) {
         throw tagged(err, "store_failed");
       }
     } catch (err) {
-      return because(unavailable(), signal.aborted ? "deadline" : REASONS.has(err?.reason) ? err.reason : "internal");
+      return because(unavailable2(), signal.aborted ? "deadline" : REASONS.has(err?.reason) ? err.reason : "internal");
     }
     return { status: 302, headers: { location: "/" }, cookies: [sessionCookie(cookie, SESSION_SECONDS)] };
   } finally {
@@ -34556,7 +34601,7 @@ async function meRoute(req, deps) {
     account = await deps.db.get(req.player.pk, ACCOUNT_SK);
     version = await dataVersion(deps, req.player.pk, req.manifest);
   } catch {
-    return because(unavailable(), "store_failed");
+    return because(unavailable2(), "store_failed");
   }
   return {
     status: 200,
@@ -34591,29 +34636,6 @@ var authRoutes = [
 ];
 function registerAuth(platform) {
   for (const [method, pattern, fn, opts] of authRoutes) platform.route(method, pattern, fn, opts);
-}
-async function authedGet(session, nsid, params = {}, { signal } = {}) {
-  if (!AUTHED_CALLS.has(nsid)) throw new Error("not an allowed authenticated call");
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v === void 0 || v === null) continue;
-    for (const one of Array.isArray(v) ? v : [v]) qs.append(k, String(one));
-  }
-  const res = await session.fetchHandler(`/xrpc/${nsid}?${qs}`, {
-    method: "GET",
-    headers: { accept: "application/json", "atproto-proxy": APPVIEW_SERVICE },
-    redirect: "error",
-    signal: signal ? AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), signal]) : AbortSignal.timeout(TIMEOUT_MS)
-  });
-  if (res.status === 401 || res.status === 403) throw tagged(null, "scope_refused");
-  if (!res.ok) throw tagged(null, "profiles_failed");
-  const body = await res.text();
-  if (body.length > MAX_ANSWER_BYTES3) throw tagged(null, "profiles_failed");
-  try {
-    return JSON.parse(body);
-  } catch {
-    throw tagged(null, "appview_malformed");
-  }
 }
 function guardedFetch() {
   return createSafeFetch({
@@ -34654,7 +34676,6 @@ function atprotoOAuth({ fetch = guardedFetch() } = {}) {
             did: session.did,
             state,
             session: {
-              get: (nsid, p, opts) => authedGet(session, nsid, p, opts),
               signOut: () => {
                 bound = AbortSignal.timeout(SIGN_OUT_MS);
                 return session.signOut();

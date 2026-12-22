@@ -1,5 +1,5 @@
 // Login: the per-app confidential client's documents, the signing key, the
-// DID allowlist, the pre-login cookie, the one-time mutes and blocks, the
+// DID allowlist, the pre-login cookie, the one-time public block read, the
 // session cookie, the reason codes, /me and logout. OAuth, handle resolution and Bluesky are fakes; nothing here touches
 // the network.
 import { test } from "node:test";
@@ -27,8 +27,8 @@ function logLines(t) {
   t.mock.method(console, "log", (line) => lines.push(JSON.parse(line)));
   return lines;
 }
-// The viewer's own state, as an authenticated getProfiles always gives it.
-const seen = (over = {}) => ({ muted: false, blockedBy: false, ...over });
+const BLOCK = "at://did:plc:listownerxxxxxxxxxxxxxxxx/app.bsky.graph.block/x";
+const LIST = "at://did:plc:listownerxxxxxxxxxxxxxxxx/app.bsky.graph.list/1";
 
 function fakeDid(n) {
   let s = "";
@@ -49,29 +49,49 @@ function fakeHandles(map = HANDLES) {
   return h;
 }
 
-// The public AppView: the player's follows and followers, and profiles.
-function fakeAppView({ follows = [], followers = [], profiles = [] } = {}) {
+// A follows or followers item: a profile view, as the public AppView gives it.
+const view = (did) => ({ did, handle: `${did.slice(8)}.test`, displayName: `Moot ${did.slice(-4)}` });
+
+// The public AppView: the player's follows and followers (DIDs), profiles, and
+// getRelationships. `rels` maps a candidate's DID to its relationship's
+// fields ({ blocking: BLOCK }), or to "notFound"; anyone else has none.
+// Records every call.
+function fakeAppView({ follows = [], followers = [], profiles = [], rels = {} } = {}) {
   const page = (all, params, key) => {
     const start = Number(params.cursor ?? 0);
-    const slice = all.slice(start, start + Number(params.limit)).map((did) => ({ did }));
+    const slice = all.slice(start, start + Number(params.limit)).map(view);
     const next = start + Number(params.limit) < all.length ? String(start + Number(params.limit)) : undefined;
     return { [key]: slice, ...(next ? { cursor: next } : {}) };
   };
-  return {
+  const v = {
+    calls: [],
     async get(nsid, params) {
+      v.calls.push({ nsid, params });
       if (nsid === "app.bsky.graph.getFollows") return page(follows, params, "follows");
       if (nsid === "app.bsky.graph.getFollowers") return page(followers, params, "followers");
       if (nsid === "app.bsky.actor.getProfiles") return { profiles: profiles.filter((p) => params.actors.includes(p.did)) };
+      if (nsid === "app.bsky.graph.getRelationships") {
+        return {
+          actor: params.actor,
+          relationships: params.others.map((d) =>
+            rels[d] === "notFound"
+              ? { $type: "app.bsky.graph.defs#notFoundActor", actor: d, notFound: true }
+              : { $type: "app.bsky.graph.defs#relationship", did: d, ...(rels[d] ?? {}) },
+          ),
+        };
+      }
       throw new Error(`unexpected ${nsid}`);
     },
   };
+  return v;
 }
 
 // The OAuth client factory, standing in for NodeOAuthClient: authorize writes
 // state through the state store, callback reads and deletes it and writes the
 // oauth session through the session store, and signOut deletes it. `did` is
-// who signs in at Bluesky. `profiles` answer the authenticated getProfiles, as given.
-function fakeOAuth({ did = DID_A, profiles = [] } = {}) {
+// who signs in at Bluesky. The session has no reads; `get` is a trap that
+// records any authenticated read the platform tries.
+function fakeOAuth({ did = DID_A } = {}) {
   const o = {
     did,
     signOuts: 0,
@@ -100,8 +120,7 @@ function fakeOAuth({ did = DID_A, profiles = [] } = {}) {
             session: {
               async get(nsid, p) {
                 o.authCalls.push({ nsid, params: p });
-                if (nsid === "app.bsky.actor.getProfiles") return { profiles: profiles.filter((x) => p.actors.includes(x.did)) };
-                throw new Error(`unexpected ${nsid}`);
+                throw new Error(`no authenticated read: ${nsid}`);
               },
               async signOut() {
                 o.signOuts++;
@@ -192,9 +211,9 @@ test("client metadata names the app and its redirect", async (t) => {
   assert.deepEqual(m.grant_types, ["authorization_code"]);
   assert.deepEqual(m.response_types, ["code"]);
   assert.equal(m.scope, SCOPE);
-  // Identity and the authenticated getProfiles only: mutes come from its viewer state.
-  assert.equal(SCOPE, "atproto rpc:app.bsky.actor.getProfiles?aud=did:web:api.bsky.app%23bsky_appview");
-  assert.ok(!SCOPE.includes("getMutes"));
+  // Identity only: no data permission at all.
+  assert.equal(SCOPE, "atproto");
+  assert.equal(m.scope, "atproto");
   // The same document the OAuth client is built from.
   assert.deepEqual(m, clientMetadata(APP, DOMAIN, "Night Shift"));
 });
@@ -379,104 +398,147 @@ test("cookie is __Host- HttpOnly Secure Lax with no Domain", async (t) => {
 test("token is signed out after callback", async (t) => {
   quietly(t);
   const follows = [1, 2, 3, 4].map(fakeDid);
-  const profiles = [1, 2, 3, 4].map((n) => ({ did: fakeDid(n), handle: `moot-${n}.test`, displayName: `Moot ${n}`, viewer: seen(n === 4 ? { blockedBy: true } : n === 2 ? { muted: true } : {}) }));
-  const oauth = fakeOAuth({ profiles });
-  const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
+  const rels = { [fakeDid(4)]: { blockedBy: BLOCK }, [fakeDid(2)]: { blocking: BLOCK } };
+  const oauth = fakeOAuth();
+  const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows, rels }) });
   const cb = await loginAndCallback(p);
   assert.equal(cb.status, 302);
   assert.equal(oauth.signOuts, 1);
   assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null, "no oauth session item left");
   assert.equal(await p.db.get("oauth#state#state-1", `app#${APP}`), null, "no state left");
-  // Mutes and blocks were used once: the moot list leaves out the muted and the blocking.
+  // Blocks were used once: the moot list leaves out the blocked and the blocking.
   const moots = (await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots;
   assert.deepEqual(moots.map((m) => m.did), [fakeDid(1), fakeDid(3)]);
   assert.ok(!JSON.stringify(await p.db.get(playerPk(APP, DID_A), "account")).includes(fakeDid(2)));
-  // Every authenticated call was the one the scope allows.
-  assert.ok(oauth.authCalls.every((c) => c.nsid === "app.bsky.actor.getProfiles"));
+  // The token was used for nothing: no authenticated read at all.
+  assert.equal(oauth.authCalls.length, 0);
 });
 
-test("callback fetches every candidate's profile 25 at a time and takes mutes from viewer.muted", async (t) => {
+test("the moot list's names come from the follows answer, with no profile read for them", async (t) => {
   quietly(t);
-  const follows = Array.from({ length: 130 }, (_, i) => fakeDid(i + 1));
-  // Muted: the first and the last candidate, however many mutes the player has.
-  const profiles = follows.map((d, i) => ({ did: d, handle: `m-${i}.test`, viewer: seen({ muted: i === 0 || i === 129 }) }));
-  const oauth = fakeOAuth({ profiles });
-  const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
+  const follows = [1, 2].map(fakeDid);
+  const appView = fakeAppView({ follows, followers: follows });
+  const p = authPlatform({ appView });
   assert.equal((await loginAndCallback(p)).status, 302);
-  const profileCalls = oauth.authCalls.filter((c) => c.nsid === "app.bsky.actor.getProfiles");
-  assert.equal(profileCalls.length, 6);
-  assert.ok(profileCalls.every((c) => c.params.actors.length <= 25));
-  assert.deepEqual(profileCalls.flatMap((c) => c.params.actors), follows);
-  assert.equal(oauth.authCalls.length, 6, "no other authenticated call (no getMutes)");
+  const moots = (await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots;
+  assert.deepEqual(moots.map((m) => m.handle), follows.map((d) => view(d).handle));
+  assert.deepEqual(moots.map((m) => m.display_name), follows.map((d) => view(d).displayName));
+  // The only getProfiles is the player's own.
+  assert.deepEqual(appView.calls.filter((c) => c.nsid === "app.bsky.actor.getProfiles").map((c) => c.params.actors), [[DID_A]]);
+});
+
+test("callback asks getRelationships about every candidate, 30 a call", async (t) => {
+  quietly(t);
+  const follows = Array.from({ length: 65 }, (_, i) => fakeDid(i + 1));
+  // Blocked: the first and the last candidate, past any one call.
+  const rels = { [fakeDid(1)]: { blocking: BLOCK }, [fakeDid(65)]: { blockedByList: LIST } };
+  const appView = fakeAppView({ follows, followers: follows, rels });
+  const oauth = fakeOAuth();
+  const p = authPlatform({ oauth, appView: appView });
+  assert.equal((await loginAndCallback(p)).status, 302);
+  const calls = appView.calls.filter((c) => c.nsid === "app.bsky.graph.getRelationships");
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((c) => c.params.others.length), [30, 30, 5]);
+  assert.ok(calls.every((c) => c.params.actor === DID_A));
+  assert.deepEqual(calls.flatMap((c) => c.params.others), follows, "every candidate asked, once");
+  assert.equal(oauth.authCalls.length, 0);
   const moots = (await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots;
   assert.equal(moots.length, 50);
-  assert.ok(!moots.some((m) => m.did === fakeDid(1)), "a moot muted in viewer.muted is left out");
+  assert.ok(!moots.some((m) => m.did === fakeDid(1)), "a moot the player blocks is left out");
+  // No candidates, no call.
+  const none = fakeAppView();
+  assert.equal((await loginAndCallback(authPlatform({ appView: none }))).status, 302);
+  assert.ok(!none.calls.some((c) => c.nsid === "app.bsky.graph.getRelationships"));
 });
 
 test("a failed Bluesky read at callback is 503 with no session", async (t) => {
-  quietly(t);
-  for (const breakIt of [
-    (p) => (p.deps.bsky.get = async () => { throw new Error("appview down"); }),
-    (p) => delete p.ssm.params[ENV.REF_SECRET_PARAM],
-    (p) => (p.oauth.failAuth = true),
+  for (const [name, breakIt, reason] of [
+    ["AppView down", (p) => (p.deps.bsky.get = async () => { throw new Error("appview down"); }), "appview_failed"],
+    ["ref secret", (p) => delete p.ssm.params[ENV.REF_SECRET_PARAM], "store_failed"],
+    [
+      "getRelationships down",
+      (p) => {
+        const real = p.deps.bsky.get;
+        p.deps.bsky.get = async (n, params) => {
+          if (n === "app.bsky.graph.getRelationships") throw new Error("appview 500");
+          return real(n, params);
+        };
+      },
+      "relationships_failed",
+    ],
   ]) {
+    const lines = logLines(t);
     const follows = [fakeDid(1)];
-    const oauth = fakeOAuth({ profiles: [{ did: fakeDid(1), handle: "moot-1.test", viewer: seen() }] });
+    const oauth = fakeOAuth();
     const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
     breakIt(p);
-    if (oauth.failAuth) {
-      const client = oauth.client.bind(oauth);
-      oauth.client = (o) => {
-        const c = client(o);
-        const cb = c.callback;
-        c.callback = async (params) => {
-          const r = await cb(params);
-          r.session.get = async () => {
-            throw new Error("pds down");
-          };
-          return r;
-        };
-        return c;
-      };
-    }
     const cb = await loginAndCallback(p);
-    assert.equal(cb.status, 503);
-    assert.equal(sessionCookie(cb), null);
-    assert.equal(await p.db.get(playerPk(APP, DID_A), "account"), null);
-    assert.equal(oauth.signOuts, 1);
-    assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null);
+    assert.equal(cb.status, 503, name);
+    assert.equal(sessionCookie(cb), null, name);
+    assert.equal(await p.db.get(playerPk(APP, DID_A), "account"), null, name);
+    assert.equal(oauth.signOuts, 1, name);
+    assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null, name);
+    assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, reason, name);
+    t.mock.restoreAll();
   }
 });
 
-test("a moot muted or blocked only in the player's own view is left out", async (t) => {
+test("blocks either way, directly or by a list, and not-found candidates are left out and dropped", async (t) => {
   quietly(t);
-  const follows = [1, 2, 3, 4, 5].map(fakeDid);
-  const list = { uri: "at://did:plc:listownerxxxxxxxxxxxxxxxx/app.bsky.graph.list/1", name: "a list" };
-  const viewers = [{}, { muted: true }, { mutedByList: list }, { blockingByList: list }, {}].map(seen);
-  const profiles = follows.map((d, i) => ({ did: d, handle: `moot-${i + 1}.test`, viewer: viewers[i] }));
-  const oauth = fakeOAuth({ profiles });
-  const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
+  const follows = [1, 2, 3, 4, 5, 6, 7].map(fakeDid);
+  const rels = {
+    [fakeDid(2)]: { blocking: BLOCK },
+    [fakeDid(3)]: { blockedBy: BLOCK },
+    [fakeDid(4)]: { blockingByList: LIST },
+    [fakeDid(5)]: { blockedByList: LIST },
+    [fakeDid(6)]: "notFound",
+    // Following and followed-by say nothing about blocks.
+    [fakeDid(7)]: { following: "at://x/app.bsky.graph.follow/1", followedBy: "at://y/app.bsky.graph.follow/2" },
+  };
+  const p = authPlatform({ appView: fakeAppView({ follows, followers: follows, rels }) });
+  const pk = playerPk(APP, DID_A);
+  const sha16 = (d) => createHash("sha256").update(d).digest("hex").slice(0, 16);
+  for (const n of [1, 2, 3, 4, 5, 6, 7]) await p.db.put({ pk, sk: `motif#${sha16(fakeDid(n))}`, motifs: "x" });
   assert.equal((await loginAndCallback(p)).status, 302);
-  const moots = (await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots;
-  assert.deepEqual(moots.map((m) => m.did), [fakeDid(1), fakeDid(5)]);
+  const moots = (await p.db.get(pk, MOOTS_SK)).moots;
+  assert.deepEqual(moots.map((m) => m.did), [fakeDid(1), fakeDid(7)]);
+  const left = [];
+  for (const n of [1, 2, 3, 4, 5, 6, 7]) if (await p.db.get(pk, `motif#${sha16(fakeDid(n))}`)) left.push(n);
+  assert.deepEqual(left, [1, 7]);
+  // Never stored.
+  assert.ok(!JSON.stringify(await p.db.query(pk)).includes("app.bsky.graph.block"));
 });
 
-test("a profile without the viewer's state is 503 with no session", async (t) => {
+test("a malformed getRelationships answer is 503: nothing dropped, no session", async (t) => {
   const follows = [1, 2].map(fakeDid);
+  const ok = (others) => others.map((d) => ({ $type: "app.bsky.graph.defs#relationship", did: d }));
   const cases = {
-    "no viewer": { did: fakeDid(2), handle: "moot-2.test" },
-    "viewer without muted": { did: fakeDid(2), handle: "moot-2.test", viewer: { blockedBy: false } },
-    "viewer without blockedBy": { did: fakeDid(2), handle: "moot-2.test", viewer: { muted: false } },
-    "muted not a boolean": { did: fakeDid(2), handle: "moot-2.test", viewer: { muted: "no", blockedBy: false } },
-    "blocking not a string": { did: fakeDid(2), handle: "moot-2.test", viewer: seen({ blocking: true }) },
-    "mutedByList not an object": { did: fakeDid(2), handle: "moot-2.test", viewer: seen({ mutedByList: "x" }) },
+    "not an object": () => "nope",
+    "null": () => null,
+    "relationships not an array": () => ({ actor: DID_A, relationships: {} }),
+    "relationships missing": () => ({ actor: DID_A }),
+    "another actor": (others) => ({ actor: DID_B, relationships: ok(others) }),
+    "actor missing": (others) => ({ relationships: ok(others) }),
+    "an item that is neither shape": (others) => ({ actor: DID_A, relationships: [...ok(others).slice(1), { handle: "x.test" }] }),
+    "a null item": (others) => ({ actor: DID_A, relationships: [...ok(others), null] }),
+    "an odd $type": (others) => ({ actor: DID_A, relationships: ok(others).map((r) => ({ ...r, $type: "app.bsky.actor.defs#profileView" })) }),
+    "blocking not a string": (others) => ({ actor: DID_A, relationships: ok(others).map((r) => ({ ...r, blocking: true })) }),
+    "blockedBy not a string": (others) => ({ actor: DID_A, relationships: ok(others).map((r) => ({ ...r, blockedBy: null })) }),
+    "blockingByList not a string": (others) => ({ actor: DID_A, relationships: ok(others).map((r) => ({ ...r, blockingByList: { uri: LIST } })) }),
+    "blockedByList not a string": (others) => ({ actor: DID_A, relationships: ok(others).map((r) => ({ ...r, blockedByList: 1 })) }),
+    "a DID not asked": (others) => ({ actor: DID_A, relationships: [...ok(others), { did: fakeDid(9) }] }),
+    "an asked DID missing": (others) => ({ actor: DID_A, relationships: ok(others).slice(1) }),
+    "a notFound DID not asked": (others) => ({ actor: DID_A, relationships: [...ok(others), { actor: fakeDid(9), notFound: true }] }),
+    "the player not found": (others) => ({ actor: DID_A, relationships: [...ok(others), { $type: "app.bsky.graph.defs#notFoundActor", actor: DID_A, notFound: true }] }),
+    "the player not found instead": () => ({ actor: DID_A, relationships: [{ actor: DID_A, notFound: true }] }),
   };
-  for (const [name, odd] of Object.entries(cases)) {
+  for (const [name, answer] of Object.entries(cases)) {
     const lines = logLines(t);
-    // One profile as an authenticated read gives it, one that looks unauthenticated.
-    const profiles = [{ did: fakeDid(1), handle: "moot-1.test", viewer: seen() }, odd];
-    const oauth = fakeOAuth({ profiles });
-    const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
+    const appView = fakeAppView({ follows, followers: follows });
+    const real = appView.get;
+    appView.get = async (n, params) => (n === "app.bsky.graph.getRelationships" ? answer(params.others) : real(n, params));
+    const oauth = fakeOAuth();
+    const p = authPlatform({ oauth, appView });
     // Something from an earlier login, which must not be dropped.
     await p.db.put({ pk: playerPk(APP, DID_A), sk: "motif#0000000000000000", motifs: "x" });
     const writes = recordWrites(p.db);
@@ -489,22 +551,20 @@ test("a profile without the viewer's state is 503 with no session", async (t) =>
     assert.ok(await p.db.get(playerPk(APP, DID_A), "motif#0000000000000000"), `${name}: nothing dropped`);
     assert.equal(oauth.signOuts, 1, name);
     assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null, name);
-    const want = name.startsWith("blocking") || name.startsWith("mutedByList") ? "appview_malformed" : "profiles_unauthenticated";
-    assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, want, name);
+    assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, "appview_malformed", name);
     t.mock.restoreAll();
   }
 });
 
 test("a malformed AppView list at callback is 503: nothing dropped, no session", async (t) => {
   const follows = [1, 2].map(fakeDid);
-  const profiles = follows.map((d, i) => ({ did: d, handle: `moot-${i + 1}.test`, viewer: seen() }));
   for (const nsid of ["app.bsky.graph.getFollows", "app.bsky.graph.getFollowers"]) {
     const lines = logLines(t);
     const appView = fakeAppView({ follows, followers: follows });
     const real = appView.get;
     // A 200 whose body has no list.
     appView.get = async (n, params) => (n === nsid ? { cursor: "" } : real(n, params));
-    const p = authPlatform({ oauth: fakeOAuth({ profiles }), appView });
+    const p = authPlatform({ appView });
     await p.db.put({ pk: playerPk(APP, DID_A), sk: "motif#0000000000000000", motifs: "x" });
     const cb = await loginAndCallback(p);
     assert.equal(cb.status, 503, nsid);
@@ -520,19 +580,22 @@ test("a login whose lists are cut keeps absent moots' creatures", async (t) => {
   quietly(t);
   // 2,001 follows and followers: page 20 still has a cursor, so the lists are cut.
   const many = Array.from({ length: 2001 }, (_, i) => fakeDid(i + 1));
-  const window = many.slice(0, 2000);
-  // 1 is muted (in the window); 2001 is past the window.
-  const profiles = window.map((d, i) => ({ did: d, handle: `m-${i}.test`, viewer: seen({ muted: i === 0 }) }));
-  const p = authPlatform({ oauth: fakeOAuth({ profiles }), appView: fakeAppView({ follows: many, followers: many }) });
+  // 1 is blocked (in the window); 2001 is past the window.
+  const appView = fakeAppView({ follows: many, followers: many, rels: { [fakeDid(1)]: { blocking: BLOCK } } });
+  const p = authPlatform({ appView });
   const pk = playerPk(APP, DID_A);
   const sha16 = (d) => createHash("sha256").update(d).digest("hex").slice(0, 16);
-  await p.db.put({ pk, sk: `motif#${sha16(fakeDid(1))}`, motifs: "muted one" });
+  await p.db.put({ pk, sk: `motif#${sha16(fakeDid(1))}`, motifs: "blocked one" });
   await p.db.put({ pk, sk: `motif#${sha16(fakeDid(2001))}`, motifs: "past the window" });
   await p.db.put({ pk, sk: `motif#${sha16(fakeDid(2))}`, motifs: "still here" });
   assert.equal((await loginAndCallback(p)).status, 302);
-  assert.equal(await p.db.get(pk, `motif#${sha16(fakeDid(1))}`), null, "muted: dropped");
+  assert.equal(await p.db.get(pk, `motif#${sha16(fakeDid(1))}`), null, "blocked: dropped");
   assert.ok(await p.db.get(pk, `motif#${sha16(fakeDid(2001))}`), "absent from a cut list: kept");
   assert.ok(await p.db.get(pk, `motif#${sha16(fakeDid(2))}`), "a mutual: kept");
+  // Every one of the 2,000 candidates was asked about, 30 a call.
+  const calls = appView.calls.filter((c) => c.nsid === "app.bsky.graph.getRelationships");
+  assert.equal(calls.length, 67);
+  assert.equal(new Set(calls.flatMap((c) => c.params.others)).size, 2000);
 });
 
 // Waits on `signal` (which must be given), and says when it started waiting.
@@ -551,21 +614,11 @@ function waiter() {
 test("a callback past its deadline is 503 and writes no session", async (t) => {
   quietly(t);
   const follows = [fakeDid(1)];
-  const profiles = [{ did: fakeDid(1), handle: "moot-1.test", viewer: seen() }];
   const cases = {
-    // An authenticated read that hangs, cut off by the signal it was given.
-    "authenticated read": (p, w) => {
-      const client = p.oauth.client.bind(p.oauth);
-      p.oauth.client = (o) => {
-        const c = client(o);
-        const cb = c.callback;
-        c.callback = async (params) => {
-          const r = await cb(params);
-          r.session.get = (nsid, q, opts) => w.wait(opts?.signal);
-          return r;
-        };
-        return c;
-      };
+    // The block read that hangs, cut off by the signal it was given.
+    "getRelationships": (p, w) => {
+      const real = p.deps.bsky.get;
+      p.deps.bsky.get = (nsid, q, opts) => (nsid === "app.bsky.graph.getRelationships" ? w.wait(opts?.signal) : real(nsid, q, opts));
     },
     // An AppView read that hangs.
     "AppView read": (p, w) => {
@@ -605,7 +658,7 @@ test("a callback past its deadline is 503 and writes no session", async (t) => {
   };
   for (const [name, breakIt] of Object.entries(cases)) {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const oauth = fakeOAuth({ profiles });
+    const oauth = fakeOAuth();
     const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
     const started = await login(p.platform);
     assert.equal(started.status, 302);
@@ -682,12 +735,12 @@ test("login sets a short-lived __Host- pre-login cookie with a fresh nonce", asy
 async function refusedForBrowser(t, cookies) {
   const lines = logLines(t);
   const follows = [fakeDid(1)];
-  const oauth = fakeOAuth({ profiles: [{ did: fakeDid(1), handle: "moot-1.test", viewer: seen() }] });
+  const oauth = fakeOAuth();
   const p = authPlatform({ oauth, appView: fakeAppView({ follows, followers: follows }) });
   let profileReads = 0;
   const real = p.deps.bsky.get;
   p.deps.bsky.get = async (n, params) => {
-    if (n === "app.bsky.actor.getProfiles") profileReads++;
+    profileReads++;
     return real(n, params);
   };
   const r = await login(p.platform);
@@ -704,7 +757,7 @@ async function refusedForBrowser(t, cookies) {
   assert.equal(await p.db.get(playerPk(APP, DID_A), MOOTS_SK), null);
   assert.deepEqual(await p.db.query(playerPk(APP, DID_A)), [], "no session pointer");
   assert.equal(oauth.authCalls.length, 0, "no authenticated read");
-  assert.equal(profileReads, 0, "no profile read");
+  assert.equal(profileReads, 0, "no AppView read");
   assert.equal(oauth.signOuts, 1, "the token is still signed out");
   assert.equal(await p.db.get(`oauth#session#${APP}#${DID_A}`, "oauth"), null);
   assert.equal(lines.find((l) => l.call === "GET /_platform/v1/auth/callback")?.reason, "state_mismatch");
