@@ -7,6 +7,7 @@
 //
 // ssm.getParameter(name) -> string and s3.getObject(bucket, key) -> Buffer are
 // the small adapters handler.mjs builds over the AWS SDK; both throw on failure.
+import { parseAudience } from "./audience.mjs";
 import { MAX_MANIFEST_BYTES, validateManifest } from "./manifest.mjs";
 
 // The public, fixed ceilings (the same as apps_ceilings in apps.tf). Config can
@@ -58,7 +59,11 @@ function checkConfig(c) {
     if (a.caps !== undefined && (!isObject(a.caps) || !Object.values(a.caps).every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0))) {
       return null;
     }
-    apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...(a.caps ?? {}) } };
+    // An audience that doesn't parse refuses the whole config (503), never a silent "no audience":
+    // a block list that was typed wrong must not be ignored.
+    const audience = a.audience === undefined ? undefined : parseAudience(a.audience);
+    if (audience === null) return null;
+    apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...(a.caps ?? {}) }, ...(audience ? { audience } : {}) };
   }
   return { platform_enabled: c.platform_enabled, apps };
 }
@@ -86,6 +91,8 @@ export function appSettings(config, name) {
   return {
     enabled: a ? a.enabled === true : true,
     allowlist: new Set(a?.allowlist_dids ?? []),
+    // The audience Nathan's config names, if any (audience.mjs adds the stored people to the allowlist).
+    audience: a?.audience ?? null,
     caps: {
       app_month_usd: capOf(a?.caps, "ai_usd_per_app_month", CEILINGS.app_month_usd),
       player_day_usd: capOf(a?.caps, "ai_usd_per_player_day", CEILINGS.player_day_usd),

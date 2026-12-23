@@ -1,6 +1,6 @@
 // One JSON line per event, with only these fields. Nothing a player wrote, no
 // prompts, posts, handles or IPs, ever reaches the logs.
-const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason"];
+const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "members", "added", "removed"];
 
 // Why something failed: a code from this fixed table, never an error's own
 // text (a library's message can carry handles, DIDs and URLs). Anything else
@@ -24,6 +24,10 @@ export const REASONS = new Set([
   "revoke_failed", // signing the token out failed (best effort)
   "avatar_unavailable", // a reference "avatar" job had no avatar the edit call takes (none, a GIF, or a failed read); it drew from the prompt alone
   "refused", // OpenAI refused a job's request on its content (a fixed error code); the job failed
+  "audience_failed", // the audience refresh couldn't read every source; the last good list stays
+  "audience_shrunk", // a source or the list shrank too far at once; the last good list stays
+  "audience_growth", // a source added more people at once than allowed, or there was no list to compare with; held
+  "audience_too_big", // the audience would pass its fixed size limit; held
   "internal",
 ]);
 
