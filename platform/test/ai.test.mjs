@@ -659,6 +659,55 @@ test("budget refusals, the budget call, and a failed invoke", async (t) => {
   assert.equal(await p.spent(), 0);
 });
 
+test("a player who runs out and an app that runs out are both refused cleanly, and only they are", async (t) => {
+  quietly(t);
+  const p = await aiPlatform();
+  const day = "2027-01-15";
+  const month = "2027-01";
+  const creature = { recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } };
+  // The player's day is spent to the $1 cap: 429 "over budget", no lock, no job, no call, no event.
+  await p.db.put({ pk: p.pk, sk: `meter#day#${day}`, spent_micro: 1_000_000, images: 3, texts: 0, expires_at: p.clock.now() + DAY });
+  const r = await p.run(creature);
+  assert.equal(r.status, 429);
+  assert.deepEqual(body(r), { error: "over budget" });
+  assert.equal(await p.db.get(p.pk, LOCK_SK), null);
+  assert.deepEqual(await p.db.query(p.pk, { skPrefix: "job#" }), []);
+  assert.equal(p.lambda.events.length, 0);
+  assert.equal(p.openai.calls.length, 0);
+  assert.deepEqual(body(await p.get("/_platform/v1/ai/budget")), { images: 0, texts: 0 });
+  // Another player of the same app is not affected.
+  const b = await signIn(p.db, p.clock, { cookie: "cookie-b", did: DID_B, handle: "player-b.test" });
+  await p.db.put({ pk: playerPk(APP, DID_B), sk: MOOTS_SK, moots: [MOOT], expires_at: p.clock.now() + DAY });
+  assert.equal((await p.run(creature, b)).status, 202);
+  await p.drain();
+  p.clock.advance(61);
+  // The app's month is spent to its cap ($10 in this config): every player of the app is refused,
+  // an app that still has room is not.
+  await p.db.put({ pk: `meter#month#${month}`, sk: `app#${APP}`, spent_micro: 10_000_000, expires_at: p.clock.now() + 40 * DAY });
+  await p.db.put({ pk: `meter#month#${month}`, sk: "all", spent_micro: 10_000_000, expires_at: p.clock.now() + 40 * DAY });
+  const c = await signIn(p.db, p.clock, { cookie: "cookie-c", did: DID_B, handle: "player-b.test" });
+  await p.db.delete(p.pk, `meter#day#${day}`);
+  for (const cookies of [p.cookies, c]) {
+    const out = await p.run({ recipe: "sign" }, cookies);
+    assert.equal(out.status, 429);
+    assert.deepEqual(body(out), { error: "over budget" });
+  }
+  assert.deepEqual(body(await p.get("/_platform/v1/ai/budget")), { images: 0, texts: 0 });
+  const other = await signIn(p.db, p.clock, { cookie: "cookie-other", app: OTHER_APP });
+  const runOther = (b) => p.platform.handle(request({ method: "POST", path: "/_platform/v1/ai/run", headers: { ...SAME_SITE, origin: SAME_SITE.origin.replace(APP, OTHER_APP), "x-akmon-app": OTHER_APP }, cookies: other, body: JSON.stringify(b) }));
+  const res = await runOther({ recipe: "sign" });
+  assert.equal(res.status, 202);
+  // A tripped meter (an actual cost over its reserve) refuses everything with 503 "AI is off".
+  await p.drain();
+  await p.db.put({ ...TRIPPED_KEY, trips: 1 });
+  p.clock.advance(61);
+  await p.db.delete(`meter#month#${month}`, `app#${APP}`);
+  await p.db.delete(`meter#month#${month}`, "all");
+  const tr = await p.run({ recipe: "sign" });
+  assert.equal(tr.status, 503);
+  assert.deepEqual(body(tr), { error: "AI is off" });
+});
+
 test("a stuck job reads as failed once its lock time is over", async (t) => {
   quietly(t);
   const p = await aiPlatform();
