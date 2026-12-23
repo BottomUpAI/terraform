@@ -21,12 +21,12 @@ Do this **after** the pull request is merged and its apply has finished (the App
    ```
 
    (`ceilings` is added by Terraform and must not be in the secret.)
-2. Edit the one number, but only for an app that is already there (a wrong name must not create a new entry), and check every app fits the ceilings (this prints no player data). **A bad secret breaks Plan for all of Terraform, the hourly apply included, until it is fixed**, so check before step 3:
+2. Edit the one number, but only for an app that is already there (a wrong name must not create a new entry), and check every app fits the ceilings (this prints no player data; it is the same rules as `apps.tf`, but `terraform plan` in step 4 is the real check, and the app-name rule here is only approximate). **A bad secret breaks Plan for all of Terraform, the hourly apply included, until it is fixed**, so check before step 3:
 
    ```sh
    jq -e --arg a "<app>" '.apps | has($a)' "$cfg"                    # must print true
    jq --arg a "<app>" '.apps[$a].caps.ai_usd_per_app_month = 45' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
-   jq -e '[.apps[] | (.caps.ai_usd_per_app_month // 0) <= 45 and (.caps.ai_usd_per_player_day // 0) <= 5 and (.enabled|type=="boolean")] | all' "$cfg"   # must print true
+   jq -e '(.platform_enabled|type=="boolean") and ([.apps|to_entries[] | (.key|test("^[a-z0-9][a-z0-9-]*$")) and (.value.enabled|type=="boolean") and ((.value.allowlist_dids // null)|type=="array" and all(.[]; type=="string" and test("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]+)$"))) and (((.value.caps.ai_usd_per_app_month // 0)|type=="number" and .>=0 and .<=45)) and (((.value.caps.ai_usd_per_player_day // 0)|type=="number" and .>=0 and .<=5))] | all)' "$cfg"   # must print true
    ```
 3. Set **both** secrets with the same value (Dependabot's Plan fails without its copy):
 
@@ -75,13 +75,13 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<app>.build.bitterbridge.net/_p
 
 Normal (on) is `401` (no session); app off is `410`; platform off is `503`. Check one other app that has a registry entry the same way: with only one app off, it must still say `401` (an app with no registry entry answers 404). Print the body too (`curl -s -w '\n%{http_code}\n' ...`): `closed` means the switch, `platform unavailable` means the config could not be read, which is not the switch.
 
-For the AI key, signed in on the app's page, open the browser console and start a recipe the player has **not** run before (a finished one is reused for free and says 200):
+For the AI key, signed in on the app's page, open the browser console and start a recipe the player has **not** run before and that is **not** `shared` (a finished one is reused for free and says 200; a shared recipe answers 200 for a finished creature and 202 for one being made, **before** the key is checked, so it cannot show the switch). Use a text recipe or a non-shared image recipe:
 
 ```js
 fetch('/_platform/v1/ai/run', {method:'POST', headers:{'content-type':'application/json','x-platform':'1'}, body: JSON.stringify({recipe:'<recipe>' /* , ref:'<moot ref>' only for a recipe whose input is "moot"; params only if it has choices, each one of them */})}).then(async r => r.status + ' ' + await r.text())
 ```
 
-Off: `503`. On: `202` (a job started) and the job finishes. Without the `x-platform: 1` header a state-changing call is a 403 whatever the switch says. Do not use `ref` or `params` outside the recipe's own choices (that is a 400, not the switch).
+Off: `503 {"error":"AI is off"}`. On: `202` (a job started) and the job finishes. Without the `x-platform: 1` header a state-changing call is a 403 whatever the switch says. Do not use `ref` or `params` outside the recipe's own choices (that is a 400, not the switch).
 
 **Limits to know:** the switches stop new calls. A job already queued or running is not stopped by a kill of the app or platform (the worker checks the key, not the flags); it finishes, and its cost was already reserved. Nothing here deletes data: that is `purge-app.mjs` (README, after killing the app).
 

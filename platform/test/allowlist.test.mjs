@@ -172,7 +172,7 @@ test("only the first at:// entry counts as the handle", async () => {
 });
 
 test("reserved TLDs, local did:web hosts and oversize answers are refused", async () => {
-  for (const h of ["alice.local", "alice.invalid", "alice.onion", "alice.localhost"]) {
+  for (const h of ["alice.local", "alice.invalid", "alice.onion", "alice.localhost", "alice.example", "alice.test"]) {
     const r = await run([h], { handles: {}, docs: {} });
     assert.equal(r.code, 1, h);
     assert.match(r.out, /reserved top-level domain/);
@@ -187,4 +187,18 @@ test("reserved TLDs, local did:web hosts and oversize answers are refused", asyn
   const r = await run(["alice.example.com"], big);
   assert.equal(r.code, 1);
   assert.match(r.out, /answer too large/);
+});
+
+test("a streamed answer over 256 KiB is cut off, not buffered", async () => {
+  let cancelled = false, sent = 0;
+  const big = { ok: true, status: 200, body: { getReader: () => ({
+    async read() { sent += 64 * 1024; return sent > 1024 * 1024 ? { done: true } : { done: false, value: new Uint8Array(64 * 1024) }; },
+    async cancel() { cancelled = true; },
+  }) } };
+  const f = async (url) => (String(url).includes("resolveHandle") ? jsonRes({ did: D1 }) : big);
+  const r = await buildAllowlist(["alice.example.com"], { fetch: f });
+  assert.equal(r.ok, false);
+  assert.match(r.results[0].status, /answer too large/);
+  assert.equal(cancelled, true);
+  assert.ok(sent <= 320 * 1024, "stopped reading near the cap");
 });
