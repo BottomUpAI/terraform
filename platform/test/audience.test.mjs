@@ -477,3 +477,21 @@ test("the scheduled event refreshes; a function URL event can't", async () => {
   assert.equal(seen.length, 1);
   assert.equal(seen[0][0], "handle");
 });
+
+test("previewAudience: counts only, the block list taken off", async () => {
+  const { previewAudience } = await import("../src/audience.mjs");
+  const g = graph({ lists: { [LIST(1)]: range(0, 10), [OWN_LIST(1)]: [d(2), d(3), d(50)] } });
+  const r = await previewAudience(g, parseAudience({ lists: [LIST(1)], block_lists: [OWN_LIST(1)], owner_did: OWNER }), { sleep: noSleep });
+  assert.deepEqual(r, { per_source: [{ kind: "list", count: 10 }], union: 10, denied: 3, admitted: 8 });
+});
+
+test("an app's manifest can't carry an audience, or anything else outside its fields", async () => {
+  const { validateManifest } = await import("../src/manifest.mjs");
+  const { NIGHT_SHIFT_MANIFEST } = await import("./fakes.mjs");
+  const m = JSON.parse(NIGHT_SHIFT_MANIFEST.toString());
+  assert.equal(validateManifest(m, 100).ok, true);
+  for (const key of ["audience", "allowlist_dids", "allowlist"]) {
+    assert.equal(validateManifest({ ...m, [key]: { lists: [LIST(1)] } }, 100).ok, false, key);
+  }
+  assert.equal(validateManifest({ ...m, caps: { audience: 1 } }, 100).ok, false);
+});
