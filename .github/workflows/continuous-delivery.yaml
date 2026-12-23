@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Assume IAM Role
-        uses: bitterbridge/github-actions/assume-iam-role@v0.0.55
+        uses: bitterbridge/github-actions/assume-iam-role@v0.0.56
         with:
           role-to-assume: ${{ vars.IAM_ROLE_TO_ASSUME }}
 

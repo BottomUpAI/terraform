@@ -20,10 +20,10 @@ jobs:
 
       - name: Read Terraform Version
         id: read-terraform-version
-        uses: bitterbridge/github-actions/read-terraform-version@v0.0.55
+        uses: bitterbridge/github-actions/read-terraform-version@v0.0.56
 
       - name: Setup Terraform
-        uses: bitterbridge/github-actions/setup-terraform@v0.0.55
+        uses: bitterbridge/github-actions/setup-terraform@v0.0.56
         with:
           terraform-version: ${{ steps.read-terraform-version.outputs.terraform-version }}
 
@@ -63,10 +63,10 @@ jobs:
 
       - name: Read Terraform Version
         id: read-terraform-version
-        uses: bitterbridge/github-actions/read-terraform-version@v0.0.55
+        uses: bitterbridge/github-actions/read-terraform-version@v0.0.56
 
       - name: Setup Terraform
-        uses: bitterbridge/github-actions/setup-terraform@v0.0.55
+        uses: bitterbridge/github-actions/setup-terraform@v0.0.56
         with:
           terraform-version: ${{ steps.read-terraform-version.outputs.terraform-version }}
 
