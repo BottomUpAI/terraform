@@ -117,17 +117,20 @@ export const NOT_INVITED_MESSAGE =
 const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 /**
- * 403 "not invited". A browser that navigated here (Accept: text/html) gets a small
- * kind page, anything else the JSON error with the same message for the app's own page to show.
+ * 403 "not invited": a small kind page, or, for a caller that asks for JSON, the JSON error with
+ * the same message for the app's own page to show.
  */
 export function notInvited(req) {
+  // Login and the callback are page navigations, and CloudFront forwards no Accept header, so a browser looks the same as a
+  // fetch. The page is the default; a caller that explicitly asks for JSON (and not HTML) gets JSON.
   const accept = String(req.headers?.accept ?? "");
-  if (/\btext\/html\b/i.test(accept)) {
-    const title = escapeHtml(text(req.manifest?.title, 80) || "This game");
-    const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font:18px/1.5 system-ui,sans-serif;max-width:32rem;margin:12vh auto;padding:0 1.25rem;color:#222;background:#fafaf7}h1{font-size:1.4rem}a{color:#245}</style></head><body><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></body></html>`;
-    return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };
+  if (/\bapplication\/json\b/i.test(accept) && !/\btext\/html\b/i.test(accept)) {
+    return { status: 403, body: { error: "not invited", message: NOT_INVITED_MESSAGE } };
   }
-  return { status: 403, body: { error: "not invited", message: NOT_INVITED_MESSAGE } };
+  const title = escapeHtml(text(req.manifest?.title, 80) || "This game");
+  // No inline style: the platform's CSP is default-src 'none', so the browser's own styling it is.
+  const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></main></body></html>`;
+  return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };
 }
 const unavailable = () => failure(503, "platform unavailable");
 const text = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
