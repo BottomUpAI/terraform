@@ -82,6 +82,8 @@ Use the `apps` project's own key. Until the parameter exists, the platform can't
 
 Every switch below takes effect within a minute: the platform caches the config and the registry for 60 seconds per warm Lambda.
 
+The attended steps to raise a cap, add players to an allowlist (`scripts/allowlist.mjs`) and test each switch are in [`ATTENDED.md`](ATTENDED.md).
+
 **Kill one app.** Set `"enabled": false` for the app in `APPS_CONFIG` and apply. Every `/_platform` call for it answers 410, and the page shows "closed". Its data stays until it expires or is purged.
 
 **Kill AI everywhere.** Delete the OpenAI key, or set it to `unset`:
@@ -114,3 +116,5 @@ aws dynamodb get-item --region us-east-1 --table-name apps-platform \
 aws dynamodb delete-item --region us-east-1 --table-name apps-platform \
   --key '{"pk": {"S": "meter#tripped"}, "sk": {"S": "all"}}'
 ```
+
+**Who may play (audiences).** An app can admit people from public Bluesky lists, starter packs and mutuals, kept in the table and refreshed hourly, with a block list that always wins: `AUDIENCE.md` (design, guards, the attended steps to apply, check and undo).

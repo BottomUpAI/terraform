@@ -1,6 +1,8 @@
-// The app platform's Lambda entry point. Two kinds of event arrive:
+// The app platform's Lambda entry point. Three kinds of event arrive:
 //   - function URL requests (payload 2.0) from CloudFront at /_platform/*
 //     -> platform.handle
+//   - { audience_refresh: {app?, accept?, expect_count?, accept_unblock?} } events: the hourly schedule, or a person
+//     (audience.mjs); never reachable from the function URL
 //   - { worker: "<name>", ... } events the platform invokes itself with
 //     (AI jobs) -> platform.work
 // A function URL event always has requestContext.http and is never treated
@@ -110,7 +112,17 @@ export function createHandler(makePlatform) {
   return async function handler(event) {
     platform ??= makePlatform();
     if (event?.requestContext?.http) return toUrlResult(await platform.handle(fromUrlEvent(event)));
-    if (typeof event?.worker === "string") await platform.work(event);
+    if (typeof event?.worker === "string") return void (await platform.work(event));
+    // EventBridge's schedule (apps.tf) or an attended invoke; never from the function URL.
+    if (event && typeof event.audience_refresh === "object" && event.audience_refresh !== null && !Array.isArray(event.audience_refresh)) {
+      const { app, accept, expect_count: expectCount, accept_unblock: unblock } = event.audience_refresh;
+      return platform.audiences({
+        ...(typeof app === "string" ? { app } : {}),
+        accept: accept === true,
+        ...(Number.isSafeInteger(expectCount) ? { expectCount } : {}),
+        unblock: unblock === true,
+      });
+    }
   };
 }
 

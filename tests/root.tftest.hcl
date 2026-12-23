@@ -801,7 +801,7 @@ run "apps_platform" {
 
   assert {
     condition = (
-      aws_lambda_function.apps_platform.reserved_concurrent_executions == 10 &&
+      aws_lambda_function.apps_platform.reserved_concurrent_executions == 25 &&
       aws_cloudwatch_log_group.apps_platform.retention_in_days == 30 &&
       aws_cloudwatch_log_group.apps_platform.name == "/aws/lambda/apps-platform"
     )
@@ -841,7 +841,7 @@ run "apps_platform" {
 
   assert {
     condition = (
-      local.apps_ceilings == { month_usd = 50, app_month_usd = 20, player_day_usd = 5, images_per_player_day = 20, texts_per_player_day = 40 } &&
+      local.apps_ceilings == { month_usd = 50, app_month_usd = 45, player_day_usd = 5, images_per_player_day = 20, texts_per_player_day = 40 } &&
       aws_ssm_parameter.apps_config.type == "SecureString" &&
       aws_ssm_parameter.apps_origin_secret.type == "SecureString" &&
       aws_ssm_parameter.apps_ref_secret.type == "SecureString" &&
@@ -912,6 +912,25 @@ run "apps_config_over_ceiling" {
   expect_failures = [var.apps_config]
 }
 
+run "apps_config_app_month_over_ceiling" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = ["did:plc:abcdefghijklmnopqrstuvwx"]
+          caps           = { ai_usd_per_app_month = 45.01, ai_usd_per_player_day = 5 }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
 run "apps_config_bad_did" {
   command = plan
 
@@ -943,7 +962,7 @@ run "apps_config_valid" {
         night-shift = {
           enabled        = true
           allowlist_dids = ["did:plc:abcdefghijklmnopqrstuvwx", "did:web:example.com"]
-          caps           = { ai_usd_per_app_month = 20, ai_usd_per_player_day = 5 }
+          caps           = { ai_usd_per_app_month = 45, ai_usd_per_player_day = 5 }
         }
         box-breathing = {
           enabled        = false
@@ -956,6 +975,273 @@ run "apps_config_valid" {
   assert {
     condition     = jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).apps["night-shift"].caps.ai_usd_per_player_day == 5
     error_message = "a valid config reaches SSM as written"
+  }
+}
+
+# An app's audience: Nathan's config only. Valid shapes pass; the rest fail the plan, not the Lambda.
+run "apps_config_audience_valid" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = ["did:plc:abcdefghijklmnopqrstuvwx"]
+          audience = {
+            lists         = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc"]
+            starter_packs = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.starterpack/3kdef"]
+            mutuals_of    = ["did:plc:abcdefghijklmnopqrstuvwx"]
+            block_lists   = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kblock"]
+            owner_did     = "did:plc:abcdefghijklmnopqrstuvwx"
+            deny_dids     = ["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"]
+            max_add       = 25
+          }
+        }
+      }
+    })
+  }
+
+  assert {
+    condition     = jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).apps["night-shift"].audience.max_add == 25
+    error_message = "an audience reaches SSM as written"
+  }
+}
+
+run "apps_config_audience_block_list_not_owners" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience = {
+            lists       = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc"]
+            block_lists = ["at://did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.graph.list/3kblock"]
+            owner_did   = "did:plc:abcdefghijklmnopqrstuvwx"
+          }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_block_list_without_owner" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience = {
+            lists       = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc"]
+            block_lists = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kblock"]
+          }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_unknown_key" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { lists = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc"], everyone = true }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_pack_in_lists" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { lists = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.starterpack/3kdef"] }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_empty" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = {} } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_max_add_too_big" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { mutuals_of = ["did:plc:abcdefghijklmnopqrstuvwx"], max_add = 501 }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_duplicate_and_map_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { lists = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc", "at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc"] }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_map_instead_of_list" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { deny_dids = { a = "did:plc:abcdefghijklmnopqrstuvwx" } }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_did_web_port" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { deny_dids = ["did:web:example.com%3A8443"] }
+        }
+      }
+    })
+  }
+
+  assert {
+    condition     = length(jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).apps["night-shift"].audience.deny_dids) == 1
+    error_message = "a did:web with a port is a valid DID in an audience"
+  }
+}
+
+run "apps_config_at_the_4000_byte_limit" {
+  command = plan
+
+  variables {
+    # About 3,300 bytes of DIDs plus the ceilings: under the limit.
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = [for i in range(80) : "did:plc:${substr("abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz", i % 8, 24)}"]
+        }
+      }
+    })
+  }
+
+  assert {
+    condition     = length(jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).apps["night-shift"].allowlist_dids) == 80
+    error_message = "a config under 4000 bytes is accepted"
+  }
+}
+
+run "apps_config_over_4000_bytes" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = [for i in range(110) : "did:plc:${substr("abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz", i % 8, 24)}"]
+        }
+      }
+    })
+  }
+
+  expect_failures = [aws_ssm_parameter.apps_config]
+}
+
+run "apps_audience_refresh_schedule" {
+  command = plan
+
+  assert {
+    condition = (
+      aws_cloudwatch_event_rule.apps_audience.schedule_expression == "rate(1 hour)" &&
+      jsondecode(aws_cloudwatch_event_target.apps_audience.input) == { audience_refresh = {} } &&
+      aws_lambda_permission.apps_audience_events.principal == "events.amazonaws.com" &&
+      aws_cloudwatch_metric_alarm.apps_audience_held.threshold == 1 &&
+      aws_cloudwatch_metric_alarm.apps_audience_failed.datapoints_to_alarm == 3 &&
+      length(aws_cloudwatch_metric_alarm.apps_audience_held.alarm_actions) == 0 &&
+      # The Lambda's log lines are text, so the filters are quoted terms (a JSON pattern would never match).
+      aws_cloudwatch_log_metric_filter.apps_audience_held.pattern == "\"audience_held\"" &&
+      aws_cloudwatch_log_metric_filter.apps_audience_failed.pattern == "\"audience_failed\"" &&
+      aws_cloudwatch_log_metric_filter.apps_audience_ok.pattern == "\"audience_ok\"" &&
+      aws_cloudwatch_metric_alarm.apps_audience_stale.treat_missing_data == "breaching"
+    )
+    error_message = "the audience refresh is hourly, calls the function with only the refresh event, and its alarms exist (no topic by default)"
   }
 }
 

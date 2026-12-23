@@ -38,7 +38,7 @@ const INPUT_SLOTS = new Map([
 ]);
 const CAP_LIMITS = new Map([
   ["ai_usd_per_player_day", 5],
-  ["ai_usd_per_app_month", 20],
+  ["ai_usd_per_app_month", 45],
 ]);
 
 const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);

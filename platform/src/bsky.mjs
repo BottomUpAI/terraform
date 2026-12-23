@@ -55,6 +55,8 @@ export const APPVIEW_CALLS = new Set([
   "app.bsky.actor.getProfiles",
   "app.bsky.feed.getAuthorFeed",
   "app.bsky.graph.getRelationships",
+  "app.bsky.graph.getList",
+  "app.bsky.graph.getStarterPack",
 ]);
 export const MOOTS_SK = "bsky#moots";
 export const HIDDEN_PREFIX = "hidden#";
