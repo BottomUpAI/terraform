@@ -53,7 +53,7 @@ function setup(bytes, { clock = fixedClock(NOW) } = {}) {
   return { clock, db, s3, deps: { db, s3, clock, env: { BUCKET }, bsky: { get: async () => assert.fail("no Bluesky read expected") } } };
 }
 const put = (s, bytes) => (s.s3.objects[`${BUCKET}/${KEY}`] = bytes);
-const spec = (over = {}) => parseAudience({ audience_files: [KEY], ...over });
+const spec = (over = {}) => parseAudience({ audience_files: [KEY], ...over }, APP);
 const refresh = (s, opts = {}, sp = spec()) => refreshApp(s.deps, APP, sp, { sleep: noSleep, ...opts });
 const members = async (s) => (await s.db.get(audiencePk(APP), MEMBERS_SK))?.dids ?? null;
 const status = (s) => s.db.get(audiencePk(APP), STATUS_SK);
@@ -70,10 +70,14 @@ async function seeded(t, n = 20) {
 
 // --- The config shape ----------------------------------------------------------------
 
-test("parseAudience: audience_files must be a list of distinct audience/<name>.json keys, counted in the 12 sources", () => {
-  const ok = parseAudience({ audience_files: [KEY] });
+test("parseAudience: audience_files is exactly [audience/<this app>.json], at most one, counted in the 12 sources", () => {
+  const ok = parseAudience({ audience_files: [KEY] }, APP);
   assert.deepEqual(ok.sources, [{ kind: "file", key: KEY }]);
   const L = (k) => `at://${d(9001)}/app.bsky.graph.list/l${k}`;
+  assert.equal(parseAudience({ audience_files: [KEY] }), null, "no app given: refused");
+  assert.equal(parseAudience({ audience_files: ["audience/other-app.json"] }, APP), null, "another app's file");
+  assert.equal(parseAudience({ audience_files: [KEY, "audience/other-app.json"] }, APP), null, "two entries");
+  assert.ok(parseAudience({ lists: [`at://${d(9001)}/app.bsky.graph.list/l1`] }), "no files: no app needed");
   for (const bad of [
     { audience_files: [] }, // nothing to admit
     { audience_files: KEY }, // not a list
@@ -89,10 +93,10 @@ test("parseAudience: audience_files must be a list of distinct audience/<name>.j
     { audience_files: [7] },
     { audience_files: [KEY], lists: Array.from({ length: 12 }, (_, i) => L(i)) }, // 13 counted sources
   ]) {
-    assert.equal(parseAudience(bad), null, JSON.stringify(bad)?.slice(0, 70));
+    assert.equal(parseAudience(bad, APP), null, JSON.stringify(bad)?.slice(0, 70));
   }
   // 11 lists and 1 file make 12: fine.
-  assert.ok(parseAudience({ audience_files: [KEY], lists: Array.from({ length: 11 }, (_, i) => L(i)) }));
+  assert.ok(parseAudience({ audience_files: [KEY], lists: Array.from({ length: 11 }, (_, i) => L(i)) }, APP));
 });
 
 test("off by default: a packs-only audience reads no S3 and no file-denied item", async (t) => {
@@ -150,7 +154,7 @@ test("a file and the other sources: the union, and adding the file to a running 
   const before = parseAudience({ lists: [L] });
   assert.equal((await refreshApp(s.deps, APP, before, { sleep: noSleep })).outcome, "ok");
   // The same list plus the file: other sources, so every person the file adds is counted as added (10 new people, max_add 25).
-  const both = parseAudience({ lists: [L], audience_files: [KEY] });
+  const both = parseAudience({ lists: [L], audience_files: [KEY] }, APP);
   const r = await refreshApp(s.deps, APP, both, { sleep: noSleep });
   assert.equal(r.outcome, "ok");
   assert.deepEqual(await members(s), range(0, 30));
@@ -257,20 +261,18 @@ test("without an S3 client or bucket a named file is a failed read, not a crash"
   assert.equal((await refresh(s2)).outcome, "failed");
 });
 
-test("two files: one bad fails the refresh, every file's outcome is shown in order, and the good one's deny still applies", async (t) => {
+test("a bad file next to a good list fails the refresh, the status shows the file's outcome, and its deny still applies", async (t) => {
   silent(t);
-  const K2 = "audience/night-shift-b.json";
-  const sp = parseAudience({ audience_files: [KEY, K2] });
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const sp = parseAudience({ lists: [L], audience_files: [KEY] }, APP);
   const s = setup(file(range(0, 5)));
-  s.s3.objects[`${BUCKET}/${K2}`] = file(range(5, 8));
-  const ok = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
-  assert.equal(ok.outcome, "ok");
+  s.deps.bsky = { get: async () => ({ items: range(5, 8).map((did) => ({ subject: { did } })) }) };
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "ok");
   assert.deepEqual(await members(s), range(0, 8));
-  s.s3.objects[`${BUCKET}/${KEY}`] = file(range(0, 5), { deny: [d(2)], generated_at: iso(NOW - 10) });
-  s.s3.objects[`${BUCKET}/${K2}`] = Buffer.from("x");
+  put(s, file(range(0, 5), { deny: [d(2)], generated_at: iso(NOW - 10), expires_at: iso(NOW - 1) }));
   const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
   assert.equal(r.outcome, "failed");
-  assert.deepEqual(r.file_outcomes, ["malformed", "ok"]); // the canonical order of the keys
+  assert.deepEqual(r.file_outcomes, ["stale"]);
   assert.deepEqual(await members(s), range(0, 8));
   assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [d(2)]);
 });
@@ -422,7 +424,7 @@ test("the file's deny stops counting once the config no longer names the file, a
   assert.equal(withAudience({ allowlist: new Set() }, without, stored).allowlist.has(d(1)), true);
   // With the file named but never read, the packs' people are still let in (the file only denies).
   const s2 = setup(undefined);
-  const both = parseAudience({ lists: [L], audience_files: [KEY] });
+  const both = parseAudience({ lists: [L], audience_files: [KEY] }, APP);
   const st = await loadAudience(s2.db, s2.clock, APP, both);
   st.members.add(d(1));
   assert.equal(withAudience({ allowlist: new Set() }, both, st).allowlist.has(d(1)), true);
@@ -525,7 +527,7 @@ test("held for a shrink (file at 60% or empty): nothing is removed, the whole li
 test("removals while held never touch people who came from packs, and a failed or short read changes nothing", async (t) => {
   silent(t);
   const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
-  const sp = parseAudience({ lists: [L], audience_files: [KEY] });
+  const sp = parseAudience({ lists: [L], audience_files: [KEY] }, APP);
   const s = setup(file(range(0, 10)));
   s.deps.bsky = { get: async () => ({ items: range(50, 60).map((did) => ({ subject: { did } })) }) };
   assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "ok");

@@ -107,10 +107,11 @@ export const FILE_SET_SK = "fileset"; // who the files named at the last accepte
 
 /**
  * The audience part of an app's config, checked and normalised, or null when it
- * isn't valid. Config that names an audience that doesn't parse is refused
+ * isn't valid. `app` is the app it belongs to: audience_files, if named, is exactly ["audience/<app>.json"]
+ * (at most one entry, that app's own), and without an `app` it is refused. Config that names an audience that doesn't parse is refused
  * whole (config.mjs), so a typo can never silently turn a block list off.
  */
-export function parseAudience(raw) {
+export function parseAudience(raw, app) {
   if (!isObject(raw)) return null;
   const known = new Set(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add", "audience_files"]);
   if (!Object.keys(raw).every((k) => known.has(k))) return null;
@@ -123,7 +124,7 @@ export function parseAudience(raw) {
   const mutuals = arr("mutuals_of", isDid, MAX_SOURCES);
   const blocks = arr("block_lists", (u) => typeof u === "string" && LIST_URI_RE.test(u), MAX_SOURCES);
   const deny = arr("deny_dids", isDid, MAX_DENY);
-  const files = arr("audience_files", (k) => typeof k === "string" && FILE_KEY_RE.test(k), MAX_SOURCES);
+  const files = arr("audience_files", (k) => typeof k === "string" && FILE_KEY_RE.test(k) && k === `audience/${app}.json`, 1);
   if (!lists || !packs || !mutuals || !blocks || !deny || !files) return null;
   if (lists.length + packs.length + mutuals.length + files.length > MAX_SOURCES) return null;
   let ownerDid = null;

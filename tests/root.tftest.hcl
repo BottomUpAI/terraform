@@ -1297,15 +1297,103 @@ run "apps_config_audience_files_valid_and_iam" {
           Sid      = "AudienceFiles"
           Effect   = "Allow"
           Action   = ["s3:GetObject"]
-          Resource = "arn:aws:s3:::apps.build.bitterbridge.net/audience/*"
+          Resource = ["arn:aws:s3:::apps.build.bitterbridge.net/audience/night-shift.json"]
       }] &&
       alltrue([
         for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement :
         !contains(flatten([s.Action]), "s3:ListBucket") || s.Sid == "ListMedia"
-      ])
+      ]) &&
+      !anytrue([for r in flatten([for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement : flatten([s.Resource])]) : endswith(r, "/audience/*")])
     )
-    error_message = "with audience_files the platform role gets GetObject on audience/* only, and no new ListBucket"
+    error_message = "with audience_files the platform role gets GetObject on exactly the named object, no audience/* and no new ListBucket"
   }
+}
+
+run "apps_config_audience_files_two_apps_two_exact_keys" {
+  command = plan
+
+  override_data {
+    target = data.aws_caller_identity.current
+    values = { account_id = "123456789012" }
+  }
+
+  override_resource {
+    target          = aws_s3_bucket.apps
+    override_during = plan
+    values = {
+      arn    = "arn:aws:s3:::apps.build.bitterbridge.net"
+      bucket = "apps.build.bitterbridge.net"
+    }
+  }
+
+  override_resource {
+    target          = aws_dynamodb_table.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:dynamodb:us-east-1:123456789012:table/apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_lambda_function.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:lambda:us-east-1:123456789012:function:apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_cloudwatch_log_group.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/apps-platform"
+    }
+  }
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/night-shift.json"] } }
+        booth-six   = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/booth-six.json"] } }
+        plain-app   = { enabled = true, allowlist_dids = [] }
+      }
+    })
+  }
+
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement : s.Resource
+      if s.Sid == "AudienceFiles"
+    ] == [["arn:aws:s3:::apps.build.bitterbridge.net/audience/booth-six.json", "arn:aws:s3:::apps.build.bitterbridge.net/audience/night-shift.json"]]
+    error_message = "one exact object per app that names its file, sorted"
+  }
+}
+
+run "apps_config_audience_files_another_apps_key_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/booth-six.json"] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_two_entries_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/night-shift.json", "audience/booth-six.json"] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
 }
 
 run "apps_config_without_audience_files_has_no_audience_read" {
