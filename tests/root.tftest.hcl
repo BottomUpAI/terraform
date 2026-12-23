@@ -801,7 +801,7 @@ run "apps_platform" {
 
   assert {
     condition = (
-      aws_lambda_function.apps_platform.reserved_concurrent_executions == 10 &&
+      aws_lambda_function.apps_platform.reserved_concurrent_executions == 25 &&
       aws_cloudwatch_log_group.apps_platform.retention_in_days == 30 &&
       aws_cloudwatch_log_group.apps_platform.name == "/aws/lambda/apps-platform"
     )
