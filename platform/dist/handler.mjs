@@ -20064,7 +20064,8 @@ var MEMBERS_SK = "members";
 var DENIED_SK = "denied";
 var STATUS_SK = "status";
 var FILE_DENIED_SK = "filedenied";
-function parseAudience(raw) {
+var FILE_SET_SK = "fileset";
+function parseAudience(raw, app) {
   if (!isObject(raw)) return null;
   const known = /* @__PURE__ */ new Set(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add", "audience_files"]);
   if (!Object.keys(raw).every((k) => known.has(k))) return null;
@@ -20077,7 +20078,7 @@ function parseAudience(raw) {
   const mutuals = arr("mutuals_of", isDid2, MAX_SOURCES);
   const blocks = arr("block_lists", (u) => typeof u === "string" && LIST_URI_RE.test(u), MAX_SOURCES);
   const deny = arr("deny_dids", isDid2, MAX_DENY);
-  const files = arr("audience_files", (k) => typeof k === "string" && FILE_KEY_RE.test(k), MAX_SOURCES);
+  const files = arr("audience_files", (k) => typeof k === "string" && FILE_KEY_RE.test(k) && k === `audience/${app}.json`, 1);
   if (!lists || !packs || !mutuals || !blocks || !deny || !files) return null;
   if (lists.length + packs.length + mutuals.length + files.length > MAX_SOURCES) return null;
   let ownerDid = null;
@@ -20283,19 +20284,42 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   const removed = prev ? [...prevSet].filter((d) => !union.has(d)).length : 0;
   const perAdded = perSource.map((s) => [...s].filter((d) => !prevSet.has(d)).length);
   const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
-  if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return finish2("held", "audience_too_big", info);
+  const heldKeepingRemovals = async (reason, over) => {
+    let removedNow = 0;
+    if (files.length > 0 && prev && prevSet.size > 0) {
+      const setItem = await db.get(audiencePk(app), FILE_SET_SK);
+      const was = new Set(Array.isArray(setItem?.dids) ? setItem.dids : []);
+      const fileNow = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
+      const otherNow = new Set(spec.sources.flatMap((s, i) => s.kind === "file" ? [] : [...perSource[i]]));
+      const gone = [...was].filter((x) => prevSet.has(x) && !fileNow.has(x) && !otherNow.has(x));
+      const writerFault = was.size > 0 && (fileNow.size === 0 || was.size >= 10 && fileNow.size < Math.ceil(was.size * SHRINK_FLOOR) || gone.length > was.size * REMOVED_SHARE + REMOVED_SLACK);
+      if (!writerFault && gone.length > 0) {
+        const out = new Set(gone);
+        const kept2 = [...prevSet].filter((x) => !out.has(x));
+        await db.put({ ...prev, dids: sorted(kept2), count: kept2.length, built_at: at });
+        await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted([...was].filter((x) => !out.has(x))), count: was.size - out.size, built_at: at });
+        removedNow = gone.length;
+      }
+    }
+    return finish2("held", reason, { ...over, ...files.length > 0 ? { removed_now: removedNow } : {} });
+  };
+  if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return heldKeepingRemovals("audience_too_big", info);
   if (accept && (!Number.isSafeInteger(expectCount) || Math.abs(union.size - expectCount) > spec.max_add)) {
-    return finish2("held", "audience_growth", { ...info, accept_refused: true });
+    return heldKeepingRemovals("audience_growth", { ...info, accept_refused: true });
   }
   if (!accept) {
     if (sameSources) {
       const shrunk = counts.some((n, i) => prev.per_source[i] > 0 && (n === 0 || prev.per_source[i] >= 10 && n < Math.ceil(prev.per_source[i] * SHRINK_FLOOR)));
-      if (shrunk || prevSet.size > 0 && removed > prevSet.size * REMOVED_SHARE + REMOVED_SLACK) return finish2("held", "audience_shrunk", info);
+      if (shrunk || prevSet.size > 0 && removed > prevSet.size * REMOVED_SHARE + REMOVED_SLACK) return heldKeepingRemovals("audience_shrunk", info);
     }
-    if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return finish2("held", "audience_growth", info);
+    if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return heldKeepingRemovals("audience_growth", info);
   }
-  if (union.size === 0 && prevSet.size > 0 && !accept) return finish2("held", "audience_shrunk", info);
+  if (union.size === 0 && prevSet.size > 0 && !accept) return heldKeepingRemovals("audience_shrunk", info);
   await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, ...files.length > 0 ? { file_gen: Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) } : {} });
+  if (files.length > 0) {
+    const named = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
+    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, built_at: at });
+  }
   if (deniedHeld) return finish2(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish2("ok", void 0, info);
 }
@@ -20568,7 +20592,7 @@ function checkConfig(c) {
     if (a.caps !== void 0 && (!isObject3(a.caps) || !Object.values(a.caps).every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0))) {
       return null;
     }
-    const audience = a.audience === void 0 ? void 0 : parseAudience(a.audience);
+    const audience = a.audience === void 0 ? void 0 : parseAudience(a.audience, name);
     if (audience === null) return null;
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...a.caps ?? {} }, ...audience ? { audience } : {} };
   }
