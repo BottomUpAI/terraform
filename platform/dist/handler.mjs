@@ -20571,16 +20571,17 @@ var SHARED_SK_RE = /^shared#([a-z0-9_-]{1,32})#([0-9a-f]{16})#([0-9a-f]{16})#([a
 var CID_RE = /^[a-z0-9]{8,128}$/;
 var CDN_PATH_RE = /^\/img\/[a-z_]{1,32}\/plain\/([^/]{1,256})\/([^/@]{1,256})@[a-z]{1,8}$/;
 function avatarCid(url, did) {
-  if (typeof url !== "string") return "none";
+  if (typeof url !== "string" || url === "") return "none";
+  const unread = `u${sha162(url)}`;
   let u;
   try {
     u = new URL(url);
   } catch {
-    return "none";
+    return unread;
   }
-  if (u.protocol !== "https:" || u.hostname !== AVATAR_HOST || u.port !== "" || u.search !== "") return "none";
+  if (u.protocol !== "https:" || u.hostname !== AVATAR_HOST || u.port !== "" || u.search !== "") return unread;
   const m = CDN_PATH_RE.exec(u.pathname);
-  if (!m || m[1] !== did || !CID_RE.test(m[2])) return "none";
+  if (!m || m[1] !== did || !CID_RE.test(m[2])) return unread;
   return m[2];
 }
 var sharedSk = ({ recipe, recipeHash, did, cid }) => `shared#${recipe}#${recipeHash}#${sha162(did)}#${cid}`;
@@ -21103,14 +21104,20 @@ async function releaseLock(db, pk, id) {
   const lock = await db.get(pk, LOCK_SK);
   if (lock?.job === id) await db.delete(pk, LOCK_SK);
 }
-async function reuse(deps, pk, gen) {
+async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   const { db } = deps;
   const item = await db.get(pk, gen);
   if (!item || typeof item.job !== "string" || !MEDIA_ID_RE.test(item.job)) return null;
   const job = await db.get(pk, jobSk(item.job));
   if (!job || job.status !== "done") return null;
   const until = now(deps) + RETAIN_SECONDS;
-  if (job.media && !await refreshMedia(deps, pk, job.media, until)) return null;
+  if (shared) {
+    const media = typeof job.media === "string" ? await db.get(pk, mediaSk(job.media)) : null;
+    if (media?.shared !== shared) return null;
+    const hit = await refreshShared(deps, app, shared, until);
+    if (hit) await db.put({ ...media, stored_at: hit.stored_at ?? media.stored_at, expires_at: until });
+    else if (!await refreshMedia(deps, pk, job.media, until)) return null;
+  } else if (job.media && !await refreshMedia(deps, pk, job.media, until)) return null;
   await db.put({ ...job, expires_at: until });
   await db.put({ ...item, expires_at: until });
   return item.job;
@@ -21198,16 +21205,21 @@ async function runRecipe(req, deps) {
   }
   const ref = moot ? moot.ref : "-";
   const gen = genSk(name, recipe.template_hash, ref, params);
-  const reused = await reuse(deps, pk, gen);
-  if (reused) return { status: 200, body: { job: reused } };
   let shared = null;
   if (recipe.shared === true) {
     if (!env.IMAGE_MODEL || !env.IMAGE_QUALITY) return failure(503, "AI is off");
     shared = sharedKeyFor(name, recipe, moot, env);
+  }
+  const reused = await reuse(deps, pk, gen, { app: req.app, shared });
+  if (reused) return { status: 200, body: { job: reused } };
+  if (shared) {
     const hit = await refreshShared(deps, req.app, shared, now(deps) + RETAIN_SECONDS);
     if (hit) return { status: 200, body: { job: await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen }) } };
     const open = await db.get(sharedPk(req.app), shared);
-    if (open?.status === "pending") return sharedWait(deps, { pk, sk: shared, name, recipe, ref, params, gen });
+    if (open?.status === "pending") {
+      if ((await db.get(pk, LOCK_SK))?.job === open.job) return { status: 429, body: { job: open.job } };
+      return sharedWait(deps, { pk, sk: shared, name, recipe, ref, params, gen });
+    }
   }
   if (!await openaiKey(ssm, env.OPENAI_KEY_PARAM)) return failure(503, "AI is off");
   const prices = loadPrices(env);
@@ -21265,7 +21277,7 @@ async function runRecipe(req, deps) {
     });
     written = true;
     if (!deps.lambda) throw new Error("no self-invoke");
-    await deps.lambda.invokeSelf({ worker: "ai", app: req.app, did: req.player.did, job: id });
+    await deps.lambda.invokeSelf({ worker: "ai", app: req.app, did: req.player.did, job: id, ...shared ? { shared } : {} });
   } catch {
     try {
       if (written && !await claim(db, pk, id, "failed")) return { status: 202, body: { job: id } };
@@ -21364,13 +21376,16 @@ function avatarOnce(deps, moot) {
     return deps.avatars.get(moot.avatar);
   })();
 }
-async function referenceImage(readAvatar) {
+async function referenceImage(moot, readAvatar) {
+  if (!moot.avatar) return { image: null, failed: false };
+  let img;
   try {
-    const img = await readAvatar();
-    return Buffer.isBuffer(img?.bytes) && img.bytes.length > 0 && editTakes(img.type) ? { bytes: img.bytes, type: img.type } : null;
+    img = await readAvatar();
   } catch {
-    return null;
+    return { image: null, failed: true };
   }
+  const ok = Buffer.isBuffer(img?.bytes) && img.bytes.length > 0 && editTakes(img.type);
+  return ok ? { image: { bytes: img.bytes, type: img.type }, failed: false } : { image: null, failed: false };
 }
 async function runJob(deps, { app, did, pk, id, job, cost }) {
   const { s3, clock, env } = deps;
@@ -21396,7 +21411,8 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
   }
   const prompt = buildPrompt(recipe.template, values);
   if (recipe.kind === "image") {
-    const image = recipe.reference === "avatar" && readAvatar ? await referenceImage(readAvatar) : null;
+    const refImg = recipe.reference === "avatar" && readAvatar ? await referenceImage(values.moot, readAvatar) : { image: null, failed: false };
+    const image = refImg.image;
     if (recipe.reference === "avatar" && !image) {
       log({ at: new Date(now(deps) * 1e3).toISOString(), app, did, call: "worker ai", outcome: "no avatar input", reason: "avatar_unavailable" });
     }
@@ -21405,10 +21421,11 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
     const b64 = res2?.data?.[0]?.b64_json;
     const png = typeof b64 === "string" ? Buffer.from(b64, "base64") : null;
     if (!isPng(png)) throw new Error("no usable image");
-    if (typeof job.shared === "string") {
+    if (typeof job.shared === "string" && !refImg.failed) {
       await storeShared(deps, { app, pk, id, job, png });
       return { media: id };
     }
+    if (typeof job.shared === "string") await releaseShared(deps.db, app, job.shared, id);
     await storeMedia(deps, { app, did, pk, id, ref: job.ref, recipe: job.recipe, png });
     return { media: id };
   }
@@ -21465,7 +21482,11 @@ async function aiWorker(event, deps) {
   const { db } = deps;
   const pk = playerPk(app, did);
   const job = await db.get(pk, jobSk(id));
-  if (!job || job.status !== "queued" || !isObject5(job.reservation)) return;
+  if (!job) {
+    if (typeof event.shared === "string" && SHARED_SK_RE.test(event.shared)) await releaseShared(db, app, event.shared, id);
+    return;
+  }
+  if (job.status !== "queued" || !isObject5(job.reservation)) return;
   if (!await claim(db, pk, id, "running", job.expires_at)) return;
   const wrote = { sks: /* @__PURE__ */ new Set(), keys: /* @__PURE__ */ new Set() };
   const tracked = {
@@ -21538,7 +21559,10 @@ async function waitingJob(req, deps, id, job) {
           await db.delete(pk, mediaSk(id));
           return failure(404, "not found");
         }
-        if (cur.status !== "done") return { status: 200, body: { status: "failed" } };
+        if (cur.status !== "done") {
+          await db.delete(pk, mediaSk(id));
+          return { status: 200, body: { status: "failed" } };
+        }
       }
       if (typeof job.gen === "string") await db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
       return { status: 200, body: { status: "done", media: `/_platform/v1/media/${id}` } };

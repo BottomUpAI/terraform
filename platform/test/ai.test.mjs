@@ -11,7 +11,7 @@ import { fakeDocClient } from "./fake-doc-client.mjs";
 import { MOOTS_SK, POSTS_SK, dropStale } from "../src/bsky.mjs";
 import { purgeApp } from "../scripts/purge-app.mjs";
 import { FUNCTION_TIMEOUT_SECONDS, LOCK_SECONDS, LOCK_SK, MOTIF_INSTRUCTION, SAFETY_RULES, START_BY_SECONDS, THEMES_INSTRUCTION } from "../src/ai.mjs";
-import { avatarReader } from "../src/media.mjs";
+import { avatarCid, avatarReader } from "../src/media.mjs";
 import { openaiApi, openaiKey } from "../src/openai.mjs";
 import { TRIPPED_KEY } from "../src/meter.mjs";
 import { APP, BUCKET, DID_A, DID_B, ENV, SAME_SITE, fixedClock, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
@@ -1012,13 +1012,147 @@ test("shared: made once, and a second player's run is a free hit", async (t) => 
   p.ssm.params[ENV.OPENAI_KEY_PARAM] = "unset";
   await p.db.delete(PB, (await p.db.query(PB, { skPrefix: "gen#" }))[0].sk);
   assert.equal((await p.runB({ recipe: "portrait", ref: MOOT.ref })).status, 200);
-  // A moot with another avatar (a new CID) is another shared image.
-  p.ssm.params[ENV.OPENAI_KEY_PARAM] = "sk-test-not-a-real-key";
-  const newAvatar = AVATAR.replace(AVATAR_CID, "bafkreizzzzzzzzzzzzzzzz");
-  await p.db.put({ pk: PB, sk: MOOTS_SK, moots: [{ ...MOOT, avatar: newAvatar }], expires_at: p.clock.now() + DAY });
-  for (const g of await p.db.query(PB, { skPrefix: "gen#" })) await p.db.delete(PB, g.sk);
-  assert.equal((await p.runB({ recipe: "portrait", ref: MOOT.ref })).status, 202);
-  assert.equal((await sharedItems(p)).length, 2);
+});
+
+test("shared: a new avatar makes a new creature for every player, their own reuse included", async (t) => {
+  quietly(t);
+  const p = await refPlatform();
+  const first = body(await p.run({ recipe: "portrait", ref: MOOT.ref })).job;
+  await p.drain();
+  const hitB = body(await p.runB({ recipe: "portrait", ref: MOOT.ref })).job;
+  const oldKey = (await p.db.get(p.pk, `media#${first}`)).key;
+  assert.equal((await p.db.get(PB, `media#${hitB}`)).key, oldKey);
+  // The moot changes avatar; both players log in again (their lists carry the new URL).
+  const moved = { ...MOOT, avatar: AVATAR.replace(AVATAR_CID, "bafkreizzzzzzzzzzzzzzzz") };
+  for (const pk of [p.pk, PB]) await p.db.put({ pk, sk: MOOTS_SK, moots: [moved, BARE], expires_at: p.clock.now() + DAY });
+  // A's own gen no longer counts: a new claim.
+  const again = await p.run({ recipe: "portrait", ref: MOOT.ref });
+  assert.equal(again.status, 202);
+  assert.notEqual(body(again).job, first);
+  // B's own gen doesn't either: B waits for A's new image.
+  const waitB = await p.runB({ recipe: "portrait", ref: MOOT.ref });
+  assert.equal(waitB.status, 202);
+  await p.drain();
+  assert.equal(body(await p.getB(`/_platform/v1/ai/jobs/${body(waitB).job}`)).status, "done");
+  const newKey = (await p.db.get(p.pk, `media#${body(again).job}`)).key;
+  assert.notEqual(newKey, oldKey);
+  assert.equal((await p.db.get(PB, `media#${body(waitB).job}`)).key, newKey, "the same creature for both");
+  assert.equal(editCalls(p.openai).length, 2);
+  // From then on both reuse the new one.
+  assert.deepEqual(body(await p.run({ recipe: "portrait", ref: MOOT.ref })), { job: body(again).job });
+  assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), { job: body(waitB).job });
+});
+
+test("shared: a new image model or quality makes a new creature, and a reuse refreshes the shared item", async (t) => {
+  quietly(t);
+  const p = await refPlatform();
+  const first = body(await p.run({ recipe: "portrait", ref: MOOT.ref })).job;
+  await p.drain();
+  // A reuse 10 days on extends the shared item too.
+  p.clock.advance(10 * DAY);
+  await p.seed();
+  const c = await signIn(p.db, p.clock, { cookie: "cookie-a-10" });
+  assert.deepEqual(body(await p.run({ recipe: "portrait", ref: MOOT.ref }, c)), { job: first });
+  assert.equal((await sharedItems(p))[0].expires_at, p.clock.now() + 30 * DAY);
+  assert.equal((await p.db.get(p.pk, `media#${first}`)).expires_at, p.clock.now() + 30 * DAY);
+  // One copy of the object, by the shared item's rule (not one per item).
+  assert.equal(p.s3.copies.length, 1);
+  for (const [k, v] of [["IMAGE_QUALITY", "high"], ["IMAGE_MODEL", "image-model-test-2"]]) {
+    p.env[k] = v;
+    const r = await p.run({ recipe: "portrait", ref: MOOT.ref }, c);
+    assert.equal(r.status, 202, k);
+    await p.drain();
+    assert.equal(body(await p.get(`/_platform/v1/ai/jobs/${body(r).job}`, c)).status, "done", k);
+  }
+  assert.equal((await sharedItems(p)).length, 3);
+});
+
+test("shared: a failed read of a real avatar keeps the fallback image private and lets go of the claim", async (t) => {
+  quietly(t);
+  const manifest = structuredClone(REF_MANIFEST);
+  manifest.recipes.badge = { kind: "image", input: "moot", template: "A badge creature for {{moot.display_name}}.", reference: "avatar", shared: true };
+  const avatars = fakeAvatars({ fail: true });
+  const p = await refPlatform({ manifest, avatars });
+  const job = body(await p.run({ recipe: "badge", ref: MOOT.ref })).job;
+  const waiter = body(await p.runB({ recipe: "badge", ref: MOOT.ref })).job;
+  await p.drain();
+  assert.equal(imageCalls(p.openai).length, 1);
+  assert.equal(body(await p.get(`/_platform/v1/ai/jobs/${job}`)).status, "done");
+  // The image is A's own, in A's folder; nothing is shared and the waiter fails.
+  const media = await p.db.get(p.pk, `media#${job}`);
+  assert.equal(media.key, `media/${APP}/${hash16(DID_A)}/${job}.png`);
+  assert.equal(media.shared, undefined);
+  assert.equal((await p.get(`/_platform/v1/media/${job}`)).status, 200);
+  assert.deepEqual(await sharedItems(p), []);
+  assert.deepEqual(sharedObjects(p), []);
+  assert.deepEqual(body(await p.getB(`/_platform/v1/ai/jobs/${waiter}`)), { status: "failed" });
+  // With the avatar readable again, A's next run doesn't reuse the private image: it makes the shared one.
+  p.avatars.get = async () => ({ bytes: Buffer.from("fake jpeg bytes"), type: "image/jpeg" });
+  const next = await p.run({ recipe: "badge", ref: MOOT.ref });
+  assert.equal(next.status, 202);
+  await p.drain();
+  assert.equal(editCalls(p.openai).length, 1);
+  assert.equal((await sharedItems(p))[0].status, "done");
+  // No avatar, or a GIF, is the canonical image for its key, and is shared.
+  for (const [label, ref, av] of [["no avatar", BARE.ref, fakeAvatars()], ["gif", MOOT.ref, fakeAvatars({ type: "image/gif" })]]) {
+    const q = await refPlatform({ manifest, avatars: av });
+    await q.run({ recipe: "badge", ref });
+    await q.drain();
+    assert.equal((await sharedItems(q))[0]?.status, "done", label);
+    assert.equal((await q.runB({ recipe: "badge", ref })).status, 200, label);
+  }
+});
+
+test("shared: a job erased before its worker starts lets go of its claim", async (t) => {
+  quietly(t);
+  for (const how of ["erase", "hide"]) {
+    const p = await refPlatform();
+    const job = body(await p.run({ recipe: "portrait", ref: MOOT.ref })).job;
+    const sk = (await sharedItems(p))[0].sk;
+    assert.deepEqual(p.lambda.events[0], { worker: "ai", app: APP, did: DID_A, job, shared: sk });
+    const r = how === "erase"
+      ? await p.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: p.cookies }))
+      : await p.platform.handle(request({ method: "POST", path: `/_platform/v1/bsky/moots/${MOOT.ref}/hide`, headers: SAME_SITE, cookies: p.cookies }));
+    assert.equal(r.status, 204, how);
+    await p.drain();
+    assert.equal(p.openai.calls.length, 0, how);
+    assert.deepEqual(await sharedItems(p), [], how);
+    // B's run claims it at once, not a wait.
+    const b = await p.runB({ recipe: "portrait", ref: MOOT.ref });
+    assert.equal(b.status, 202, how);
+    assert.equal((await sharedItems(p))[0].job, body(b).job, how);
+  }
+  // An event naming a claim that isn't the job's own changes nothing.
+  const q = await refPlatform();
+  await q.run({ recipe: "portrait", ref: MOOT.ref });
+  const [ev] = q.lambda.events.splice(0);
+  await q.platform.work({ ...ev, job: "0123456789abcdef0123456789abcdef" });
+  assert.equal((await sharedItems(q))[0].status, "pending");
+});
+
+test("shared: a second run by the player whose job is making it is 429 {job}", async (t) => {
+  quietly(t);
+  const p = await refPlatform();
+  const job = body(await p.run({ recipe: "portrait", ref: MOOT.ref })).job;
+  const again = await p.run({ recipe: "portrait", ref: MOOT.ref });
+  assert.equal(again.status, 429);
+  assert.deepEqual(body(again), { job });
+  assert.equal((await p.db.query(p.pk, { skPrefix: "job#" })).length, 1);
+});
+
+test("shared: an avatar URL whose CID can't be read is keyed by the URL's hash", async (t) => {
+  quietly(t);
+  const odd = { ...MOOT, avatar: `https://cdn.bsky.app/img/avatar/plain/did%3Aweb%3Aexample.com/${AVATAR_CID}@jpeg` };
+  const p = await refPlatform({ moots: [odd, BARE] });
+  await p.run({ recipe: "portrait", ref: MOOT.ref });
+  const [item] = await sharedItems(p);
+  assert.ok(item.sk.endsWith(`#u${hash16(odd.avatar)}`), item.sk);
+  assert.equal(avatarCid(odd.avatar, MOOT_DID), `u${hash16(odd.avatar)}`);
+  assert.notEqual(avatarCid(`${odd.avatar}x`, MOOT_DID), avatarCid(odd.avatar, MOOT_DID));
+  assert.equal(avatarCid(AVATAR, MOOT_DID), AVATAR_CID);
+  assert.equal(avatarCid(AVATAR, BARE_DID), `u${hash16(AVATAR)}`);
+  assert.equal(avatarCid(null, MOOT_DID), "none");
+  assert.equal(avatarCid("not a url", MOOT_DID), `u${hash16("not a url")}`);
 });
 
 test("shared: a used shared image lives 30 days from its last use, its object copied onto itself", async (t) => {

@@ -26,7 +26,8 @@
 //   Db   <sharedPk(app)> / <sharedSk>   { status, job, media_key, created_at, stored_at?, expires_at }
 //   sharedSk = shared#<recipe>#<rh16>#<sha256(moot did)[:16]>#<cid>
 // rh16 is ai.mjs's hash of the recipe (template_hash plus the image model and
-// quality); cid is the avatar's CID from its CDN URL (avatarCid), or "none".
+// quality); cid is the avatar's CID from its CDN URL (avatarCid), "u" and
+// sha256(the URL)[:16] for an avatar whose CID can't be read, or "none".
 // The item is "pending" (the job making it, for LOCK_SECONDS) or "done" (30
 // days from last use, the object refreshed by the same copy-onto-itself rule).
 // Under media/, so the bucket's 31-day lifecycle, the Lambda's media/* access
@@ -75,18 +76,24 @@ const CID_RE = /^[a-z0-9]{8,128}$/;
 // The CDN's image path: /img/<kind>/plain/<did>/<cid>@<format>.
 const CDN_PATH_RE = /^\/img\/[a-z_]{1,32}\/plain\/([^/]{1,256})\/([^/@]{1,256})@[a-z]{1,8}$/;
 
-/** The CID of a moot's avatar from its CDN URL, or "none" (no avatar, another shape, another DID). */
+/**
+ * The avatar part of a sharedSk: the CID from the avatar's CDN URL; for an
+ * avatar URL whose CID can't be read (another shape, another DID), "u" and
+ * sha256(the URL)[:16], so a changed avatar still makes a new image (a real
+ * CID is multibase base32, starting "b"); "none" when there is no avatar.
+ */
 export function avatarCid(url, did) {
-  if (typeof url !== "string") return "none";
+  if (typeof url !== "string" || url === "") return "none";
+  const unread = `u${sha16(url)}`;
   let u;
   try {
     u = new URL(url);
   } catch {
-    return "none";
+    return unread;
   }
-  if (u.protocol !== "https:" || u.hostname !== AVATAR_HOST || u.port !== "" || u.search !== "") return "none";
+  if (u.protocol !== "https:" || u.hostname !== AVATAR_HOST || u.port !== "" || u.search !== "") return unread;
   const m = CDN_PATH_RE.exec(u.pathname);
-  if (!m || m[1] !== did || !CID_RE.test(m[2])) return "none";
+  if (!m || m[1] !== did || !CID_RE.test(m[2])) return unread;
   return m[2];
 }
 

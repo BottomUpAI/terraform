@@ -18,7 +18,8 @@
 // JSON error.code is one of REFUSAL_CODES, read from that field only, never
 // from the message) throws an error with `refused: true`: the call was
 // answered and cost nothing, so ai.mjs fails the job with reason "refused"
-// and charges only the calls before it. handler.mjs builds the real one with
+// and charges only the calls before it. This holds for all three calls,
+// responses too (a refused motif or themes step). handler.mjs builds the real one with
 // openaiApi(); tests use a fake with the same post().
 //
 // The key is the apps project's own, read from SSM (OPENAI_KEY_PARAM) on each
