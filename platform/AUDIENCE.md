@@ -6,7 +6,7 @@ Nothing here has been run against Bluesky or AWS by the council. The steps for a
 
 ## Stored list, not a live check
 
-A live check at login would page the whole list for every login and every session check (Bluesky has no public "is this DID in that list" call; mutuals are two full follow lists), and a Bluesky outage or rate limit would lock everyone out. The platform instead keeps the audience in its table (DynamoDB, no 4 KB limit; one item of at most 5,000 DIDs, about 180 KB, under DynamoDB's 400 KB) and an **hourly refresh** reads the lists. Every request reads the stored list once a minute per warm Lambda. The price is lag: someone who leaves a list stays for up to an hour (and a minute); someone on his **block list** is refused within a minute of a refresh storing it (an attended refresh, step 7 below, makes that the next minute).
+A live check at login would page the whole list for every login and every session check (Bluesky has no public "is this DID in that list" call; mutuals are two full follow lists), and a Bluesky outage or rate limit would lock everyone out. The platform instead keeps the audience in its table (DynamoDB, no 4 KB limit; one item of at most 5,000 DIDs, about 180 KB, under DynamoDB's 400 KB) and an **hourly refresh** reads the lists. Every request reads the stored list once a minute per warm Lambda. The price is lag: someone who leaves a list stays for up to an hour (and a minute); someone on his **block list** is refused within a minute of a refresh storing it (an attended refresh, the block list step below, makes that the next minute).
 
 | | Stored, hourly refresh (chosen) | Live at login |
 |---|---|---|
@@ -47,7 +47,7 @@ Every hour, and when someone invokes it (below), for each app with an audience:
 3. Compares with the last good list **while the sources in the config are unchanged**: a source that shrank below 70% of what it had (or to nothing), or a list that lost more than 30% plus 3 of its people, is **held**. A source that adds more than `max_add` people who were not in the list before is **held**, and so is a refresh that adds more than twice `max_add` in all: a pack someone else edits can't flood the audience. An audience over 5,000 is held.
 4. With no list yet, or after the sources change in the config, there is nothing to compare with: every member counts as "added", so a first refresh above `max_add` is held until a person **accepts** it. That is the attended seeding.
 
-A held refresh changes nothing but the status item, logs `audience_held` (the CloudWatch alarm `apps-audience-held` counts it), and the last good list stays in use. A person accepts it after looking at the sources: invoke with `accept` (step 5 below). `accept` lets through a growth or shrink hold only. It never lets through a failed read or an audience over 5,000. Three failed hours in a row raise `apps-audience-failed`. **The alarms notify no one until `apps_alarm_topic_arn` names an SNS topic**; until then, `status` below is the place to look.
+A held refresh changes nothing but the status item, logs `audience_held` (the CloudWatch alarm `apps-audience-held` counts it), and the last good list stays in use. A person accepts it after looking at the sources: invoke with `accept` (the accept step below). `accept` lets through a growth or shrink hold only. It never lets through a failed read or an audience over 5,000. Three failed hours in a row raise `apps-audience-failed`. **The alarms notify no one until `apps_alarm_topic_arn` names an SNS topic**; until then, `status` below is the place to look.
 
 Logs and the `status` item carry counts only (members, added, removed, per-source counts): no DID, no handle, no list address.
 
@@ -60,7 +60,7 @@ A kind page (a browser that navigated to sign in) or the same words as JSON (`{"
 Every switch from `ATTENDED.md` still works: one app (`enabled: false`, 410), the whole platform (`platform_enabled: false`, 503), the AI key. The audience adds:
 
 - **Stop reading Bluesky:** `aws events disable-rule --name apps-audience-refresh` (the list in the table keeps working; Terraform turns the rule back on at its next apply, so also remove the audience from the config if it should stay off).
-- **Close the audience, keep the hand-made list:** remove `audience` from the app in the config and apply; only `allowlist_dids` count. The stored items are left; step 9 deletes them.
+- **Close the audience, keep the hand-made list:** remove `audience` from the app in the config and apply; only `allowlist_dids` count. The stored items are left; the undo step deletes them.
 
 ## Attended steps (a person at a terminal; apply nothing before 1 to 3 are merged)
 
@@ -76,8 +76,15 @@ Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` tab
 
    It prints counts only: per source, the union, the block list, how many would be admitted. Exit 1 means a source could not be read or the audience is not valid. Check the numbers against the report (union of the packs and mutuals). Only public GETs are made.
 2. **Check and set the secret** exactly as `ATTENDED.md` section 1, steps 2 and 3 (`jq -e` check, then both `gh secret set`). Keep the file under 4,000 bytes (`wc -c "$cfg"`).
-3. **Plan, then apply** ("Apply/Plan Changes" on `main`, apply off, read the plan). Expect: the Lambda code updated, `aws_ssm_parameter.apps_config` updated in place, and new: `aws_cloudwatch_event_rule.apps_audience`, `_target`, `aws_lambda_permission.apps_audience_events`, two metric filters, two alarms. Anything else: stop. Then apply.
-4. **First refresh, by hand** (don't wait for the hour):
+3. **Check the account's Lambda concurrency before the apply.** This pull request reserves 25 concurrent executions for the platform (was 10; see "A burst of sign-ins" in the small-council plan): AWS refuses a reservation that leaves under 100 unreserved.
+
+   ```sh
+   aws lambda get-account-settings --region us-east-1 --query 'AccountLimit.[ConcurrentExecutions,UnreservedConcurrentExecutions]'
+   ```
+
+   Needs `UnreservedConcurrentExecutions` of at least 125 now (25 here, 100 kept). A new account's default limit is 10 and then nothing could be reserved, so it is not that account; if the numbers are short, stop and ask for a quota raise, or set `reserved_concurrent_executions` back to 10 in `apps.tf` (the load test then shows a third of page requests throttled in a burst, and all 30 players still get in).
+4. **Plan, then apply** ("Apply/Plan Changes" on `main`, apply off, read the plan). Expect: the Lambda code updated, `aws_ssm_parameter.apps_config` updated in place, and new: `aws_cloudwatch_event_rule.apps_audience`, `_target`, `aws_lambda_permission.apps_audience_events`, two metric filters, two alarms. Anything else: stop. Then apply.
+5. **First refresh, by hand** (don't wait for the hour):
 
    ```sh
    aws lambda invoke --region us-east-1 --function-name apps-platform --cli-binary-format raw-in-base64-out \
@@ -90,7 +97,7 @@ Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` tab
    aws dynamodb get-item --region us-east-1 --table-name apps-platform \
      --key '{"pk":{"S":"audience#<app>"},"sk":{"S":"status"}}' --output json | jq '.Item | map_values(.S // .N // .L // .M)'
    ```
-5. **Accept the seeding** once the numbers match what you expect (open the packs on Bluesky if in doubt):
+6. **Accept the seeding** once the numbers match what you expect (open the packs on Bluesky if in doubt):
 
    ```sh
    aws lambda invoke --region us-east-1 --function-name apps-platform --cli-binary-format raw-in-base64-out \
@@ -98,7 +105,7 @@ Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` tab
    ```
 
    Expect `"outcome":"ok"`. A `"failed"` is a source that could not be read: nothing was stored; run it again, or read the Lambda log (`outcome":"audience_failed"`).
-6. **Check with one invited and one uninvited account.** Use an account that is on a list or a mutual (invited) and one that is on none (uninvited, a spare account). Neither is contacted by anyone. For each handle:
+7. **Check with one invited and one uninvited account.** Use an account that is on a list or a mutual (invited) and one that is on none (uninvited, a spare account). Neither is contacted by anyone. For each handle:
 
    ```sh
    # 302 to Bluesky's sign-in for an invited handle; 403 for an uninvited one.
@@ -109,9 +116,9 @@ Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` tab
    ```
 
    Then sign in with the invited account in a browser on `https://<app>.build.bitterbridge.net`: the game opens and `/_platform/v1/me` answers 200. Sign in with the uninvited one: the kind page. Each login is limited to 10 a minute per IP.
-7. **The block list.** Add the invited test account to the block list he owns (on Bluesky), run the step 4 invoke (no `accept`), wait 60 seconds: the invited account's next call answers 401 and a new login 403. Remove it from the list, invoke again, wait 60 seconds: it plays again. (A removal from the block list needs the second refresh too.)
-8. **Watch the first day.** `status` stays `ok`, `fail_streak` 0; the Lambda log has `audience_ok` each hour and no `audience_held`. A held refresh means the last good list is in use, nothing is broken: look, then accept or fix the source.
-9. **Undo.** (a) Remove `audience` from the app in the config; apply (steps 2, 3). Only `allowlist_dids` count; sessions of people not on it end within 60 seconds. (b) Optional, delete what was stored:
+8. **The block list.** Add the invited test account to the block list he owns (on Bluesky), run the step 4 invoke (no `accept`), wait 60 seconds: the invited account's next call answers 401 and a new login 403. Remove it from the list, invoke again, wait 60 seconds: it plays again. (A removal from the block list needs the second refresh too.)
+9. **Watch the first day.** `status` stays `ok`, `fail_streak` 0; the Lambda log has `audience_ok` each hour and no `audience_held`. A held refresh means the last good list is in use, nothing is broken: look, then accept or fix the source.
+10. **Undo.** (a) Remove `audience` from the app in the config; apply (steps 2 and 4). Only `allowlist_dids` count; sessions of people not on it end within 60 seconds. (b) Optional, delete what was stored:
 
    ```sh
    for sk in members denied status; do

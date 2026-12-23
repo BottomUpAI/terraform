@@ -354,15 +354,19 @@ resource "aws_iam_role_policy" "apps_platform" {
 }
 
 resource "aws_lambda_function" "apps_platform" {
-  function_name                  = "apps-platform"
-  description                    = "Akmon app platform (/_platform/* on build.bitterbridge.net)."
-  role                           = aws_iam_role.apps_platform.arn
-  runtime                        = "nodejs22.x"
-  architectures                  = ["arm64"]
-  handler                        = "handler.handler"
-  memory_size                    = 512
-  timeout                        = 300
-  reserved_concurrent_executions = 10
+  function_name = "apps-platform"
+  description   = "Akmon app platform (/_platform/* on build.bitterbridge.net)."
+  role          = aws_iam_role.apps_platform.arn
+  runtime       = "nodejs22.x"
+  architectures = ["arm64"]
+  handler       = "handler.handler"
+  memory_size   = 512
+  timeout       = 300
+  # 25, not 10: each AI job is a self-invoked worker that holds a slot for up to a minute, and
+  # with 10 a burst of 30 sign-ins left them all busy, so a third of page requests (login, callback,
+  # polls) were throttled (platform/test/load.test.mjs). AWS keeps 100 of the account's concurrency
+  # unreserved, so the account limit must allow it (platform/AUDIENCE.md, step 3). Reserving costs nothing.
+  reserved_concurrent_executions = 25
   filename                       = data.archive_file.apps_platform.output_path
   source_code_hash               = data.archive_file.apps_platform.output_base64sha256
 
