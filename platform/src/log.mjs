@@ -1,6 +1,6 @@
 // One JSON line per event, with only these fields. Nothing a player wrote, no
 // prompts, posts, handles or IPs, ever reaches the logs.
-const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "members", "added", "removed"];
+const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "members", "added", "removed", "files"];
 
 // Why something failed: a code from this fixed table, never an error's own
 // text (a library's message can carry handles, DIDs and URLs). Anything else

@@ -157,7 +157,7 @@ export function createPlatform(deps) {
     // The stored audience (audience.mjs) joins the allowlist; if it can't be read, nobody is let in.
     if (settings.audience) {
       try {
-        settings = withAudience(settings, settings.audience, await loadAudience(db, clock, app));
+        settings = withAudience(settings, settings.audience, await loadAudience(db, clock, app, settings.audience));
       } catch {
         entry.reason = "store_failed";
         return failure(503, "platform unavailable");

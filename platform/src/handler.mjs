@@ -55,6 +55,28 @@ function awsDeps(env) {
         const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
         return Buffer.from(await r.Body.transformToByteArray());
       },
+      // An audience file (audience.mjs): at most maxBytes, checked against Content-Length first and again while
+      // reading, so an object that is bigger (or lies about its size) is never held whole. A plain GET: the file is
+      // a few KB to 2 MiB once an hour, and its ETag is not needed. Throws { reason: "too_big" } past the limit.
+      async getObjectLimited(bucket, key, { maxBytes, signal }) {
+        const tooBig = () => Object.assign(new Error("object too big"), { reason: "too_big" });
+        const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal });
+        if (typeof r.ContentLength === "number" && r.ContentLength > maxBytes) {
+          r.Body?.destroy?.();
+          throw tooBig();
+        }
+        const chunks = [];
+        let n = 0;
+        for await (const c of r.Body) {
+          n += c.length;
+          if (n > maxBytes) {
+            r.Body.destroy?.();
+            throw tooBig();
+          }
+          chunks.push(c);
+        }
+        return Buffer.concat(chunks);
+      },
       async deleteObject(bucket, key) {
         await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
       },

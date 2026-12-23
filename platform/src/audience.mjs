@@ -22,6 +22,7 @@
 //     block_lists:   ["at://<owner_did>/app.bsky.graph.list/<rkey>"],    lists he owns
 //     owner_did:     "did:plc:...",         required with block_lists, owns every one
 //     deny_dids:     ["did:plc:..."],       at most 50
+//     audience_files: ["audience/<app>.json"],   Simcluster files in the apps bucket (OFF unless named)
 //     max_add:       25                     the most one source may add in one refresh
 //   }
 //
@@ -55,13 +56,26 @@
 // the last denied set, stops the refresh (outcome failed or held) and, until a
 // denied set has been read from these very block lists, the audience admits no one.
 //
+// An audience file (audience-file.mjs; its format is the Simcluster's FORMAT.md) is one more source, read
+// from the apps bucket, not from Bluesky, and only when the config names one: with none, nothing here reads
+// S3. A file that is missing (or that the role may not read), unreadable, too big, malformed, for another
+// app, expired, older than FILE_MAX_AGE_SECONDS or older than the last file accepted (a rollback) is a source
+// that "can't be read completely": the last good list stays. A file that moved a lot is held like a pack
+// (shrink under 70%, or growth over max_add, needs an attended accept). The file's `deny` is stored apart
+// (FILE_DENIED_SK) and, like the block lists' denied set, only grows by itself: accept_unblock frees it.
+//
 // Nothing here logs or stores a handle, and logs carry counts only.
 import { createHash } from "node:crypto";
+import { MAX_FILE_BYTES, parseAudienceFile } from "./audience-file.mjs";
 import { loadConfig } from "./config.mjs";
 import { log } from "./log.mjs";
 
 export const MAX_MEMBERS = 5000;
 export const MAX_SOURCES = 12;
+export const FILE_MAX_AGE_SECONDS = 4 * 86400; // a daily job missing two runs is stale
+export const FILE_SKEW_SECONDS = 3600; // a file dated further ahead than this is not believed
+export const MAX_FILE_DENIED = 5000; // the stored denied set from files, which must fit a table item
+const FILE_TIMEOUT_MS = 20_000;
 export const MAX_DENY = 50;
 export const MAX_ADD_DEFAULT = 25;
 export const MAX_ADD_CEILING = 500;
@@ -80,6 +94,7 @@ const itemBytes = (dids) => dids.reduce((n, d) => n + d.length + 3, 0);
 const DID_RE = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
 const LIST_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(?:%3[aA][0-9]{1,5})?))\/app\.bsky\.graph\.list\/([A-Za-z0-9._~:-]{1,512})$/;
 const PACK_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(?:%3[aA][0-9]{1,5})?))\/app\.bsky\.graph\.starterpack\/([A-Za-z0-9._~:-]{1,512})$/;
+const FILE_KEY_RE = /^audience\/([a-z0-9][a-z0-9-]{0,30}[a-z0-9])\.json$/;
 const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const isDid = (v) => typeof v === "string" && DID_RE.test(v);
 
@@ -87,15 +102,16 @@ export const audiencePk = (app) => `audience#${app}`;
 export const MEMBERS_SK = "members";
 export const DENIED_SK = "denied";
 export const STATUS_SK = "status";
+export const FILE_DENIED_SK = "filedenied";
 
 /**
  * The audience part of an app's config, checked and normalised, or null when it
- * isn't valid. Config that names an audience that doesn't parse is refused
+ * isn't valid. `app`, when given, is the app it belongs to: an audience_files key must then be that app's own. Config that names an audience that doesn't parse is refused
  * whole (config.mjs), so a typo can never silently turn a block list off.
  */
-export function parseAudience(raw) {
+export function parseAudience(raw, app) {
   if (!isObject(raw)) return null;
-  const known = new Set(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add"]);
+  const known = new Set(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add", "audience_files"]);
   if (!Object.keys(raw).every((k) => known.has(k))) return null;
   const arr = (k, ok, max) => {
     const v = raw[k] ?? [];
@@ -106,8 +122,9 @@ export function parseAudience(raw) {
   const mutuals = arr("mutuals_of", isDid, MAX_SOURCES);
   const blocks = arr("block_lists", (u) => typeof u === "string" && LIST_URI_RE.test(u), MAX_SOURCES);
   const deny = arr("deny_dids", isDid, MAX_DENY);
-  if (!lists || !packs || !mutuals || !blocks || !deny) return null;
-  if (lists.length + packs.length + mutuals.length > MAX_SOURCES) return null;
+  const files = arr("audience_files", (k) => typeof k === "string" && FILE_KEY_RE.test(k) && (app === undefined || k === `audience/${app}.json`), MAX_SOURCES);
+  if (!lists || !packs || !mutuals || !blocks || !deny || !files) return null;
+  if (lists.length + packs.length + mutuals.length + files.length > MAX_SOURCES) return null;
   let ownerDid = null;
   if (raw.owner_did !== undefined) {
     if (!isDid(raw.owner_did)) return null;
@@ -124,9 +141,10 @@ export function parseAudience(raw) {
     ...lists.map((uri) => ({ kind: "list", uri })),
     ...packs.map((uri) => ({ kind: "pack", uri })),
     ...mutuals.map((did) => ({ kind: "mutuals", did })),
+    ...files.map((key) => ({ kind: "file", key })),
   ];
   // One canonical order, so reordering the config never looks like a change of sources.
-  sources.sort((a, b) => (a.kind + (a.uri ?? a.did)).localeCompare(b.kind + (b.uri ?? b.did)));
+  sources.sort((a, b) => (a.kind + (a.uri ?? a.did ?? a.key)).localeCompare(b.kind + (b.uri ?? b.did ?? b.key)));
   // An audience with nothing to admit and nothing to refuse is a typo, not a choice.
   if (sources.length === 0 && blocks.length === 0 && deny.length === 0) return null;
   return { sources, block_lists: blocks, owner_did: ownerDid, deny_dids: deny, max_add: maxAdd };
@@ -135,8 +153,11 @@ export function parseAudience(raw) {
 /** Identifies the sources as the config names them, so a change of sources is seen. */
 export const blocksSig = (spec) => createHash("sha256").update(JSON.stringify([...spec.block_lists].sort())).digest("hex").slice(0, 16);
 
+/** Identifies the audience files named, so removing one stops its deny at once. */
+export const filesOf = (spec) => spec.sources.filter((s) => s.kind === "file");
+
 export function sourcesSig(spec) {
-  const parts = spec.sources.map((s) => `${s.kind}:${s.uri ?? s.did}`).sort();
+  const parts = spec.sources.map((s) => `${s.kind}:${s.uri ?? s.did ?? s.key}`).sort();
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
 }
 
@@ -199,21 +220,76 @@ async function mutualsOf(bsky, did, ctx) {
 }
 
 const sourceMembers = (bsky, s, ctx) =>
-  s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
+  s.kind === "file" ? Promise.reject(new Error("a file is not read from Bluesky")) : s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
+
+// --- Reading an audience file (the apps bucket, not Bluesky) ------------------------------
+
+// Missing: S3 says NoSuchKey/404, or 403 AccessDenied when the role can't list the bucket (it can't, here).
+// All three are the same "not there" and say nothing more.
+const isMissing = (err) => err?.name === "NoSuchKey" || err?.name === "AccessDenied" || err?.name === "NotFound" || [403, 404].includes(err?.$metadata?.httpStatusCode);
+
+/**
+ * Judges one file's bytes, counts and codes only. Returns { outcome, ... }:
+ *   "ok" (dids, deny, gen), or a source that can't be read completely:
+ *   "malformed" | "too_big" | "stale" (expired, or generated more than FILE_MAX_AGE_SECONDS ago) | "rollback"
+ *   (generated before the last accepted file). A stale or rolled-back file still carries its `deny`, which only
+ *   ever adds people to the denied set; a malformed one carries nothing.
+ */
+export function judgeFile(bytes, app, now, lastGen) {
+  if (bytes.length > MAX_FILE_BYTES) return { outcome: "too_big" };
+  const p = parseAudienceFile(bytes, app, now, { allowExpired: true });
+  if (!p) return { outcome: "malformed" };
+  if (p.generatedAt > now + FILE_SKEW_SECONDS) return { outcome: "malformed" };
+  if (p.deny.size > MAX_FILE_DENIED) return { outcome: "too_big" };
+  const base = { deny: p.deny, gen: p.generatedAt };
+  if (p.expired || now - p.generatedAt > FILE_MAX_AGE_SECONDS) return { outcome: "stale", ...base };
+  if (Number.isSafeInteger(lastGen) && p.generatedAt < lastGen) return { outcome: "rollback", ...base };
+  return { outcome: "ok", dids: p.dids, ...base };
+}
+
+// One S3 read of an audience file, then judged. Never throws: a read that fails is "missing" (not there, or not
+// allowed, which look the same) or "read" (anything else, including the deadline).
+async function readFile(deps, app, key, lastGen, now, ctx) {
+  const bucket = deps.env?.BUCKET;
+  if (!deps.s3 || !bucket) return { outcome: "read" };
+  let bytes;
+  try {
+    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(FILE_TIMEOUT_MS)]);
+    bytes = await deps.s3.getObjectLimited(bucket, key, { maxBytes: MAX_FILE_BYTES, signal });
+  } catch (err) {
+    if (err?.reason === "too_big") return { outcome: "too_big" };
+    return { outcome: isMissing(err) ? "missing" : "read" };
+  }
+  if (!Buffer.isBuffer(bytes)) return { outcome: "read" };
+  return judgeFile(bytes, app, now, lastGen);
+}
 
 /**
  * What a refresh would read, counts only and nothing stored: { per_source, union, denied, admitted }
  * (admitted: the union minus the denied). For the attended session (scripts/audience.mjs).
  */
-export async function previewAudience(bsky, spec, { sleep = defaultSleep } = {}) {
+export async function previewAudience(bsky, spec, { sleep = defaultSleep, app, files, now = Math.floor(Date.now() / 1000) } = {}) {
   const ctx = { signal: AbortSignal.timeout(REFRESH_DEADLINE_MS), sleep };
   const denied = new Set(spec.deny_dids);
   for (const uri of spec.block_lists) for (const d of await listMembers(bsky, uri, ctx)) denied.add(d);
   const per = [];
-  for (const s of spec.sources) per.push(await sourceMembers(bsky, s, ctx));
+  const outcomes = [];
+  for (const s of spec.sources) {
+    if (s.kind !== "file") {
+      per.push(await sourceMembers(bsky, s, ctx));
+      outcomes.push(undefined);
+      continue;
+    }
+    // A file is read from a local copy a person fetched (this script touches no AWS); none given: not checked.
+    const bytes = files?.[s.key];
+    const r = Buffer.isBuffer(bytes) ? judgeFile(bytes, app, now, undefined) : { outcome: files ? "missing" : "not_checked" };
+    for (const d of r.deny ?? []) denied.add(d);
+    per.push(r.outcome === "ok" ? r.dids : new Set());
+    outcomes.push(r.outcome);
+  }
   const union = new Set(per.flatMap((x) => [...x]));
   return {
-    per_source: spec.sources.map((s, i) => ({ kind: s.kind, count: per[i].size })),
+    per_source: spec.sources.map((s, i) => ({ kind: s.kind, count: per[i].size, ...(outcomes[i] ? { outcome: outcomes[i] } : {}) })),
     union: union.size,
     denied: denied.size,
     admitted: [...union].filter((d) => !denied.has(d)).length,
@@ -237,13 +313,25 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   const prevStatus = await db.get(audiencePk(app), STATUS_SK);
   const failStreak = Number.isSafeInteger(prevStatus?.fail_streak) ? prevStatus.fail_streak : 0;
   const result = { at, outcome: "ok" };
-  const finish = async (outcome, reason, counts = {}) => {
+  // Audience files (none unless the config names one: then nothing below touches S3). All are read first, so
+  // the status says what became of each, in the order of the sources, as codes and never a name.
+  const files = filesOf(spec);
+  const fileRes = new Map();
+  let prevMembers;
+  let extra = {};
+  if (files.length > 0) {
+    prevMembers = await db.get(audiencePk(app), MEMBERS_SK);
+    for (const f of files) fileRes.set(f.key, await readFile(deps, app, f.key, prevMembers?.file_gen?.[f.key], at, ctx));
+    extra = { file_outcomes: files.map((f) => fileRes.get(f.key).outcome) };
+  }
+  const finish = async (outcome, reason, over = {}) => {
+    const counts = { ...extra, ...over };
     const streak = outcome === "ok" ? 0 : failStreak + 1;
     const status = { pk: audiencePk(app), sk: STATUS_SK, at, outcome, fail_streak: streak, ...counts, ...(reason ? { reason } : {}) };
     if (outcome === "ok") status.last_ok = at;
     else if (Number.isSafeInteger(prevStatus?.last_ok)) status.last_ok = prevStatus.last_ok;
     await db.put(status);
-    log({ at: new Date(at * 1000).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts.count, added: counts.added, removed: counts.removed });
+    log({ at: new Date(at * 1000).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts.count, added: counts.added, removed: counts.removed, files: extra.file_outcomes?.join(",") });
     return { ...result, outcome, ...(reason ? { reason } : {}), ...counts };
   };
 
@@ -288,23 +376,52 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
       blocksTrouble = null;
     }
   }
-  const blockCounts = deniedCount === undefined ? {} : { denied: deniedCount };
+  // 1b. The denied people the audience files name. Stored on their own like the block lists' (so a held or failed
+  // refresh never delays them); a file that was read at all (even a stale one) adds its `deny`. The set only grows by
+  // itself: when every file was read and someone is no longer denied, they stay denied and a person frees them
+  // with accept_unblock (held, audience_shrunk).
+  let fileDeniedCount;
+  if (files.length > 0) {
+    const read = files.filter((f) => fileRes.get(f.key).deny);
+    const fresh = new Set(read.flatMap((f) => [...fileRes.get(f.key).deny]));
+    const prevFD = await db.get(audiencePk(app), FILE_DENIED_SK);
+    const prevIds = Array.isArray(prevFD?.dids) ? prevFD.dids : [];
+    if (read.length > 0) {
+      const kept = new Set(fresh);
+      let freed = 0;
+      if (!unblock) for (const d of prevIds) if (!kept.has(d)) (kept.add(d), freed++);
+      if (kept.size > MAX_FILE_DENIED) {
+        if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept.size }];
+      } else {
+        await db.put({ pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept), count: kept.size, built_at: at });
+        fileDeniedCount = kept.size;
+        // Only a read of every file can say someone is freed: a file that can't be read says nothing.
+        if (freed > 0 && read.length === files.length) {
+          const h = ["held", "audience_shrunk", { file_denied_would_free: freed }];
+          deniedHeld = deniedHeld ? [deniedHeld[0], deniedHeld[1], { ...deniedHeld[2], ...h[2] }] : h;
+        }
+      }
+    } else if (prevFD) fileDeniedCount = prevIds.length;
+  }
+  const blockCounts = { ...(deniedCount === undefined ? {} : { denied: deniedCount }), ...(fileDeniedCount === undefined ? {} : { file_denied: fileDeniedCount }) };
   // The audience itself is not refreshed while a block list is in trouble; the last good list stays.
   if (blocksTrouble) return finish(blocksTrouble[0], blocksTrouble[1], blocksTrouble[2]);
 
   if (spec.sources.length === 0) return deniedHeld ? finish(deniedHeld[0], deniedHeld[1], { count: 0, ...blockCounts, ...deniedHeld[2] }) : finish("ok", undefined, { count: 0, ...blockCounts });
 
-  // 2. The sources: all of them, or the last good list stays.
+  // 2. The sources: all of them, or the last good list stays. A file that is missing, stale, rolled back,
+  // malformed or too big is a source that can't be read completely: the list stays and the status says which.
+  if (files.some((f) => fileRes.get(f.key).outcome !== "ok")) return finish("failed", "audience_failed", { ...blockCounts });
   const perSource = [];
   try {
-    for (const s of spec.sources) perSource.push(await sourceMembers(bsky, s, ctx));
+    for (const s of spec.sources) perSource.push(s.kind === "file" ? fileRes.get(s.key).dids : await sourceMembers(bsky, s, ctx));
   } catch (err) {
     return finish("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read" });
   }
   const union = new Set(perSource.flatMap((s) => [...s]));
   const counts = perSource.map((s) => s.size);
   const sig = sourcesSig(spec);
-  const prev = await db.get(audiencePk(app), MEMBERS_SK);
+  const prev = prevMembers ?? (await db.get(audiencePk(app), MEMBERS_SK));
   const prevSet = new Set(Array.isArray(prev?.dids) ? prev.dids : []);
   const sameSources = prev?.sig === sig && Array.isArray(prev.per_source) && prev.per_source.length === counts.length;
   const added = [...union].filter((d) => !prevSet.has(d)).length;
@@ -331,7 +448,7 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return finish("held", "audience_shrunk", info);
 
-  await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at });
+  await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, ...(files.length > 0 ? { file_gen: Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) } : {}) });
   // A held denied set (a block list that read shorter) is still a hold for the alarm, though the audience was refreshed.
   if (deniedHeld) return finish(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish("ok", undefined, info);
@@ -371,19 +488,21 @@ export async function refreshAudiences(deps, { app, accept = false, expectCount,
 const caches = new WeakMap();
 
 /**
- * The stored audience: { members: Set, denied: Set, deniedKnown }. Cached 60 s
+ * The stored audience: { members: Set, denied: Set, fileDenied: Set, deniedKnown }. Cached 60 s
  * per warm Lambda, per Db. A failed read throws and is not cached.
  */
-export async function loadAudience(db, clock, app) {
+export async function loadAudience(db, clock, app, spec) {
   let cache = caches.get(db);
   if (!cache) caches.set(db, (cache = new Map()));
   const now = clock.now();
   const hit = cache.get(app);
   if (hit && now - hit.at < CACHE_SECONDS) return hit.value;
-  const [m, d] = await Promise.all([db.get(audiencePk(app), MEMBERS_SK), db.get(audiencePk(app), DENIED_SK)]);
+  // The denied people from audience files are read only when the config names a file (otherwise: no extra read).
+  const [m, d, fd] = await Promise.all([db.get(audiencePk(app), MEMBERS_SK), db.get(audiencePk(app), DENIED_SK), spec && filesOf(spec).length > 0 ? db.get(audiencePk(app), FILE_DENIED_SK) : undefined]);
   const value = {
     members: new Set(Array.isArray(m?.dids) ? m.dids.filter(isDid) : []),
     denied: new Set(Array.isArray(d?.dids) ? d.dids.filter(isDid) : []),
+    fileDenied: new Set(Array.isArray(fd?.dids) ? fd.dids.filter(isDid) : []),
     deniedKnown: Boolean(d),
     deniedSig: typeof d?.sig === "string" ? d.sig : null,
   };
@@ -403,11 +522,13 @@ export function withAudience(settings, spec, stored) {
   // The stored denied set counts only while the config still names block lists (a removed block list stops denying),
   // and the audience opens only once a denied set read from exactly these block lists is stored.
   const blocks = spec.block_lists.length > 0;
+  // The people audience files deny count only while the config still names a file; they never shut the audience.
+  const filesNamed = filesOf(spec).length > 0;
   const open = !blocks || (stored.deniedKnown && stored.deniedSig === blocksSig(spec));
   return {
     ...settings,
     allowlist: {
-      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && (base.has(did) || (open && stored.members.has(did))),
+      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && !(filesNamed && stored.fileDenied?.has(did)) && (base.has(did) || (open && stored.members.has(did))),
     },
   };
 }

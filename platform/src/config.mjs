@@ -61,7 +61,7 @@ function checkConfig(c) {
     }
     // An audience that doesn't parse refuses the whole config (503), never a silent "no audience":
     // a block list that was typed wrong must not be ignored.
-    const audience = a.audience === undefined ? undefined : parseAudience(a.audience);
+    const audience = a.audience === undefined ? undefined : parseAudience(a.audience, name);
     if (audience === null) return null;
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...(a.caps ?? {}) }, ...(audience ? { audience } : {}) };
   }
