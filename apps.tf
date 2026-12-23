@@ -40,7 +40,7 @@ locals {
 
   apps_ceilings = {
     month_usd             = 50
-    app_month_usd         = 20
+    app_month_usd         = 45
     player_day_usd        = 5
     images_per_player_day = 20
     texts_per_player_day  = 40
@@ -97,12 +97,12 @@ variable "apps_config" {
     condition = try(alltrue([
       for app in values(jsondecode(var.apps_config).apps) : alltrue([
         for cap in [
-          { value = try(app.caps.ai_usd_per_app_month, 0), max = 20 },
+          { value = try(app.caps.ai_usd_per_app_month, 0), max = 45 },
           { value = try(app.caps.ai_usd_per_player_day, 0), max = 5 },
         ] : cap.value == tonumber(cap.value) && cap.value >= 0 && cap.value <= cap.max
       ])
     ]), false)
-    error_message = "caps.ai_usd_per_app_month must be a number from 0 to 20 and caps.ai_usd_per_player_day from 0 to 5."
+    error_message = "caps.ai_usd_per_app_month must be a number from 0 to 45 and caps.ai_usd_per_player_day from 0 to 5."
   }
 }
 

@@ -841,7 +841,7 @@ run "apps_platform" {
 
   assert {
     condition = (
-      local.apps_ceilings == { month_usd = 50, app_month_usd = 20, player_day_usd = 5, images_per_player_day = 20, texts_per_player_day = 40 } &&
+      local.apps_ceilings == { month_usd = 50, app_month_usd = 45, player_day_usd = 5, images_per_player_day = 20, texts_per_player_day = 40 } &&
       aws_ssm_parameter.apps_config.type == "SecureString" &&
       aws_ssm_parameter.apps_origin_secret.type == "SecureString" &&
       aws_ssm_parameter.apps_ref_secret.type == "SecureString" &&
@@ -912,6 +912,25 @@ run "apps_config_over_ceiling" {
   expect_failures = [var.apps_config]
 }
 
+run "apps_config_app_month_over_ceiling" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = ["did:plc:abcdefghijklmnopqrstuvwx"]
+          caps           = { ai_usd_per_app_month = 45.01, ai_usd_per_player_day = 5 }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
 run "apps_config_bad_did" {
   command = plan
 
@@ -943,7 +962,7 @@ run "apps_config_valid" {
         night-shift = {
           enabled        = true
           allowlist_dids = ["did:plc:abcdefghijklmnopqrstuvwx", "did:web:example.com"]
-          caps           = { ai_usd_per_app_month = 20, ai_usd_per_player_day = 5 }
+          caps           = { ai_usd_per_app_month = 45, ai_usd_per_player_day = 5 }
         }
         box-breathing = {
           enabled        = false
