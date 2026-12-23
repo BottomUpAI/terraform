@@ -113,19 +113,21 @@ variable "apps_config" {
       for app in values(jsondecode(var.apps_config).apps) :
       !can(app.audience) ? true : (
         alltrue([for k in keys(app.audience) : contains(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add"], k)]) &&
-        alltrue([for u in try(app.audience.lists, []) : can(regex("^at://did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})/app\\.bsky\\.graph\\.list/[A-Za-z0-9._~:-]{1,512}$", u))]) &&
-        alltrue([for u in try(app.audience.starter_packs, []) : can(regex("^at://did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})/app\\.bsky\\.graph\\.starterpack/[A-Za-z0-9._~:-]{1,512}$", u))]) &&
-        alltrue([for u in try(app.audience.mutuals_of, []) : can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$", u))]) &&
-        alltrue([for u in try(app.audience.deny_dids, []) : can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$", u))]) &&
+        # Each is a list of distinct strings (a map or a repeat is refused by the Lambda, so the plan must refuse it first).
+        alltrue([for f in ["lists", "starter_packs", "mutuals_of", "block_lists", "deny_dids"] : !can(app.audience[f]) ? true : (can(tolist(app.audience[f])) && length(distinct(tolist(app.audience[f]))) == length(tolist(app.audience[f])))]) &&
+        alltrue([for u in try(app.audience.lists, []) : can(regex("^at://did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)/app\\.bsky\\.graph\\.list/[A-Za-z0-9._~:-]{1,512}$", u))]) &&
+        alltrue([for u in try(app.audience.starter_packs, []) : can(regex("^at://did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)/app\\.bsky\\.graph\\.starterpack/[A-Za-z0-9._~:-]{1,512}$", u))]) &&
+        alltrue([for u in try(app.audience.mutuals_of, []) : can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$", u))]) &&
+        alltrue([for u in try(app.audience.deny_dids, []) : can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$", u))]) &&
         length(try(app.audience.deny_dids, [])) <= 50 &&
         length(try(app.audience.lists, [])) + length(try(app.audience.starter_packs, [])) + length(try(app.audience.mutuals_of, [])) <= 12 &&
         length(try(app.audience.block_lists, [])) <= 12 &&
         # A block list wins over everything, so every one must be a list the named owner owns.
         (length(try(app.audience.block_lists, [])) == 0 || (
-          can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$", app.audience.owner_did)) &&
+          can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$", app.audience.owner_did)) &&
           alltrue([for u in try(app.audience.block_lists, []) : startswith(u, "at://${try(app.audience.owner_did, "")}/app.bsky.graph.list/") && can(regex("^at://[^/]+/app\\.bsky\\.graph\\.list/[A-Za-z0-9._~:-]{1,512}$", u))])
         )) &&
-        (!can(app.audience.owner_did) || can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$", app.audience.owner_did))) &&
+        (!can(app.audience.owner_did) || can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$", app.audience.owner_did))) &&
         (!can(app.audience.max_add) || try(app.audience.max_add == floor(app.audience.max_add) && app.audience.max_add >= 0 && app.audience.max_add <= 500, false)) &&
         # Something to admit or to refuse.
         (length(try(app.audience.lists, [])) + length(try(app.audience.starter_packs, [])) + length(try(app.audience.mutuals_of, [])) + length(try(app.audience.block_lists, [])) + length(try(app.audience.deny_dids, [])) > 0)
@@ -228,7 +230,8 @@ resource "aws_ssm_parameter" "apps_config" {
   # so this holds a few dozen people at most; at 4000 bytes the plan says so, not SSM's apply.
   lifecycle {
     precondition {
-      condition     = length(jsonencode(merge(jsondecode(var.apps_config), { ceilings = local.apps_ceilings }))) <= 4000
+      # SSM counts bytes, Terraform's length() counts characters: base64 of the text is 4 characters per 3 bytes.
+      condition     = length(base64encode(jsonencode(merge(jsondecode(var.apps_config), { ceilings = local.apps_ceilings })))) <= 5336
       error_message = "apps_config is over 4000 bytes: an SSM standard parameter holds 4096. Put people in an audience (lists, starter packs, mutuals), not in allowlist_dids."
     }
   }
@@ -495,5 +498,34 @@ resource "aws_cloudwatch_metric_alarm" "apps_audience_failed" {
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
+}
+
+resource "aws_cloudwatch_log_metric_filter" "apps_audience_ok" {
+  name           = "apps-audience-ok"
+  log_group_name = aws_cloudwatch_log_group.apps_platform.name
+  pattern        = "\"audience_ok\""
+
+  metric_transformation {
+    name      = "AudienceRefreshOk"
+    namespace = "AppsPlatform"
+    value     = "1"
+  }
+}
+
+# No successful refresh for three hours, for any reason (a timeout, a crash and a missing schedule leave no line of their own).
+# While no app has an audience this is in alarm; it tells no one unless a topic is set.
+resource "aws_cloudwatch_metric_alarm" "apps_audience_stale" {
+  alarm_name          = "apps-audience-stale"
+  alarm_description   = "No audience refresh has succeeded for three hours. The last good list is still in use (platform/AUDIENCE.md). Always in alarm while no app has an audience."
+  namespace           = "AppsPlatform"
+  metric_name         = "AudienceRefreshOk"
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
   alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
 }

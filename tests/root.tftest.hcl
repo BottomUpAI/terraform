@@ -1124,6 +1124,88 @@ run "apps_config_audience_max_add_too_big" {
   expect_failures = [var.apps_config]
 }
 
+run "apps_config_audience_duplicate_and_map_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { lists = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc", "at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc"] }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_map_instead_of_list" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { deny_dids = { a = "did:plc:abcdefghijklmnopqrstuvwx" } }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_did_web_port" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { deny_dids = ["did:web:example.com%3A8443"] }
+        }
+      }
+    })
+  }
+
+  assert {
+    condition     = length(jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).apps["night-shift"].audience.deny_dids) == 1
+    error_message = "a did:web with a port is a valid DID in an audience"
+  }
+}
+
+run "apps_config_at_the_4000_byte_limit" {
+  command = plan
+
+  variables {
+    # About 3,300 bytes of DIDs plus the ceilings: under the limit.
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = [for i in range(80) : "did:plc:${substr("abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz", i % 8, 24)}"]
+        }
+      }
+    })
+  }
+
+  assert {
+    condition     = length(jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).apps["night-shift"].allowlist_dids) == 80
+    error_message = "a config under 4000 bytes is accepted"
+  }
+}
+
 run "apps_config_over_4000_bytes" {
   command = plan
 
@@ -1152,7 +1234,12 @@ run "apps_audience_refresh_schedule" {
       aws_lambda_permission.apps_audience_events.principal == "events.amazonaws.com" &&
       aws_cloudwatch_metric_alarm.apps_audience_held.threshold == 1 &&
       aws_cloudwatch_metric_alarm.apps_audience_failed.datapoints_to_alarm == 3 &&
-      length(aws_cloudwatch_metric_alarm.apps_audience_held.alarm_actions) == 0
+      length(aws_cloudwatch_metric_alarm.apps_audience_held.alarm_actions) == 0 &&
+      # The Lambda's log lines are text, so the filters are quoted terms (a JSON pattern would never match).
+      aws_cloudwatch_log_metric_filter.apps_audience_held.pattern == "\"audience_held\"" &&
+      aws_cloudwatch_log_metric_filter.apps_audience_failed.pattern == "\"audience_failed\"" &&
+      aws_cloudwatch_log_metric_filter.apps_audience_ok.pattern == "\"audience_ok\"" &&
+      aws_cloudwatch_metric_alarm.apps_audience_stale.treat_missing_data == "breaching"
     )
     error_message = "the audience refresh is hourly, calls the function with only the refresh event, and its alarms exist (no topic by default)"
   }

@@ -19861,9 +19861,11 @@ var MAX_PAGES = 100;
 var CACHE_SECONDS = 60;
 var RETRIES = 2;
 var REFRESH_DEADLINE_MS = 15e4;
-var DID_RE = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$/;
-var LIST_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}))\/app\.bsky\.graph\.list\/([A-Za-z0-9._~:-]{1,512})$/;
-var PACK_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}))\/app\.bsky\.graph\.starterpack\/([A-Za-z0-9._~:-]{1,512})$/;
+var MAX_ITEM_BYTES = 3e5;
+var itemBytes = (dids) => dids.reduce((n, d) => n + d.length + 3, 0);
+var DID_RE = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
+var LIST_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(?:%3[aA][0-9]{1,5})?))\/app\.bsky\.graph\.list\/([A-Za-z0-9._~:-]{1,512})$/;
+var PACK_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(?:%3[aA][0-9]{1,5})?))\/app\.bsky\.graph\.starterpack\/([A-Za-z0-9._~:-]{1,512})$/;
 var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isDid = (v) => typeof v === "string" && DID_RE.test(v);
 var audiencePk = (app) => `audience#${app}`;
@@ -19901,9 +19903,11 @@ function parseAudience(raw) {
     ...packs.map((uri) => ({ kind: "pack", uri })),
     ...mutuals.map((did) => ({ kind: "mutuals", did }))
   ];
+  sources.sort((a, b) => (a.kind + (a.uri ?? a.did)).localeCompare(b.kind + (b.uri ?? b.did)));
   if (sources.length === 0 && blocks.length === 0 && deny.length === 0) return null;
   return { sources, block_lists: blocks, owner_did: ownerDid, deny_dids: deny, max_add: maxAdd };
 }
+var blocksSig = (spec) => createHash("sha256").update(JSON.stringify([...spec.block_lists].sort())).digest("hex").slice(0, 16);
 function sourcesSig(spec) {
   const parts = spec.sources.map((s) => `${s.kind}:${s.uri ?? s.did}`).sort();
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
@@ -19956,10 +19960,10 @@ async function mutualsOf(bsky, did, ctx) {
 }
 var sourceMembers = (bsky, s, ctx) => s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
 var sorted = (set) => [...set].sort();
-async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSleep } = {}) {
+async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
   const { db, bsky, clock } = deps;
   const at = clock.now();
-  const ctx = { signal: AbortSignal.timeout(REFRESH_DEADLINE_MS), sleep };
+  const ctx = { signal: AbortSignal.timeout(deadlineMs), sleep };
   const prevStatus = await db.get(audiencePk(app), STATUS_SK);
   const failStreak = Number.isSafeInteger(prevStatus?.fail_streak) ? prevStatus.fail_streak : 0;
   const result = { at, outcome: "ok" };
@@ -19973,6 +19977,7 @@ async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSlee
     return { ...result, outcome, ...reason ? { reason } : {}, ...counts2 };
   };
   let deniedCount;
+  let blocksTrouble = null;
   if (spec.block_lists.length > 0 || spec.deny_dids.length > 0) {
     const denied = new Set(spec.deny_dids);
     let denyOk = true;
@@ -19984,14 +19989,20 @@ async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSlee
         denyOk = false;
       }
     }
-    if (denyOk) {
-      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(denied), count: denied.size, built_at: at });
+    const prevDenied = await db.get(audiencePk(app), DENIED_SK);
+    if (!denyOk) {
+      blocksTrouble = ["failed", "audience_failed", { block_lists_unread: true }];
+    } else if (itemBytes([...denied]) > MAX_ITEM_BYTES) {
+      blocksTrouble = ["failed", "audience_too_big", { denied: denied.size }];
+    } else if (!accept && prevDenied?.sig === blocksSig(spec) && prevDenied.count >= 10 && denied.size < Math.ceil(prevDenied.count * SHRINK_FLOOR)) {
+      blocksTrouble = ["held", "audience_shrunk", { denied: denied.size, denied_was: prevDenied.count }];
+    } else {
+      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(denied), count: denied.size, sig: blocksSig(spec), built_at: at });
       deniedCount = denied.size;
-    } else if (!await db.get(audiencePk(app), DENIED_SK)) {
-      return finish2("failed", "audience_failed", { block_lists_unread: true });
     }
   }
   const blockCounts = deniedCount === void 0 ? {} : { denied: deniedCount };
+  if (blocksTrouble) return finish2(blocksTrouble[0], blocksTrouble[1], blocksTrouble[2]);
   if (spec.sources.length === 0) return finish2("ok", void 0, { count: 0, ...blockCounts });
   const perSource = [];
   try {
@@ -20009,7 +20020,10 @@ async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSlee
   const removed = prev ? [...prevSet].filter((d) => !union.has(d)).length : 0;
   const perAdded = perSource.map((s) => [...s].filter((d) => !prevSet.has(d)).length);
   const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
-  if (union.size > MAX_MEMBERS) return finish2("held", "audience_too_big", info);
+  if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return finish2("held", "audience_too_big", info);
+  if (accept && prevStatus?.outcome === "held" && Number.isSafeInteger(prevStatus.count) && union.size > prevStatus.count + spec.max_add) {
+    return finish2("held", "audience_growth", info);
+  }
   if (!accept) {
     if (sameSources) {
       const shrunk = counts.some((n, i) => prev.per_source[i] > 0 && (n === 0 || prev.per_source[i] >= 10 && n < Math.ceil(prev.per_source[i] * SHRINK_FLOOR)));
@@ -20026,10 +20040,17 @@ async function refreshAudiences(deps, { app, accept = false, sleep } = {}) {
   const out = {};
   if (!config) return { error: "config unreadable" };
   if (accept && typeof app !== "string") return { error: "accept needs an app" };
+  const end = Date.now() + 24e4;
   for (const [name, a] of Object.entries(config.apps)) {
     if (app !== void 0 && name !== app || !a.audience) continue;
+    const left = Math.min(REFRESH_DEADLINE_MS, end - Date.now());
+    if (left < 1e4) {
+      log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: name, call: "audience refresh", outcome: "audience_failed", reason: "audience_failed" });
+      out[name] = { outcome: "failed", reason: "audience_failed", skipped: true };
+      continue;
+    }
     try {
-      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, sleep });
+      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, sleep, deadlineMs: left });
     } catch {
       log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: name, call: "audience refresh", outcome: "audience_failed", reason: "store_failed" });
       out[name] = { outcome: "failed", reason: "store_failed" };
@@ -20048,7 +20069,8 @@ async function loadAudience(db, clock, app) {
   const value = {
     members: new Set(Array.isArray(m?.dids) ? m.dids.filter(isDid) : []),
     denied: new Set(Array.isArray(d?.dids) ? d.dids.filter(isDid) : []),
-    deniedKnown: Boolean(d)
+    deniedKnown: Boolean(d),
+    deniedSig: typeof d?.sig === "string" ? d.sig : null
   };
   cache2.set(app, { value, at: now2 });
   return value;
@@ -20056,11 +20078,12 @@ async function loadAudience(db, clock, app) {
 function withAudience(settings, spec, stored) {
   const base = settings.allowlist;
   const deny = new Set(spec.deny_dids);
-  const open = spec.block_lists.length === 0 || stored.deniedKnown;
+  const blocks = spec.block_lists.length > 0;
+  const open = !blocks || stored.deniedKnown && stored.deniedSig === blocksSig(spec);
   return {
     ...settings,
     allowlist: {
-      has: (did) => typeof did === "string" && !deny.has(did) && !stored.denied.has(did) && (base.has(did) || open && stored.members.has(did))
+      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && (base.has(did) || open && stored.members.has(did))
     }
   };
 }
@@ -35097,12 +35120,12 @@ var NOT_INVITED_MESSAGE = "This game is shared with people in the Simcluster com
 var escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 function notInvited(req) {
   const accept = String(req.headers?.accept ?? "");
-  if (/\btext\/html\b/i.test(accept)) {
-    const title = escapeHtml(text2(req.manifest?.title, 80) || "This game");
-    const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font:18px/1.5 system-ui,sans-serif;max-width:32rem;margin:12vh auto;padding:0 1.25rem;color:#222;background:#fafaf7}h1{font-size:1.4rem}a{color:#245}</style></head><body><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></body></html>`;
-    return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };
+  if (/\bapplication\/json\b/i.test(accept) && !/\btext\/html\b/i.test(accept)) {
+    return { status: 403, body: { error: "not invited", message: NOT_INVITED_MESSAGE } };
   }
-  return { status: 403, body: { error: "not invited", message: NOT_INVITED_MESSAGE } };
+  const title = escapeHtml(text2(req.manifest?.title, 80) || "This game");
+  const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></main></body></html>`;
+  return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };
 }
 var unavailable2 = () => failure(503, "platform unavailable");
 var text2 = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";

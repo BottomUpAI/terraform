@@ -7,6 +7,7 @@ import { createHandler } from "../src/handler.mjs";
 import { loadConfig } from "../src/config.mjs";
 import {
   DENIED_SK,
+  blocksSig,
   MAX_MEMBERS,
   MEMBERS_SK,
   STATUS_SK,
@@ -139,7 +140,8 @@ test("a refresh takes the union of lists, packs and mutuals, and stores it sorte
   const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
   assert.equal(r.outcome, "ok");
   assert.equal(r.count, 20); // 0..14 and the mutuals 105..109
-  assert.deepEqual(r.per_source, [10, 10, 5]);
+  // Sources are kept in one canonical order (kind, then address): the two lists, the mutuals, the pack.
+  assert.deepEqual(r.per_source, [10, 5, 10]);
   const stored = await members(s.db);
   assert.equal(stored.length, 20);
   assert.deepEqual(stored, [...stored].sort());
@@ -295,7 +297,7 @@ test("a list that never ends, an answer of the wrong shape, and a pack without a
     const s = setup(g);
     const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
     assert.equal(r.outcome, "failed", JSON.stringify(answer));
-    assert.equal(r.appview_reason, "malformed" === r.appview_reason ? "malformed" : r.appview_reason);
+    assert.equal(r.appview_reason, "malformed", JSON.stringify(answer));
   }
   const g = graph();
   g.get = async () => ({ starterPack: { uri: "x" } });
@@ -322,9 +324,11 @@ test("a block list he owns is stored on its own and survives a held or failed au
   g.fail = (nsid, p) => { if (p.list === LIST(1)) throw new Error("down"); };
   assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "failed");
   assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).dids.length, 3);
-  // The block list can't be read: the last denied set stays, and the audience still refreshes.
+  // The block list can't be read: the last denied set stays, and the refresh says it failed (and the audience is not refreshed).
   g.fail = (nsid, p) => { if (p.list === OWN_LIST(1)) throw new Error("down"); };
-  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "ok");
+  const bad = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(bad.outcome, "failed");
+  assert.equal(bad.block_lists_unread, true);
   assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).dids.length, 3);
 });
 
@@ -378,11 +382,12 @@ test("refresh logs and the stored status carry counts only, never a DID or handl
 const audiencePlatform = ({ audience, allow = [DID_A], stored } = {}) => {
   const config = testConfig({ apps: { [APP]: { enabled: true, allowlist_dids: allow, caps: {}, audience } } });
   const p = testPlatform({ config });
-  return p;
+  return { ...p, config };
 };
-const store = async (p, { members: m, denied }) => {
+const store = async (p, { members: m, denied, sig }) => {
+  const spec = parseAudience(p.config.apps[APP].audience);
   if (m) await p.db.put({ pk: audiencePk(APP), sk: MEMBERS_SK, dids: m, count: m.length });
-  if (denied) await p.db.put({ pk: audiencePk(APP), sk: DENIED_SK, dids: denied, count: denied.length });
+  if (denied) await p.db.put({ pk: audiencePk(APP), sk: DENIED_SK, dids: denied, count: denied.length, sig: sig ?? blocksSig(spec) });
 };
 
 test("a stored member is let in by a session and a stranger is not; allowlist_dids still count", async () => {
@@ -511,4 +516,110 @@ test("all sources together may add twice max_add, not more", async () => {
   assert.equal(r.added, 24);
   g.lists[LIST(3)] = range(200, 210); // +16 in all
   assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "ok");
+});
+
+test("a block list added to the config but unreadable never opens the audience to the people on it (the review's repro)", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const BAD = d(40);
+  const g = graph({ lists: { [LIST(1)]: range(30, 50) } });
+  const s = setup(g);
+  // First, deny_dids only: a denied item is stored.
+  const first = parseAudience({ lists: [LIST(1)], deny_dids: [d(1)], max_add: 50 });
+  await refreshApp(s.deps, APP, first, { sleep: noSleep });
+  // Now he adds a block list that names BAD, and it can't be read (a mistyped key).
+  const second = parseAudience({ lists: [LIST(1)], deny_dids: [d(1)], block_lists: [OWN_LIST(9)], owner_did: OWNER, max_add: 50 });
+  const r = await refreshApp(s.deps, APP, second, { sleep: noSleep });
+  assert.equal(r.outcome, "failed");
+  assert.equal(r.block_lists_unread, true);
+  // The stored denied item came from other block lists: the audience stays shut.
+  const { withAudience } = await import("../src/audience.mjs");
+  const stored = await loadAudience(s.db, s.clock, APP);
+  const settings = withAudience({ allowlist: new Set() }, second, stored);
+  assert.equal(settings.allowlist.has(BAD), false);
+  assert.equal(settings.allowlist.has(d(35)), false, "the audience admits no one until the block lists are read");
+  // Once it can be read, BAD is denied and the others are in.
+  g.lists[OWN_LIST(9)] = [BAD];
+  assert.equal((await refreshApp(s.deps, APP, second, { accept: true, sleep: noSleep })).outcome, "ok");
+  s.clock.advance(61);
+  const after = withAudience({ allowlist: new Set() }, second, await loadAudience(s.db, s.clock, APP));
+  assert.equal(after.allowlist.has(BAD), false);
+  assert.equal(after.allowlist.has(d(35)), true);
+});
+
+test("a block list that suddenly reads much shorter is held, not stored (the AppView may leave accounts out)", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const g = graph({ lists: { [LIST(1)]: range(0, 5), [OWN_LIST(1)]: range(100, 120) } });
+  const s = setup(g);
+  const sp = parseAudience({ lists: [LIST(1)], block_lists: [OWN_LIST(1)], owner_did: OWNER });
+  await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  g.lists[OWN_LIST(1)] = range(100, 110); // 20 -> 10
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.outcome, "held");
+  assert.equal(r.reason, "audience_shrunk");
+  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).count, 20, "the longer denied set stays");
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep })).outcome, "ok");
+  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).count, 10);
+});
+
+test("a denied set stops denying once the config no longer names block lists", async () => {
+  const p = audiencePlatform({ audience: { lists: [LIST(1)], deny_dids: [d(2)] }, allow: [] });
+  await store(p, { members: [DID_B], denied: [DID_B], sig: "stale" });
+  const st = async (cookie) => (await p.platform.handle(request({ cookies: await signIn(p.db, p.clock, { did: DID_B, cookie }) }))).status;
+  assert.equal(await st("1"), 200, "a leftover denied item with no block lists in the config denies no one");
+});
+
+test("an accept answers what was held: a list that grew a lot since is held again", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const g = graph({ lists: { [LIST(1)]: range(0, 60) } });
+  const s = setup(g);
+  const sp = parseAudience({ lists: [LIST(1)], max_add: 25 });
+  const held = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(held.outcome, "held");
+  assert.equal(held.count, 60);
+  g.lists[LIST(1)] = range(0, 400); // edited after he looked
+  const again = await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  assert.equal(again.outcome, "held");
+  assert.equal(await members(s.db), null);
+  g.lists[LIST(1)] = range(0, 70); // within max_add of what he saw
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep })).outcome, "ok");
+});
+
+test("reordering the sources in the config is not a change of sources and shrinks nothing", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const g = graph({ lists: { [LIST(1)]: range(0, 30), [LIST(2)]: range(100, 105) } });
+  const s = setup(g);
+  await refreshApp(s.deps, APP, parseAudience({ lists: [LIST(1), LIST(2)], max_add: 100 }), { sleep: noSleep });
+  const r = await refreshApp(s.deps, APP, parseAudience({ lists: [LIST(2), LIST(1)], max_add: 100 }), { sleep: noSleep });
+  assert.equal(r.outcome, "ok");
+  assert.equal(parseAudience({ lists: [LIST(2), LIST(1)] }).sources[0].uri, parseAudience({ lists: [LIST(1), LIST(2)] }).sources[0].uri);
+});
+
+test("a did:web with a port can be denied and listed like any other", () => {
+  const web = "did:web:example.com%3A8443";
+  assert.ok(parseAudience({ lists: [LIST(1)], deny_dids: [web] }));
+  assert.ok(parseAudience({ mutuals_of: [web] }));
+});
+
+test("an audience too big for a table item is held whatever the DIDs look like", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const long = (n) => `did:web:${"a".repeat(240)}${n}.example`;
+  const g = graph({ lists: { [LIST(1)]: Array.from({ length: 1500 }, (_, i) => long(i)) } });
+  const s = setup(g);
+  const r = await refreshApp(s.deps, APP, spec({ max_add: 500 }), { accept: true, sleep: noSleep });
+  assert.equal(r.reason, "audience_too_big");
+  assert.equal(await members(s.db), null);
+});
+
+test("several apps share one budget: an app that finds under 10 s of it left is skipped and says so", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (l) => lines.push(String(l)));
+  const g = graph({ lists: { [LIST(1)]: range(0, 3) } });
+  const config = testConfig({ apps: { [APP]: { enabled: true, allowlist_dids: [], caps: {}, audience: { lists: [LIST(1)] } } } });
+  const p = testPlatform({ config, bsky: g });
+  const t0 = Date.now();
+  let calls = 0;
+  t.mock.method(Date, "now", () => (calls++ === 0 ? t0 : t0 + 235_000)); // the budget is nearly gone when the app's turn comes
+  const out = await refreshAudiences(p.deps, { sleep: noSleep });
+  assert.deepEqual(out[APP], { outcome: "failed", reason: "audience_failed", skipped: true });
+  assert.ok(lines.some((l) => l.includes("audience_failed")));
 });

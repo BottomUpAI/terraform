@@ -279,14 +279,19 @@ test("not invited is 403 and writes nothing", async (t) => {
   const writes = recordWrites(p.db);
   const r = await login(p.platform, "stranger.test");
   assert.equal(r.status, 403);
-  assert.deepEqual(body(r), { error: "not invited", message: NOT_INVITED_MESSAGE });
+  // CloudFront forwards no Accept, so a navigation gets the page; JSON is for a caller that asks for it.
+  assert.equal(r.status, 403);
+  assert.match(r.headers["content-type"], /^text\/html/);
+  assert.match(r.body, /isn't open to your account yet/);
+  const asJson = await p.platform.handle(request({ path: LOGIN, query: { handle: "stranger.test" }, headers: { accept: "application/json" } }));
+  assert.deepEqual(body(asJson), { error: "not invited", message: NOT_INVITED_MESSAGE });
   // Only the IP counter was touched; it already existed.
   assert.ok([...writes].every((k) => k.startsWith("rate#ip#")), [...writes].join(","));
   assert.equal(writes.size, 1);
   assert.equal(p.oauth.authorized.length, 0, "no authorization started");
   assert.equal(p.oauth.clients.length, 0);
   assert.equal(p.ssm.puts.length, 0, "no key made");
-  assert.deepEqual(p.handles.calls, ["nobody.test", "stranger.test"]);
+  assert.deepEqual(p.handles.calls, ["nobody.test", "stranger.test", "stranger.test"]);
 });
 
 test("unresolvable handle is 400", async (t) => {
@@ -340,7 +345,8 @@ test("callback rechecks the DID", async (t) => {
   p.clock.advance(61); // past the config cache
   const cb = await p.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(r).value } }));
   assert.equal(cb.status, 403);
-  assert.deepEqual(body(cb), { error: "not invited", message: NOT_INVITED_MESSAGE });
+  assert.equal(cb.status, 403);
+  assert.match(cb.body, /isn't open to your account yet/);
   assert.equal(sessionCookie(cb), null);
   assert.equal(await p.db.get(playerPk(APP, DID_A), "account"), null);
   assert.equal(p.oauth.signOuts, 1, "the token is still signed out");
@@ -1206,7 +1212,7 @@ test("a person in the stored audience can sign in end to end; everyone else is t
   assert.equal(r.status, 302);
   assert.ok(sessionCookie(r));
   // DID_C is in no list.
-  const no = await login(p.platform, "stranger.test");
+  const no = await p.platform.handle(request({ path: LOGIN, query: { handle: "stranger.test" }, headers: { accept: "application/json" } }));
   assert.equal(no.status, 403);
   assert.deepEqual(body(no), { error: "not invited", message: NOT_INVITED_MESSAGE });
   assert.equal(p.oauth.authorized.length, 1, "nothing started for the stranger");
@@ -1227,19 +1233,25 @@ test("a browser that navigates to login as a stranger gets a kind page: no names
   const p = audiencePlayers({ stored: [] });
   await p.ready();
   const writes = recordWrites(p.db);
-  const r = await p.platform.handle(request({ path: LOGIN, query: { handle: "stranger.test" }, headers: { accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8" } }));
+  // No Accept header at all, as CloudFront forwards it.
+  const r = await p.platform.handle(request({ path: LOGIN, query: { handle: "stranger.test" } }));
   assert.equal(r.status, 403);
   assert.match(r.headers["content-type"], /^text\/html; charset=utf-8$/);
   assert.equal(r.headers["cache-control"], "no-store");
   assert.match(r.body, /isn't open to your account yet/);
   assert.match(r.body, /ask whoever shared the link/);
   assert.match(r.body, /write to the maker on Bluesky and ask to be added/);
-  assert.doesNotMatch(r.body, /did:|stranger|@/);
+  assert.doesNotMatch(r.body, /did:|stranger|@|<style|style=|<script/);
   assert.ok([...writes].every((k) => k.startsWith("rate#ip#")), "nothing but the rate counter written");
   // The same words for someone on the block list: the page says nothing about why.
   const q = audiencePlayers({ stored: [DID_B], denied: [DID_B], audience: { lists: [AUD_LIST], block_lists: ["at://did:plc:listownerxxxxxxxxxxxxxxx/app.bsky.graph.list/blk"], owner_did: "did:plc:listownerxxxxxxxxxxxxxxx" } });
   await q.ready();
-  const rb = await q.platform.handle(request({ path: LOGIN, query: { handle: "player-b.test" }, headers: { accept: "text/html" } }));
+  const rb = await q.platform.handle(request({ path: LOGIN, query: { handle: "player-b.test" } }));
   assert.equal(rb.status, 403);
-  assert.equal(rb.body, r.body.replace(/Night Shift/g, "Night Shift"));
+  assert.equal(rb.body, r.body);
+  // A title with markup is escaped, never written as markup.
+  const { notInvited } = await import("../src/auth.mjs");
+  const hostile = notInvited({ headers: {}, manifest: { title: `<img src=x onerror=alert(1)>"&'` } });
+  assert.doesNotMatch(hostile.body, /<img/);
+  assert.match(hostile.body, /&lt;img src=x onerror=alert\(1\)&gt;&quot;&amp;&#39;/);
 });

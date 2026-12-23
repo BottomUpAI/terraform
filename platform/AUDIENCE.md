@@ -42,18 +42,20 @@ A DID may sign in, and keep a session, when it is in `allowlist_dids` **or** in 
 
 Every hour, and when someone invokes it (below), for each app with an audience:
 
-1. Reads the block lists and stores them on their own, whatever happens next. A block list that can't be read keeps the last stored one (it never stores an empty one in its place).
+1. Reads the block lists and stores them on their own, whatever happens next. A block list that can't be read, is too big for a table item, or reads under 70% of what it did (the public AppView may leave out accounts that block each other, so a short read is suspect) keeps the last stored denied set and **stops the refresh**: `failed`, or `held` for the short read. And until a denied set read from exactly the block lists in the config is stored, **the audience admits no one** (`allowlist_dids` still do).
 2. Reads every source (retries twice, a 150 s limit for the whole refresh). **Any source that can't be read completely** (an error, a malformed answer, a list cut at 10,000 members, a deleted pack) leaves the last good list untouched. Status `failed`.
 3. Compares with the last good list **while the sources in the config are unchanged**: a source that shrank below 70% of what it had (or to nothing), or a list that lost more than 30% plus 3 of its people, is **held**. A source that adds more than `max_add` people who were not in the list before is **held**, and so is a refresh that adds more than twice `max_add` in all: a pack someone else edits can't flood the audience. An audience over 5,000 is held.
-4. With no list yet, or after the sources change in the config, there is nothing to compare with: every member counts as "added", so a first refresh above `max_add` is held until a person **accepts** it. That is the attended seeding.
+4. With no list yet there is nothing to compare with: every member counts as "added", so a first refresh above `max_add` is held until a person **accepts** it. That is the attended seeding. After the sources change in the config, additions are counted against the people already listed and the shrink check is skipped (they are not the same sources).
 
-A held refresh changes nothing but the status item, logs `audience_held` (the CloudWatch alarm `apps-audience-held` counts it), and the last good list stays in use. A person accepts it after looking at the sources: invoke with `accept` (the accept step below). `accept` lets through a growth or shrink hold only. It never lets through a failed read or an audience over 5,000. Three failed hours in a row raise `apps-audience-failed`. **The alarms notify no one until `apps_alarm_topic_arn` names an SNS topic**; until then, `status` below is the place to look.
+A held refresh changes nothing but the status item, logs `audience_held` (the CloudWatch alarm `apps-audience-held` counts it), and the last good list stays in use. A person accepts it after looking at the sources: invoke with `accept` (the accept step below). `accept` re-reads the lists and lets a result through only if it is no bigger than what was held plus `max_add` (a list edited after he looked is held again). It lets through a growth or shrink hold only, never a failed read or an audience over its size limit (5,000 people, and about 300 KB for the item). Three failed hours in a row raise `apps-audience-failed`, and `apps-audience-stale` rises when no refresh has succeeded for three hours, whatever the reason (a timeout and a missing schedule leave no line of their own; it is always in alarm while no app has an audience). **The alarms notify no one until `apps_alarm_topic_arn` names an SNS topic**; until then, `status` below is the place to look.
+
+**Known limits, not fixed:** a pack someone else edits can still add up to `max_add` people an hour (twice that over all sources) without a hold, and can swap people in and out at that rate: the status item and the hourly counts are where that shows, and the block list is the fast lever. Adding just over the limit every hour keeps refreshes held, which freezes the list (removals don't apply) until a person accepts. And a `403` at sign-in tells anyone who can read a public pack that a member is on the block list or in `deny_dids`.
 
 Logs and the `status` item carry counts only (members, added, removed, per-source counts): no DID, no handle, no list address.
 
 ## What a player who isn't on the list sees
 
-A kind page (a browser that navigated to sign in) or the same words as JSON (`{"error":"not invited","message":...}`, for the app's own page to show): the game is shared with people in the Simcluster community and a few friends of its maker; their account isn't on the list yet; to play, ask whoever shared the link, or write to the maker on Bluesky and ask to be added. It names no one and contacts no one, nothing is stored, and it is the same for someone on the block list, so it says nothing about why.
+A kind page (sign-in and its callback are page navigations, and CloudFront forwards no `Accept` header, so the page is the default and has no inline style, because the platform's CSP is `default-src 'none'`), or the same words as JSON (`{"error":"not invited","message":...}`) for a caller that sends `Accept: application/json`: the game is shared with people in the Simcluster community and a few friends of its maker; their account isn't on the list yet; to play, ask whoever shared the link, or write to the maker on Bluesky and ask to be added. It names no one and contacts no one, nothing is stored, and it is the same for someone on the block list, so it says nothing about why.
 
 ## Off switches (all unchanged, and one more)
 
@@ -75,7 +77,7 @@ Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` tab
    ```
 
    It prints counts only: per source, the union, the block list, how many would be admitted. Exit 1 means a source could not be read or the audience is not valid. Check the numbers against the report (union of the packs and mutuals). Only public GETs are made.
-2. **Check and set the secret** exactly as `ATTENDED.md` section 1, steps 2 and 3 (`jq -e` check, then both `gh secret set`). Keep the file under 4,000 bytes (`wc -c "$cfg"`).
+2. **Check and set the secret** exactly as `ATTENDED.md` section 1, steps 2 and 3 (`jq -e` check, then both `gh secret set`). Keep the file under 3,800 bytes (`wc -c "$cfg"`): Terraform adds the ceilings, and the plan refuses a config over 4,000 bytes.
 3. **Check the account's Lambda concurrency before the apply.** This pull request reserves 25 concurrent executions for the platform (was 10; see "A burst of sign-ins" in the small-council plan): AWS refuses a reservation that leaves under 100 unreserved.
 
    ```sh
@@ -88,10 +90,10 @@ Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` tab
 
    ```sh
    aws lambda invoke --region us-east-1 --function-name apps-platform --cli-binary-format raw-in-base64-out \
-     --payload '{"audience_refresh":{"app":"<app>"}}' out.json && jq . out.json
+     --cli-read-timeout 300 --payload '{"audience_refresh":{"app":"<app>"}}' out.json && jq . out.json
    ```
 
-   The first refresh over `max_add` people answers `"outcome":"held","reason":"audience_growth"` with counts (`count`, `per_source`, `per_added`). That is expected. Compare `count` with step 1's union (minus the block list). Read the stored status as well (counts only):
+   The first refresh over `max_add` people answers `"outcome":"held","reason":"audience_growth"` with counts (`count`, `per_source`, `per_added`). That is expected. `count` is the whole audience stored, and the block list is applied at sign-in, so compare `count` with step 1's `union` (not "admitted"), and `denied` with the size of the block list on Bluesky itself: if it is much smaller, the public AppView is leaving accounts out and the refresh holds with `audience_shrunk`. An answer of `{}` means the app name is wrong or the app has no audience. Read the stored status as well (counts only):
 
    ```sh
    aws dynamodb get-item --region us-east-1 --table-name apps-platform \
@@ -101,17 +103,17 @@ Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` tab
 
    ```sh
    aws lambda invoke --region us-east-1 --function-name apps-platform --cli-binary-format raw-in-base64-out \
-     --payload '{"audience_refresh":{"app":"<app>","accept":true}}' out.json && jq . out.json
+     --cli-read-timeout 300 --payload '{"audience_refresh":{"app":"<app>","accept":true}}' out.json && jq . out.json
    ```
 
-   Expect `"outcome":"ok"`. A `"failed"` is a source that could not be read: nothing was stored; run it again, or read the Lambda log (`outcome":"audience_failed"`).
+   The accept re-reads the lists: compare its `count` and `added` with the held numbers (it is held again if the lists grew by more than `max_add` since). Expect `"outcome":"ok"`. A `"failed"` is a source that could not be read: nothing was stored; run it again, or read the Lambda log (`outcome":"audience_failed"`).
 7. **Check with one invited and one uninvited account.** Use an account that is on a list or a mutual (invited) and one that is on none (uninvited, a spare account). Neither is contacted by anyone. For each handle:
 
    ```sh
    # 302 to Bluesky's sign-in for an invited handle; 403 for an uninvited one.
    curl -s -o /dev/null -w '%{http_code}\n' "https://<app>.build.bitterbridge.net/_platform/v1/auth/login?handle=<handle>"
-   # The uninvited one's page and JSON: the kind words, no names.
-   curl -s -H 'accept: text/html' "https://<app>.build.bitterbridge.net/_platform/v1/auth/login?handle=<uninvited-handle>" | head -c 900
+   # The uninvited one's page (the default, as for a browser) and JSON: the kind words, no names.
+   curl -s "https://<app>.build.bitterbridge.net/_platform/v1/auth/login?handle=<uninvited-handle>" | head -c 900
    curl -s -H 'accept: application/json' "https://<app>.build.bitterbridge.net/_platform/v1/auth/login?handle=<uninvited-handle>"
    ```
 
