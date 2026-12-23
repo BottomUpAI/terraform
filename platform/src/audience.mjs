@@ -37,7 +37,8 @@
 //     70% of what it had (or to nothing), or a list that lost over 30% of its
 //     members (and more than 3), is held;
 //   - a source that adds more than max_add DIDs that were not in the list before
-//     is held (a list someone else edits can't flood the audience);
+//     is held, and so is a refresh that adds more than twice max_add in all (a list
+//     someone else edits can't flood the audience);
 //   - more than MAX_MEMBERS is held.
 // A held refresh keeps the last good list, records its counts in `status`, logs
 // outcome "audience_held" (the alarm in apps.tf watches that) and changes nothing.
@@ -287,7 +288,8 @@ export async function refreshApp(deps, app, spec, { accept = false, sleep = defa
       if (shrunk || (prevSet.size > 0 && removed > prevSet.size * REMOVED_SHARE + REMOVED_SLACK)) return finish("held", "audience_shrunk", info);
     }
     // Growing: from nothing, or from other sources, every DID is "added", so only a small seed passes alone.
-    if (perAdded.some((n) => n > spec.max_add)) return finish("held", "audience_growth", info);
+    // Each source may add max_add; all of them together twice that, so five lists can't each add the limit.
+    if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return finish("held", "audience_growth", info);
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return finish("held", "audience_shrunk", info);
 

@@ -20015,7 +20015,7 @@ async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSlee
       const shrunk = counts.some((n, i) => prev.per_source[i] > 0 && (n === 0 || prev.per_source[i] >= 10 && n < Math.ceil(prev.per_source[i] * SHRINK_FLOOR)));
       if (shrunk || prevSet.size > 0 && removed > prevSet.size * REMOVED_SHARE + REMOVED_SLACK) return finish2("held", "audience_shrunk", info);
     }
-    if (perAdded.some((n) => n > spec.max_add)) return finish2("held", "audience_growth", info);
+    if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return finish2("held", "audience_growth", info);
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return finish2("held", "audience_shrunk", info);
   await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at });
