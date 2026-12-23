@@ -115,7 +115,7 @@ export function testConfig(over = {}) {
     apps: {
       [APP]: { enabled: true, allowlist_dids: [DID_A, DID_B], caps: { ai_usd_per_app_month: 10, ai_usd_per_player_day: 1 } },
     },
-    ceilings: { month_usd: 50, app_month_usd: 20, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 },
+    ceilings: { month_usd: 50, app_month_usd: 45, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 },
     ...over,
   };
 }

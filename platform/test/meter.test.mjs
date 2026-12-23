@@ -265,10 +265,10 @@ test("db error refuses", async () => {
 });
 
 test("manifest cap above ceiling is clamped", () => {
-  const cfg = { caps: { app_month_usd: 20, player_day_usd: 5 } };
+  const cfg = { caps: { app_month_usd: 45, player_day_usd: 5 } };
   assert.deepEqual(effectiveCaps(cfg, { ai_usd_per_player_day: 9, ai_usd_per_app_month: 100 }), FULL);
   // Config is clamped as well, even if it skipped appSettings.
-  assert.deepEqual(effectiveCaps({ caps: { month_usd: 80, app_month_usd: 30, player_day_usd: 6 } }, undefined), FULL);
+  assert.deepEqual(effectiveCaps({ caps: { month_usd: 80, app_month_usd: 60, player_day_usd: 6 } }, undefined), FULL);
   // The lowest of the three wins.
   assert.deepEqual(effectiveCaps(cfg, { ai_usd_per_player_day: 0.5 }), { ...FULL, player_day_usd: 0.5 });
   assert.deepEqual(effectiveCaps({ caps: { app_month_usd: 3, player_day_usd: 1 } }, { ai_usd_per_player_day: 2, ai_usd_per_app_month: 4 }), {

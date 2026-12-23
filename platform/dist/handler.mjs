@@ -19810,7 +19810,7 @@ var INPUT_SLOTS = /* @__PURE__ */ new Map([
 ]);
 var CAP_LIMITS = /* @__PURE__ */ new Map([
   ["ai_usd_per_player_day", 5],
-  ["ai_usd_per_app_month", 20]
+  ["ai_usd_per_app_month", 45]
 ]);
 var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isInt = (v) => typeof v === "number" && Number.isInteger(v);
@@ -19961,7 +19961,7 @@ function validateManifest(data, rawBytesLength) {
 }
 
 // src/config.mjs
-var CEILINGS = Object.freeze({ month_usd: 50, app_month_usd: 20, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 });
+var CEILINGS = Object.freeze({ month_usd: 50, app_month_usd: 45, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 });
 var NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
 var CACHE_SECONDS = 60;
 var systemClock = { now: () => Math.floor(Date.now() / 1e3) };
