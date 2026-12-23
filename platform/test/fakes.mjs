@@ -2,7 +2,8 @@
 // SDK or the network. The SSM and S3 fakes have the same small interfaces as
 // the adapters in src/handler.mjs: ssm.getParameter(name) -> string,
 // s3.getObject(bucket, key) -> Buffer, s3.deleteObject(bucket, key) and
-// s3.listObjects(bucket, prefix) -> [key], all throwing on any failure.
+// s3.listObjects(bucket, prefix) -> [key], all throwing on any failure. s3.getObjectLimited(bucket, key,
+// {maxBytes, signal}) -> Buffer is the size-limited read of an audience file.
 import { readFileSync } from "node:fs";
 import { memoryDb } from "../src/db.mjs";
 import { createPlatform, playerPk, sessionPk } from "../src/app.mjs";
@@ -76,6 +77,25 @@ export function fakeS3(objects = {}) {
       if (v instanceof Error) throw v;
       if (v === undefined) throw Object.assign(new Error("no such key"), { name: "NoSuchKey" });
       return Buffer.from(v);
+    },
+    // The size-limited read audience files use (handler.mjs): a missing object throws NoSuchKey, an Error value
+    // throws it, a bigger object than maxBytes throws { reason: "too_big" }, and a key in `hang` never answers
+    // until the signal aborts (a stuck read).
+    hang: new Set(),
+    async getObjectLimited(bucket, key, { maxBytes, signal } = {}) {
+      s3.calls++;
+      const k = `${bucket}/${key}`;
+      if (s3.hang.has(k)) {
+        // (AbortSignal.timeout's timer doesn't keep the event loop alive, so this keeps it for the test.)
+        const keep = setInterval(() => {}, 1000);
+        await new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true })).finally(() => clearInterval(keep));
+      }
+      const v = s3.objects[k];
+      if (v instanceof Error) throw v;
+      if (v === undefined) throw Object.assign(new Error("no such key"), { name: "NoSuchKey" });
+      const b = Buffer.from(v);
+      if (b.length > maxBytes) throw Object.assign(new Error("object too big"), { reason: "too_big" });
+      return b;
     },
     // Like S3, deleting a missing object succeeds.
     async deleteObject(bucket, key) {

@@ -1,0 +1,493 @@
+// The audience_files source: Simcluster audience files read from the apps bucket by the hourly refresh.
+// Fake DIDs only; fake S3 and table; no network, no AWS.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  FILE_DENIED_SK,
+  FILE_MAX_AGE_SECONDS,
+  MEMBERS_SK,
+  STATUS_SK,
+  audiencePk,
+  judgeFile,
+  loadAudience,
+  parseAudience,
+  previewAudience,
+  refreshApp,
+  withAudience,
+} from "../src/audience.mjs";
+import { memoryDb } from "../src/db.mjs";
+import { APP, BUCKET, fakeS3, fixedClock } from "./fakes.mjs";
+
+const ALPHA = "abcdefghijklmnopqrstuvwxyz234567";
+const d = (n) => {
+  let s = "";
+  let x = n + 1;
+  while (s.length < 24) {
+    s = ALPHA[x % 32] + s;
+    x = Math.floor(x / 32);
+  }
+  return `did:plc:${s}`;
+};
+const range = (from, to) => Array.from({ length: to - from }, (_, i) => d(from + i)).sort();
+const KEY = `audience/${APP}.json`;
+const noSleep = async () => {};
+const NOW = 1_800_000_000;
+const iso = (t) => new Date(t * 1000).toISOString().replace(".000Z", "Z");
+const sha = (ds) => createHash("sha256").update(ds.join("\n"), "utf8").digest("hex");
+
+/** An audience file's bytes. `over` replaces fields (undefined removes one). */
+function file(dids, over = {}) {
+  const o = { v: 1, app: APP, generated_at: iso(NOW - 3600), expires_at: iso(NOW + 6 * 86400), source: "simcluster", level: "generous", count: dids.length, sha256: sha(dids), dids, deny: [], ...over };
+  for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k];
+  return Buffer.from(`${JSON.stringify(o)}\n`);
+}
+
+function setup(bytes, { clock = fixedClock(NOW) } = {}) {
+  const db = memoryDb({ clock });
+  const s3 = fakeS3(bytes === undefined ? {} : { [`${BUCKET}/${KEY}`]: bytes });
+  return { clock, db, s3, deps: { db, s3, clock, env: { BUCKET }, bsky: { get: async () => assert.fail("no Bluesky read expected") } } };
+}
+const put = (s, bytes) => (s.s3.objects[`${BUCKET}/${KEY}`] = bytes);
+const spec = (over = {}) => parseAudience({ audience_files: [KEY], ...over });
+const refresh = (s, opts = {}, sp = spec()) => refreshApp(s.deps, APP, sp, { sleep: noSleep, ...opts });
+const members = async (s) => (await s.db.get(audiencePk(APP), MEMBERS_SK))?.dids ?? null;
+const status = (s) => s.db.get(audiencePk(APP), STATUS_SK);
+const silent = (t) => t.mock.method(console, "log", () => {});
+
+// A good first list, stored: 20 people (within max_add, so no accept is needed).
+async function seeded(t, n = 20) {
+  silent(t);
+  const s = setup(file(range(0, n)));
+  assert.equal((await refresh(s)).outcome, "ok");
+  assert.deepEqual(await members(s), range(0, n));
+  return s;
+}
+
+// --- The config shape ----------------------------------------------------------------
+
+test("parseAudience: audience_files must be a list of distinct audience/<name>.json keys, counted in the 12 sources", () => {
+  const ok = parseAudience({ audience_files: [KEY] });
+  assert.deepEqual(ok.sources, [{ kind: "file", key: KEY }]);
+  const L = (k) => `at://${d(9001)}/app.bsky.graph.list/l${k}`;
+  for (const bad of [
+    { audience_files: [] }, // nothing to admit
+    { audience_files: KEY }, // not a list
+    { audience_files: { a: KEY } }, // a map
+    { audience_files: [KEY, KEY] }, // a repeat
+    { audience_files: ["audience/Night.json"] },
+    { audience_files: ["audience/x.json"] }, // too short a name
+    { audience_files: ["audience/a/b.json"] },
+    { audience_files: ["audience/night-shift.json "] },
+    { audience_files: ["registry/night-shift.json"] },
+    { audience_files: ["/audience/night-shift.json"] },
+    { audience_files: ["s3://bucket/audience/night-shift.json"] },
+    { audience_files: [7] },
+    { audience_files: [KEY], lists: Array.from({ length: 12 }, (_, i) => L(i)) }, // 13 counted sources
+  ]) {
+    assert.equal(parseAudience(bad), null, JSON.stringify(bad)?.slice(0, 70));
+  }
+  // 11 lists and 1 file make 12: fine.
+  assert.ok(parseAudience({ audience_files: [KEY], lists: Array.from({ length: 11 }, (_, i) => L(i)) }));
+});
+
+test("off by default: a packs-only audience reads no S3 and no file-denied item", async (t) => {
+  silent(t);
+  const db = memoryDb({ clock: fixedClock(NOW) });
+  const gets = [];
+  const spy = { ...db, get: (pk, sk) => (gets.push(sk), db.get(pk, sk)), put: (i) => db.put(i) };
+  const s3 = fakeS3();
+  const bsky = { get: async () => ({ items: [], cursor: undefined }) };
+  const sp = parseAudience({ lists: [`at://${d(9001)}/app.bsky.graph.list/l1`] });
+  await refreshApp({ db: spy, bsky, clock: fixedClock(NOW), s3, env: { BUCKET } }, APP, sp, { sleep: noSleep });
+  assert.equal(s3.calls, 0);
+  await loadAudience(spy, fixedClock(NOW), APP, sp);
+  assert.ok(!gets.includes(FILE_DENIED_SK));
+});
+
+// --- Reading a good file ------------------------------------------------------------------
+
+test("a good file is read with a byte limit, stored sorted with its generation, and the status shows its outcome", async (t) => {
+  silent(t);
+  let seen;
+  const s = setup(file(range(0, 20)));
+  const orig = s.s3.getObjectLimited;
+  s.s3.getObjectLimited = (b, k, o) => ((seen = o), orig(b, k, o));
+  const r = await refresh(s);
+  assert.equal(r.outcome, "ok");
+  assert.equal(seen.maxBytes, 2 * 1024 * 1024);
+  assert.ok(seen.signal);
+  const m = await s.db.get(audiencePk(APP), MEMBERS_SK);
+  assert.deepEqual(m.per_source, [20]);
+  assert.deepEqual(m.file_gen, { [KEY]: NOW - 3600 });
+  assert.deepEqual((await status(s)).file_outcomes, ["ok"]);
+});
+
+test("an unchanged file (same bytes every hour) is not an error and changes nothing", async (t) => {
+  const s = await seeded(t);
+  const before = JSON.stringify(await s.db.get(audiencePk(APP), MEMBERS_SK));
+  for (let i = 0; i < 3; i++) {
+    s.clock.advance(3600);
+    const r = await refresh(s);
+    assert.equal(r.outcome, "ok");
+    assert.equal(r.added, 0);
+    assert.equal(r.removed, 0);
+  }
+  const after = await s.db.get(audiencePk(APP), MEMBERS_SK);
+  assert.deepEqual(after.dids, JSON.parse(before).dids);
+  assert.equal((await status(s)).fail_streak, 0);
+});
+
+test("a file and the other sources: the union, and adding the file to a running audience re-seeds (attended)", async (t) => {
+  silent(t);
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const s = setup(file(range(10, 30)));
+  s.deps.bsky = { get: async (nsid) => ({ items: range(0, 20).map((did) => ({ subject: { did } })) }) };
+  const before = parseAudience({ lists: [L] });
+  assert.equal((await refreshApp(s.deps, APP, before, { sleep: noSleep })).outcome, "ok");
+  // The same list plus the file: other sources, so every person the file adds is counted as added (10 new people, max_add 25).
+  const both = parseAudience({ lists: [L], audience_files: [KEY] });
+  const r = await refreshApp(s.deps, APP, both, { sleep: noSleep });
+  assert.equal(r.outcome, "ok");
+  assert.deepEqual(await members(s), range(0, 30));
+  assert.deepEqual(r.per_source, [20, 20]);
+});
+
+// --- A file that can't be read completely keeps the last good list ---------------------------
+
+const bad = (n) => range(0, n);
+const CASES = {
+  missing: () => undefined,
+  malformed: () => Buffer.from("{not json"),
+  wrongApp: () => file(bad(20), { app: "other-app" }),
+  wrongV: () => file(bad(20), { v: 2 }),
+  dupKeys: () => Buffer.from(file(bad(20)).toString().replace('"v":1,', '"v":1,"v":1,')),
+  unsorted: () => { const x = bad(20).reverse(); return file(x, { sha256: sha(x) }); },
+  badHash: () => file(bad(20), { sha256: "0".repeat(64) }),
+  badCount: () => file(bad(20), { count: 21 }),
+  badDid: () => file(["did:plc:BAD"], { count: 1, sha256: sha(["did:plc:BAD"]) }),
+  badDeny: () => file(bad(20), { deny: ["not a did"] }),
+  bom: () => Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), file(bad(20))]),
+  notUtf8: () => Buffer.concat([file(bad(20)), Buffer.from([0xff])]),
+  nan: () => Buffer.from(file(bad(20)).toString().replace('"deny":[]', '"deny":[],"x":NaN')),
+  fractionalCount: () => Buffer.from(file(bad(20)).toString().replace('"count":20', '"count":20.0')),
+  badTimestamp: () => file(bad(20), { generated_at: "2026-02-30T00:00:00Z" }),
+  oversize: () => file(bad(20), { pad: "x".repeat(2 * 1024 * 1024) }),
+  tooManyDids: () => Buffer.alloc(2 * 1024 * 1024 + 1, "a"),
+  expired: () => file(bad(20), { expires_at: iso(NOW - 1) }),
+  old: () => file(bad(20), { generated_at: iso(NOW - FILE_MAX_AGE_SECONDS - 1), expires_at: undefined }),
+  future: () => file(bad(20), { generated_at: iso(NOW + 20000) }),
+};
+const EXPECT = { missing: "missing", oversize: "too_big", tooManyDids: "too_big", expired: "stale", old: "stale" };
+
+for (const [name, make] of Object.entries(CASES)) {
+  test(`file ${name}: the last good list stays, the refresh fails and the status says why (counts and codes only)`, async (t) => {
+    const lines = [];
+    const s = await seeded(t);
+    t.mock.method(console, "log", (l) => lines.push(String(l)));
+    const stored = JSON.stringify(await s.db.get(audiencePk(APP), MEMBERS_SK));
+    s.clock.advance(3600);
+    const v = make();
+    if (v === undefined) delete s.s3.objects[`${BUCKET}/${KEY}`];
+    else put(s, v);
+    const r = await refresh(s);
+    assert.equal(r.outcome, "failed", name);
+    assert.equal(r.reason, "audience_failed");
+    assert.equal(JSON.stringify(await s.db.get(audiencePk(APP), MEMBERS_SK)), stored, "the stored list is untouched");
+    const st = await status(s);
+    assert.deepEqual(st.file_outcomes, [EXPECT[name] ?? "malformed"], name);
+    assert.equal(st.fail_streak, 1);
+    assert.equal(st.last_ok, NOW);
+    assert.doesNotMatch(JSON.stringify(st) + lines.join(""), /did:|audience\/|night-shift\.json/);
+    assert.match(lines.join(""), /audience_failed/);
+    assert.match(lines[0], /"files":"[a-z_]+"/);
+  });
+}
+
+test("a file older than the last accepted one (a rollback) is stale and keeps the list; a newer one goes through", async (t) => {
+  const s = await seeded(t); // generated NOW - 3600
+  s.clock.advance(3600);
+  put(s, file(range(0, 20), { generated_at: iso(NOW - 7200) }));
+  const r = await refresh(s);
+  assert.equal(r.outcome, "failed");
+  assert.deepEqual((await status(s)).file_outcomes, ["rollback"]);
+  // The same generation again is the unchanged file, fine.
+  put(s, file(range(0, 20)));
+  assert.equal((await refresh(s)).outcome, "ok");
+  put(s, file(range(0, 21), { generated_at: iso(NOW + 100) }));
+  assert.equal((await refresh(s)).outcome, "ok");
+  assert.equal((await members(s)).length, 21);
+});
+
+test("403 (no ListBucket makes a missing key AccessDenied) and 404 are alike: missing; any other S3 error is a read failure", async (t) => {
+  const s = await seeded(t);
+  const outcome = async (err) => {
+    put(s, err);
+    await refresh(s);
+    return (await status(s)).file_outcomes[0];
+  };
+  assert.equal(await outcome(Object.assign(new Error("denied"), { name: "AccessDenied", $metadata: { httpStatusCode: 403 } })), "missing");
+  assert.equal(await outcome(Object.assign(new Error("x"), { $metadata: { httpStatusCode: 404 } })), "missing");
+  assert.equal(await outcome(Object.assign(new Error("x"), { name: "NoSuchKey" })), "missing");
+  assert.equal(await outcome(Object.assign(new Error("slow down"), { name: "SlowDown", $metadata: { httpStatusCode: 503 } })), "read");
+  assert.equal(await outcome(new Error("socket hang up")), "read");
+  assert.equal(await members(s).then((m) => m.length), 20);
+});
+
+test("a read that never answers is cut at the deadline: failed, the list stays", async (t) => {
+  const s = await seeded(t);
+  s.s3.hang.add(`${BUCKET}/${KEY}`);
+  const r = await refresh(s, { deadlineMs: 30 });
+  assert.equal(r.outcome, "failed");
+  assert.deepEqual((await status(s)).file_outcomes, ["read"]);
+  assert.equal((await members(s)).length, 20);
+});
+
+test("without an S3 client or bucket a named file is a failed read, not a crash", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 20)));
+  delete s.deps.s3;
+  assert.equal((await refresh(s)).outcome, "failed");
+  const s2 = setup(file(range(0, 20)));
+  s2.deps.env = {};
+  assert.equal((await refresh(s2)).outcome, "failed");
+});
+
+test("two files: one bad fails the refresh, every file's outcome is shown in order, and the good one's deny still applies", async (t) => {
+  silent(t);
+  const K2 = "audience/night-shift-b.json";
+  const sp = parseAudience({ audience_files: [KEY, K2] });
+  const s = setup(file(range(0, 5)));
+  s.s3.objects[`${BUCKET}/${K2}`] = file(range(5, 8));
+  const ok = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(ok.outcome, "ok");
+  assert.deepEqual(await members(s), range(0, 8));
+  s.s3.objects[`${BUCKET}/${KEY}`] = file(range(0, 5), { deny: [d(2)], generated_at: iso(NOW - 10) });
+  s.s3.objects[`${BUCKET}/${K2}`] = Buffer.from("x");
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.outcome, "failed");
+  assert.deepEqual(r.file_outcomes, ["malformed", "ok"]); // the canonical order of the keys
+  assert.deepEqual(await members(s), range(0, 8));
+  assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [d(2)]);
+});
+
+// --- Holds: the same guards and the same attended accept as for a pack ---------------------
+
+test("a file that shrinks to 60% is held (list stays); accept with the count shown lets it through", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 40)));
+  await refresh(s, { accept: true, expectCount: 40 });
+  s.clock.advance(3600);
+  put(s, file(range(0, 24)));
+  const r = await refresh(s);
+  assert.equal(r.outcome, "held");
+  assert.equal(r.reason, "audience_shrunk");
+  assert.equal(r.count, 24);
+  assert.equal((await members(s)).length, 40);
+  assert.deepEqual((await status(s)).file_outcomes, ["ok"]);
+  assert.equal((await refresh(s, { accept: true })).outcome, "held", "an accept without the count is refused");
+  assert.equal((await refresh(s, { accept: true, expectCount: 24 })).outcome, "ok");
+  assert.equal((await members(s)).length, 24);
+});
+
+test("a file at 70% (28 of 40) is not held as a shrink", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 40)));
+  await refresh(s, { accept: true, expectCount: 40 });
+  // 12 gone is under 30% + 3 of the list and the source is at 70%: ok.
+  put(s, file(range(0, 28), { generated_at: iso(NOW - 60) }));
+  assert.equal((await refresh(s)).outcome, "ok");
+});
+
+test("a file that is empty is held when there was a list; the owner's accept empties it", async (t) => {
+  const s = await seeded(t);
+  put(s, file([], { generated_at: iso(NOW - 60) }));
+  const r = await refresh(s);
+  assert.equal(r.outcome, "held");
+  assert.equal(r.reason, "audience_shrunk");
+  assert.equal((await members(s)).length, 20);
+  assert.equal((await refresh(s, { accept: true, expectCount: 0 })).outcome, "ok");
+  assert.deepEqual(await members(s), []);
+});
+
+test("a first file bigger than max_add, and growth beyond max_add, are held until accepted", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 26)));
+  const first = await refresh(s);
+  assert.equal(first.outcome, "held");
+  assert.equal(first.reason, "audience_growth");
+  assert.equal(await members(s), null);
+  assert.equal((await refresh(s, { accept: true, expectCount: 26 })).outcome, "ok");
+  put(s, file(range(0, 60), { generated_at: iso(NOW - 60) }));
+  const g = await refresh(s);
+  assert.equal(g.outcome, "held");
+  assert.equal(g.reason, "audience_growth");
+  assert.equal(g.added, 34);
+  assert.equal((await members(s)).length, 26);
+  assert.equal((await refresh(s, { accept: true, expectCount: 60 })).outcome, "ok");
+  assert.equal((await members(s)).length, 60);
+  // max_add is the owner's: a file that adds 10 passes with max_add 10, not with 9.
+  put(s, file(range(0, 70), { generated_at: iso(NOW - 30) }));
+  assert.equal((await refresh(s, {}, spec({ max_add: 9 }))).outcome, "held");
+});
+
+test("a changed set of sources is a new baseline: a file taking over from lists is not held as a shrink", async (t) => {
+  silent(t);
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const s = setup(file(range(0, 10)));
+  s.deps.bsky = { get: async () => ({ items: range(0, 20).map((did) => ({ subject: { did } })) }) };
+  await refreshApp(s.deps, APP, parseAudience({ lists: [L] }), { sleep: noSleep });
+  const r = await refresh(s); // only the file now: 20 listed, 10 in the file
+  assert.equal(r.outcome, "ok");
+  assert.equal((await members(s)).length, 10);
+});
+
+// --- The file's deny ----------------------------------------------------------------------------
+
+test("a file's deny is stored apart, beats allowlist_dids and the file's own dids, and applies even while the list is held", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 10), { deny: [d(3), d(500)] }));
+  assert.equal((await refresh(s)).outcome, "ok");
+  assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [d(3), d(500)].sort());
+  const sp = spec();
+  const stored = await loadAudience(s.db, s.clock, APP, sp);
+  const allow = withAudience({ allowlist: new Set([d(500), d(600)]) }, sp, stored).allowlist;
+  assert.equal(allow.has(d(1)), true);
+  assert.equal(allow.has(d(3)), false, "listed but denied");
+  assert.equal(allow.has(d(500)), false, "allowlist_dids denied");
+  assert.equal(allow.has(d(600)), true);
+  // A refresh that is held (a huge jump) still adds a new denial at once.
+  put(s, file(range(0, 90), { deny: [d(3), d(500), d(7)], generated_at: iso(NOW - 60) }));
+  const h = await refresh(s);
+  assert.equal(h.outcome, "held");
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 3);
+  assert.equal(h.file_denied, 3);
+});
+
+test("an expired or rolled-back file still adds its deny (only ever more denied), though it admits no one", async (t) => {
+  const s = await seeded(t);
+  put(s, file(range(0, 20), { deny: [d(2)], expires_at: iso(NOW - 1) }));
+  const r = await refresh(s);
+  assert.equal(r.outcome, "failed");
+  assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [d(2)]);
+  put(s, file(range(0, 20), { deny: [d(4)], generated_at: iso(NOW - 9000) }));
+  assert.deepEqual((await refresh(s)).outcome, "failed");
+  assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [d(2), d(4)].sort());
+  // A malformed file adds nothing and takes nothing away.
+  put(s, Buffer.from("{"));
+  await refresh(s);
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 2);
+});
+
+test("the denied set only grows: someone dropped from deny stays denied (held, counts only) until accept_unblock", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 10), { deny: [d(1), d(2), d(3)] }));
+  await refresh(s);
+  put(s, file(range(0, 10), { deny: [d(2)], generated_at: iso(NOW - 30) }));
+  const r = await refresh(s);
+  assert.equal(r.outcome, "held");
+  assert.equal(r.reason, "audience_shrunk");
+  assert.equal(r.file_denied_would_free, 2);
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 3);
+  assert.equal((await refresh(s, { accept: true, expectCount: 10 })).outcome, "held", "a plain accept frees no one");
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 3);
+  const u = await refresh(s, { accept: true, expectCount: 10, unblock: true });
+  assert.equal(u.outcome, "ok");
+  assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [d(2)]);
+});
+
+test("an unreadable file frees no one and the denied set stays", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 10), { deny: [d(1)] }));
+  await refresh(s);
+  delete s.s3.objects[`${BUCKET}/${KEY}`];
+  const r = await refresh(s);
+  assert.equal(r.outcome, "failed");
+  assert.equal(r.file_denied, 1);
+  assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [d(1)]);
+});
+
+test("the file's deny stops counting once the config no longer names the file, and a file can't shut the audience", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 10), { deny: [d(1)] }));
+  await refresh(s);
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const without = parseAudience({ lists: [L] });
+  const stored = await loadAudience(s.db, fixedClock(NOW + 1000), APP, without);
+  stored.members.add(d(1));
+  assert.equal(withAudience({ allowlist: new Set() }, without, stored).allowlist.has(d(1)), true);
+  // With the file named but never read, the packs' people are still let in (the file only denies).
+  const s2 = setup(undefined);
+  const both = parseAudience({ lists: [L], audience_files: [KEY] });
+  const st = await loadAudience(s2.db, s2.clock, APP, both);
+  st.members.add(d(1));
+  assert.equal(withAudience({ allowlist: new Set() }, both, st).allowlist.has(d(1)), true);
+});
+
+// --- Outcomes carry no DID ----------------------------------------------------------------------------
+
+test("logs, status and the refresh result carry no DID, file name or bucket for any outcome", async (t) => {
+  const lines = [];
+  const s = await seeded(t);
+  t.mock.method(console, "log", (l) => lines.push(String(l)));
+  const seen = [];
+  for (const make of [() => file(range(0, 20), { deny: [d(1)] }), () => undefined, () => file([], { generated_at: iso(NOW + 1) }), () => Buffer.from("x")]) {
+    const v = make();
+    if (v === undefined) delete s.s3.objects[`${BUCKET}/${KEY}`];
+    else put(s, v);
+    seen.push(JSON.stringify(await refresh(s)), JSON.stringify(await status(s)));
+  }
+  assert.doesNotMatch(seen.join("") + lines.join(""), /did:|audience\/|\.json|apps\.build/);
+  assert.ok(lines.length >= 4);
+});
+
+// --- judgeFile and the attended script --------------------------------------------------------------
+
+test("judgeFile: outcome codes and the carried deny", () => {
+  const ok = judgeFile(file(range(0, 3), { deny: [d(9)] }), APP, NOW, undefined);
+  assert.equal(ok.outcome, "ok");
+  assert.equal(ok.dids.size, 3);
+  assert.equal(judgeFile(file(range(0, 3)), APP, NOW, NOW).outcome, "rollback");
+  assert.equal(judgeFile(file(range(0, 3)), "other-app", NOW, undefined).outcome, "malformed");
+  assert.equal(judgeFile(file(range(0, 3), { deny: [d(1)] }), APP, NOW + 90 * 86400, undefined).deny.size, 1);
+  assert.equal(judgeFile(file(range(0, 3), { deny: range(0, 5001) }), APP, NOW, undefined).outcome, "too_big");
+});
+
+test("previewAudience reads local copies of files; without them it says not_checked", async () => {
+  const sp = spec();
+  const none = await previewAudience(null, sp, { app: APP, now: NOW });
+  assert.deepEqual(none.per_source, [{ kind: "file", count: 0, outcome: "not_checked" }]);
+  const r = await previewAudience(null, sp, { app: APP, now: NOW, files: { [KEY]: file(range(0, 12), { deny: [d(1)] }) } });
+  assert.deepEqual(r.per_source, [{ kind: "file", count: 12, outcome: "ok" }]);
+  assert.equal(r.admitted, 11);
+  const m = await previewAudience(null, sp, { app: APP, now: NOW, files: {} });
+  assert.equal(m.per_source[0].outcome, "missing");
+});
+
+test("scripts/audience.mjs: --files-dir checks the file's counts and outcome, printing no DID; a bad file exits 1", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aud-"));
+  const files = mkdtempSync(join(tmpdir(), "aud-files-"));
+  const cfg = join(dir, "config.json");
+  writeFileSync(cfg, JSON.stringify({ apps: { [APP]: { audience: { audience_files: [KEY] } } } }));
+  const run = (...a) => spawnSync(process.execPath, [new URL("../scripts/audience.mjs", import.meta.url).pathname, ...a], { encoding: "utf8" });
+  const now = Math.floor(Date.now() / 1000);
+  const fresh = (dids, over = {}) => file(dids, { generated_at: iso(now - 60), expires_at: iso(now + 86400), ...over });
+  writeFileSync(join(files, `${APP}.json`), fresh(range(0, 12), { deny: [d(1)] }));
+  const ok = run(cfg, APP, "--files-dir", files);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /sources: file 12 \(ok\)/);
+  assert.match(ok.stdout, /admitted by the audience.*: 11/);
+  assert.doesNotMatch(ok.stdout + ok.stderr, /did:|audience\//);
+  const nocheck = run(cfg, APP);
+  assert.equal(nocheck.status, 0);
+  assert.match(nocheck.stdout, /file 0 \(not_checked\)/);
+  writeFileSync(join(files, `${APP}.json`), fresh(range(0, 12), { expires_at: iso(now - 5) }));
+  const stale = run(cfg, APP, "--files-dir", files);
+  assert.equal(stale.status, 1);
+  assert.match(stale.stdout, /file 0 \(stale\)/);
+  assert.equal(run(cfg, APP, "--files-dir").status, 2);
+});

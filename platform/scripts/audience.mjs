@@ -40,7 +40,7 @@ try {
   process.exit(1);
 }
 const raw = config?.apps?.[app]?.audience;
-const spec = parseAudience(raw, app);
+const spec = parseAudience(raw);
 if (!spec) {
   console.error(raw === undefined ? `audience: app ${app} has no audience` : "audience: the audience in the config is not valid (see platform/src/audience.mjs)");
   process.exit(1);
