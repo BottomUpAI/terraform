@@ -570,3 +570,149 @@ test("a person the file dropped is removed from the first file refresh after an 
   await refresh(s);
   assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 1);
 });
+
+// --- Review round 2 ---------------------------------------------------------------------------------------
+
+import { FILE_SET_SK } from "../src/audience.mjs";
+
+test("R1: a held refresh that was slow never overwrites an accept that finished meanwhile (the write is conditional on the revision it read)", async (t) => {
+  silent(t);
+  const s = await seeded(t);
+  put(s, file([...range(1, 20), ...range(100, 126)].sort(), { generated_at: iso(NOW - 60) }));
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const slowDb = { ...s.db, get: (pk, sk) => s.db.get(pk, sk), put: async (i, o) => (i.sk === MEMBERS_SK && (await gate), s.db.put(i, o)) };
+  const A = refreshApp({ ...s.deps, db: slowDb }, APP, spec(), { sleep: noSleep });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await refresh(s, { accept: true, expectCount: 45 })).outcome, "ok");
+  const after = await s.db.get(audiencePk(APP), MEMBERS_SK);
+  release();
+  const a = await A;
+  const m = await s.db.get(audiencePk(APP), MEMBERS_SK);
+  assert.equal(m.count, 45, "the accept survived");
+  assert.deepEqual(m.file_gen, after.file_gen, "file_gen not rewound");
+  assert.equal(a.outcome, "held", "the slow refresh is still a hold, not an error");
+  assert.equal(a.removed_now, 0, "and removed no one");
+});
+
+test("R2: a person in both the file and a list stays when the list read short (a non-file source's hold removes no one)", async (t) => {
+  silent(t);
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const sp = parseAudience({ lists: [L], audience_files: [KEY] }, APP);
+  const s = setup(file(range(0, 10)));
+  s.deps.bsky = { get: async () => ({ items: [d(0), ...range(50, 60)].map((did) => ({ subject: { did } })) }) };
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "ok");
+  s.deps.bsky = { get: async () => ({ items: range(55, 60).map((did) => ({ subject: { did } })) }) };
+  put(s, file(range(1, 10), { generated_at: iso(NOW - 60) }));
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.outcome, "held");
+  assert.equal(r.removed_now, 0);
+  assert.ok((await members(s)).includes(d(0)));
+  // And a list that grew past max_add trips the hold too: no removals.
+  s.deps.bsky = { get: async () => ({ items: [d(0), ...range(50, 100)].map((did) => ({ subject: { did } })) }) };
+  const g = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(g.reason, "audience_growth");
+  assert.equal(g.removed_now, 0);
+});
+
+test("R3: under repeated holds the removals since the last accept stay within 30% + 3 of what the file had then", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 100)));
+  await refresh(s, { accept: true, expectCount: 100 });
+  for (let day = 1; day <= 6; day++) {
+    const cur = (await members(s)).filter((x) => x);
+    const keep = cur.slice(Math.floor(cur.length * 0.1)); // each day's file drops another 10% of the list
+    const fresh = range(1000 * day, 1000 * day + 40);
+    put(s, file([...keep, ...fresh].sort(), { generated_at: iso(NOW - 3000 + day) }));
+    await refresh(s);
+    assert.ok((await members(s)).length >= 100 - 33, `day ${day}: ${(await members(s)).length}`);
+  }
+  assert.equal((await s.db.get(audiencePk(APP), FILE_SET_SK)).count, 100, "the accept-time baseline is kept through the holds");
+  // The accept resets the baseline.
+  const now = await members(s);
+  put(s, file([...now, ...range(5000, 5010)].sort(), { generated_at: iso(NOW - 100) }));
+  assert.equal((await refresh(s)).outcome, "ok");
+  assert.equal((await s.db.get(audiencePk(APP), FILE_SET_SK)).count, now.length + 10);
+});
+
+test("a file that dropped someone still removes them when a block list can't be read (file-only config)", async (t) => {
+  silent(t);
+  const OWNER = d(9000);
+  const B = `at://${OWNER}/app.bsky.graph.list/b1`;
+  const sp = parseAudience({ audience_files: [KEY], block_lists: [B], owner_did: OWNER }, APP);
+  const s = setup(file(range(0, 20)));
+  s.deps.bsky = { get: async () => ({ items: [] }) };
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "ok");
+  s.deps.bsky = { get: async () => { throw new Error("down"); } };
+  put(s, file(range(1, 20), { generated_at: iso(NOW - 60) }));
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.outcome, "failed");
+  assert.equal(r.removed_now, 1);
+  assert.deepEqual(await members(s), range(1, 20));
+  // A file that can't be read removes no one, even with the block list down.
+  put(s, Buffer.from("x"));
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).removed_now, 0);
+  assert.equal((await members(s)).length, 19);
+});
+
+test("a failed pack read removes no one, even someone the file dropped (config with other sources)", async (t) => {
+  silent(t);
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const sp = parseAudience({ lists: [L], audience_files: [KEY] }, APP);
+  const s = setup(file(range(0, 10)));
+  s.deps.bsky = { get: async () => ({ items: range(50, 60).map((did) => ({ subject: { did } })) }) };
+  await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  s.deps.bsky = { get: async () => { throw new Error("down"); } };
+  put(s, file(range(1, 10), { generated_at: iso(NOW - 60) }));
+  const r = await refreshApp(s.deps, APP, sp, { sleep: async () => {} });
+  assert.equal(r.outcome, "failed");
+  assert.equal(r.removed_now, undefined);
+  assert.equal((await members(s)).length, 20);
+});
+
+test("fileset is ignored when it doesn't belong to the stored list (other sources or another generation)", async (t) => {
+  const s = await seeded(t);
+  put(s, file([...range(1, 20), ...range(100, 126)].sort(), { generated_at: iso(NOW - 60) }));
+  const fs = await s.db.get(audiencePk(APP), FILE_SET_SK);
+  assert.ok(fs.sig && fs.file_gen);
+  await s.db.put({ ...fs, sig: "other" });
+  assert.equal((await refresh(s)).removed_now, 0);
+  await s.db.put({ ...fs, file_gen: { [KEY]: 5 } });
+  assert.equal((await refresh(s)).removed_now, 0);
+  await s.db.put(fs);
+  assert.equal((await refresh(s)).removed_now, 1);
+  // The hold path writes no fileset: only an accepted list does.
+  assert.equal((await s.db.get(audiencePk(APP), FILE_SET_SK)).count, 20);
+});
+
+test("a file's deny that grows by more than 25 (or 10%) in one refresh is held, stored only on accept; the owner can't be denied", async (t) => {
+  silent(t);
+  const OWNER = d(9000);
+  const s = setup(file(range(0, 20), { deny: range(200, 226) })); // 26 at once
+  const first = await refresh(s);
+  assert.equal(first.outcome, "held");
+  assert.equal(first.reason, "audience_growth");
+  assert.equal(first.file_denied_would_add, 26);
+  assert.equal(await s.db.get(audiencePk(APP), FILE_DENIED_SK), null, "not stored");
+  assert.equal(await members(s), null);
+  assert.equal((await refresh(s, { accept: true, expectCount: 20 })).outcome, "ok");
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 26);
+  // +2 is fine; +30 over 28 is held (more than max(25, 10%)).
+  put(s, file(range(0, 20), { deny: range(200, 228), generated_at: iso(NOW - 50) }));
+  assert.equal((await refresh(s)).outcome, "ok");
+  put(s, file(range(0, 20), { deny: range(200, 258), generated_at: iso(NOW - 40) }));
+  const h = await refresh(s);
+  assert.equal(h.outcome, "held");
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 28);
+  // The owner's own DID is never denied by a file.
+  const B = `at://${OWNER}/app.bsky.graph.list/b1`;
+  const sp = parseAudience({ audience_files: [KEY], block_lists: [B], owner_did: OWNER }, APP);
+  const s2 = setup(file(range(0, 5), { deny: [OWNER, d(1)] }));
+  s2.deps.bsky = { get: async () => ({ items: [] }) };
+  await refreshApp(s2.deps, APP, sp, { sleep: noSleep });
+  assert.deepEqual((await s2.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [d(1)]);
+  const stored = await loadAudience(s2.db, s2.clock, APP, sp);
+  stored.fileDenied.add(OWNER);
+  stored.members.add(OWNER);
+  assert.equal(withAudience({ allowlist: new Set([OWNER]) }, sp, stored).allowlist.has(OWNER), true);
+});

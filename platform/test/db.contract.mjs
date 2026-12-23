@@ -37,6 +37,17 @@ export function runContract(label, makeDb) {
     assert.equal((await db.get("p", "s")).v, 1);
   });
 
+  test(name("put ifRev writes only over the revision that was read"), async () => {
+    const { db } = await fresh();
+    assert.equal(await db.put({ pk: "p", sk: "s", v: 1 }, { ifRev: null }), true, "no item: null rev matches");
+    assert.equal(await db.put({ pk: "p", sk: "s", v: 2 }, { ifRev: null }), true, "an item with no rev: null matches");
+    assert.equal(await db.put({ pk: "p", sk: "s", v: 3, rev: 1 }, { ifRev: null }), true);
+    assert.equal(await db.put({ pk: "p", sk: "s", v: 4, rev: 2 }, { ifRev: null }), false, "now it has a rev");
+    assert.equal(await db.put({ pk: "p", sk: "s", v: 4, rev: 2 }, { ifRev: 0 }), false);
+    assert.equal(await db.put({ pk: "p", sk: "s", v: 4, rev: 2 }, { ifRev: 1 }), true);
+    assert.equal((await db.get("p", "s")).v, 4);
+  });
+
   test(name("put ifAbsent succeeds over an expired item"), async () => {
     const { db, clock } = await fresh();
     await db.put({ pk: "p", sk: "s", v: 1, expires_at: clock.now() + 10 });

@@ -8,7 +8,8 @@
 // `clock.now()` returns epoch seconds.
 //
 //   get(pk, sk)                      -> item | null
-//   put(item, { ifAbsent })          -> true; false when ifAbsent and a live item exists
+//   put(item, { ifAbsent, ifRev })   -> true; false when ifAbsent and a live item exists, or when ifRev
+//                                       (a number, or null for "no rev") is not the stored item's `rev`
 //   query(pk, { skPrefix, limit })   -> live items, sk ascending
 //   delete(pk, sk)                   -> void
 //   deletePartition(pk, { keep })    -> number of items removed (expired ones included);
@@ -93,10 +94,17 @@ export function dynamoDb({ client, table, clock }) {
     return r.Item && isLive(r.Item, now()) ? r.Item : null;
   }
 
-  async function put(item, { ifAbsent = false } = {}) {
+  async function put(item, { ifAbsent = false, ifRev } = {}) {
     checkKey(item?.pk, item?.sk);
     const input = { TableName: table, Item: item };
-    if (ifAbsent) {
+    if (ifRev !== undefined) {
+      if (ifRev === null) input.ConditionExpression = "attribute_not_exists(#rev)";
+      else {
+        input.ConditionExpression = "#rev = :rev";
+        input.ExpressionAttributeValues = { ":rev": ifRev };
+      }
+      input.ExpressionAttributeNames = { "#rev": "rev" };
+    } else if (ifAbsent) {
       // An expired item that TTL has not deleted yet counts as absent.
       input.ConditionExpression = "attribute_not_exists(pk) OR expires_at <= :now";
       input.ExpressionAttributeValues = { ":now": now() };
@@ -105,7 +113,7 @@ export function dynamoDb({ client, table, clock }) {
       await client.send(new PutCommand(input));
       return true;
     } catch (e) {
-      if (ifAbsent && e?.name === "ConditionalCheckFailedException") return false;
+      if ((ifAbsent || ifRev !== undefined) && e?.name === "ConditionalCheckFailedException") return false;
       throw e;
     }
   }
@@ -261,10 +269,11 @@ export function memoryDb({ clock }) {
     return it && isLive(it, now()) ? copy(it) : null;
   }
 
-  async function put(item, { ifAbsent = false } = {}) {
+  async function put(item, { ifAbsent = false, ifRev } = {}) {
     checkKey(item?.pk, item?.sk);
     const part = parts.get(item.pk) ?? new Map();
     const cur = part.get(item.sk);
+    if (ifRev !== undefined && (ifRev === null ? cur?.rev !== undefined : cur?.rev !== ifRev)) return false;
     if (ifAbsent && cur && isLive(cur, now())) return false;
     part.set(item.sk, copy(item));
     parts.set(item.pk, part);

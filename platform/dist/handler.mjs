@@ -20038,6 +20038,7 @@ var MAX_MEMBERS = 5e3;
 var MAX_SOURCES = 12;
 var FILE_MAX_AGE_SECONDS = 4 * 86400;
 var FILE_SKEW_SECONDS = 3600;
+var FILE_DENY_GROWTH = 25;
 var MAX_FILE_DENIED = 5e3;
 var FILE_TIMEOUT_MS = 2e4;
 var MAX_DENY = 50;
@@ -20208,6 +20209,25 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts2.count, added: counts2.added, removed: counts2.removed, files: extra.file_outcomes?.join(",") });
     return { ...result, outcome, ...reason ? { reason } : {}, ...counts2 };
   };
+  const removeDropped = async (otherNow = /* @__PURE__ */ new Set()) => {
+    if (files.length === 0 || !prevMembers || !files.every((f) => fileRes.get(f.key).outcome === "ok")) return 0;
+    const prevSet2 = new Set(Array.isArray(prevMembers.dids) ? prevMembers.dids : []);
+    const setItem = await db.get(audiencePk(app), FILE_SET_SK);
+    const fg = (x) => JSON.stringify(Object.entries(x ?? {}).sort());
+    if (!setItem || setItem.sig !== sourcesSig(spec) || fg(setItem.file_gen) !== fg(prevMembers.file_gen) || !Array.isArray(setItem.dids)) return 0;
+    const was = new Set(setItem.dids);
+    const fileNow = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
+    const gone = [...was].filter((x) => prevSet2.has(x) && !fileNow.has(x) && !otherNow.has(x));
+    const already = [...was].filter((x) => !prevSet2.has(x)).length;
+    const limit = was.size * REMOVED_SHARE + REMOVED_SLACK;
+    const fault = fileNow.size === 0 || was.size >= 10 && fileNow.size < Math.ceil(was.size * SHRINK_FLOOR) || already + gone.length > limit;
+    if (fault || gone.length === 0) return 0;
+    const out = new Set(gone);
+    const kept2 = [...prevSet2].filter((x) => !out.has(x));
+    const ok = await db.put({ ...prevMembers, dids: sorted(kept2), count: kept2.length, built_at: at, rev: (prevMembers.rev ?? 0) + 1 }, { ifRev: prevMembers.rev ?? null });
+    return ok ? gone.length : 0;
+  };
+  const fileOnly = files.length > 0 && files.length === spec.sources.length;
   let deniedCount;
   let blocksTrouble = null;
   let deniedHeld = null;
@@ -20244,6 +20264,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   if (files.length > 0) {
     const read3 = files.filter((f) => fileRes.get(f.key).deny);
     const fresh = new Set(read3.flatMap((f) => [...fileRes.get(f.key).deny]));
+    if (spec.owner_did) fresh.delete(spec.owner_did);
     const prevFD = await db.get(audiencePk(app), FILE_DENIED_SK);
     const prevIds = Array.isArray(prevFD?.dids) ? prevFD.dids : [];
     if (read3.length > 0) {
@@ -20251,6 +20272,13 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
       let freed = 0;
       if (!unblock) {
         for (const d of prevIds) if (!kept2.has(d)) kept2.add(d), freed++;
+      }
+      const had = new Set(prevIds);
+      const grew = [...fresh].filter((x) => !had.has(x)).length;
+      const room = Math.max(FILE_DENY_GROWTH, Math.ceil(prevIds.length * 0.1));
+      if (grew > room && !accept && !unblock) {
+        const h = ["held", "audience_growth", { file_denied_would_add: grew, ...prevFD ? { file_denied: prevIds.length } : {} }];
+        return finish2(h[0], h[1], { ...deniedCount === void 0 ? {} : { denied: deniedCount }, ...h[2] });
       }
       if (kept2.size > MAX_FILE_DENIED) {
         if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept2.size }];
@@ -20265,14 +20293,14 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     } else if (prevFD) fileDeniedCount = prevIds.length;
   }
   const blockCounts = { ...deniedCount === void 0 ? {} : { denied: deniedCount }, ...fileDeniedCount === void 0 ? {} : { file_denied: fileDeniedCount } };
-  if (blocksTrouble) return finish2(blocksTrouble[0], blocksTrouble[1], blocksTrouble[2]);
+  if (blocksTrouble) return finish2(blocksTrouble[0], blocksTrouble[1], { ...blocksTrouble[2], ...fileOnly ? { removed_now: await removeDropped() } : {} });
   if (spec.sources.length === 0) return deniedHeld ? finish2(deniedHeld[0], deniedHeld[1], { count: 0, ...blockCounts, ...deniedHeld[2] }) : finish2("ok", void 0, { count: 0, ...blockCounts });
   if (files.some((f) => fileRes.get(f.key).outcome !== "ok")) return finish2("failed", "audience_failed", { ...blockCounts });
   const perSource = [];
   try {
     for (const s of spec.sources) perSource.push(s.kind === "file" ? fileRes.get(s.key).dids : await sourceMembers(bsky, s, ctx));
   } catch (err) {
-    return finish2("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read" });
+    return finish2("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read", ...fileOnly ? { removed_now: await removeDropped() } : {} });
   }
   const union = new Set(perSource.flatMap((s) => [...s]));
   const counts = perSource.map((s) => s.size);
@@ -20285,22 +20313,10 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   const perAdded = perSource.map((s) => [...s].filter((d) => !prevSet.has(d)).length);
   const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
   const heldKeepingRemovals = async (reason, over) => {
+    const others = spec.sources.map((s, i) => s.kind === "file" ? -1 : i).filter((i) => i >= 0);
+    const otherTripped = others.length > 0 && (reason !== "audience_growth" || over.accept_refused === true || others.some((i) => perAdded[i] > spec.max_add));
     let removedNow = 0;
-    if (files.length > 0 && prev && prevSet.size > 0) {
-      const setItem = await db.get(audiencePk(app), FILE_SET_SK);
-      const was = new Set(Array.isArray(setItem?.dids) ? setItem.dids : []);
-      const fileNow = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
-      const otherNow = new Set(spec.sources.flatMap((s, i) => s.kind === "file" ? [] : [...perSource[i]]));
-      const gone = [...was].filter((x) => prevSet.has(x) && !fileNow.has(x) && !otherNow.has(x));
-      const writerFault = was.size > 0 && (fileNow.size === 0 || was.size >= 10 && fileNow.size < Math.ceil(was.size * SHRINK_FLOOR) || gone.length > was.size * REMOVED_SHARE + REMOVED_SLACK);
-      if (!writerFault && gone.length > 0) {
-        const out = new Set(gone);
-        const kept2 = [...prevSet].filter((x) => !out.has(x));
-        await db.put({ ...prev, dids: sorted(kept2), count: kept2.length, built_at: at });
-        await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted([...was].filter((x) => !out.has(x))), count: was.size - out.size, built_at: at });
-        removedNow = gone.length;
-      }
-    }
+    if (files.length > 0 && !otherTripped) removedNow = await removeDropped(new Set(others.flatMap((i) => [...perSource[i]])));
     return finish2("held", reason, { ...over, ...files.length > 0 ? { removed_now: removedNow } : {} });
   };
   if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return heldKeepingRemovals("audience_too_big", info);
@@ -20315,10 +20331,15 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return heldKeepingRemovals("audience_growth", info);
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return heldKeepingRemovals("audience_shrunk", info);
-  await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, ...files.length > 0 ? { file_gen: Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) } : {} });
+  const fileGen = files.length > 0 ? Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) : void 0;
+  const stored = await db.put(
+    { pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, rev: (prev?.rev ?? 0) + 1, ...fileGen ? { file_gen: fileGen } : {} },
+    { ifRev: prev?.rev ?? null }
+  );
+  if (!stored) return finish2("failed", "store_failed", info);
   if (files.length > 0) {
     const named = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
-    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, built_at: at });
+    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, sig, file_gen: fileGen, built_at: at });
   }
   if (deniedHeld) return finish2(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish2("ok", void 0, info);
@@ -20373,7 +20394,7 @@ function withAudience(settings, spec, stored) {
   return {
     ...settings,
     allowlist: {
-      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && !(filesNamed && stored.fileDenied?.has(did)) && (base.has(did) || open && stored.members.has(did))
+      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && !(filesNamed && did !== spec.owner_did && stored.fileDenied?.has(did)) && (base.has(did) || open && stored.members.has(did))
     }
   };
 }
@@ -36031,10 +36052,17 @@ function dynamoDb({ client, table, clock }) {
     const r = await client.send(new GetCommand({ TableName: table, Key: { pk, sk }, ConsistentRead: true }));
     return r.Item && isLive(r.Item, now2()) ? r.Item : null;
   }
-  async function put(item, { ifAbsent = false } = {}) {
+  async function put(item, { ifAbsent = false, ifRev } = {}) {
     checkKey(item?.pk, item?.sk);
     const input = { TableName: table, Item: item };
-    if (ifAbsent) {
+    if (ifRev !== void 0) {
+      if (ifRev === null) input.ConditionExpression = "attribute_not_exists(#rev)";
+      else {
+        input.ConditionExpression = "#rev = :rev";
+        input.ExpressionAttributeValues = { ":rev": ifRev };
+      }
+      input.ExpressionAttributeNames = { "#rev": "rev" };
+    } else if (ifAbsent) {
       input.ConditionExpression = "attribute_not_exists(pk) OR expires_at <= :now";
       input.ExpressionAttributeValues = { ":now": now2() };
     }
@@ -36042,7 +36070,7 @@ function dynamoDb({ client, table, clock }) {
       await client.send(new PutCommand(input));
       return true;
     } catch (e) {
-      if (ifAbsent && e?.name === "ConditionalCheckFailedException") return false;
+      if ((ifAbsent || ifRev !== void 0) && e?.name === "ConditionalCheckFailedException") return false;
       throw e;
     }
   }

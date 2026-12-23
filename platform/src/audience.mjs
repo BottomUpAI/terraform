@@ -74,6 +74,7 @@ export const MAX_MEMBERS = 5000;
 export const MAX_SOURCES = 12;
 export const FILE_MAX_AGE_SECONDS = 4 * 86400; // a daily job missing two runs is stale
 export const FILE_SKEW_SECONDS = 3600; // a file dated further ahead than this is not believed
+export const FILE_DENY_GROWTH = 25; // a file may add this many denied people (or 10%) in one refresh unattended
 export const MAX_FILE_DENIED = 5000; // the stored denied set from files, which must fit a table item
 const FILE_TIMEOUT_MS = 20_000;
 export const MAX_DENY = 50;
@@ -337,6 +338,37 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
     return { ...result, outcome, ...(reason ? { reason } : {}), ...counts };
   };
 
+  // A person the audience *files* dropped (an opt-out, a block of the owner: simply absent from `dids`) must not stay
+  // for the days a hold or a failed read may last. removeDropped() removes, and only removes, a person who
+  //  (1) was named by a file at the last accepted refresh (FILE_SET_SK, which belongs to the stored list: its
+  //      source signature and file generations must match, else it is ignored),
+  //  (2) is absent now from every file, all read completely, and not named by any other source read this hour
+  //      (`otherNow`; callers with other sources that were not all read pass none and don't call it),
+  //  (3) in total, with the people already removed since the last accept, is within 30% + 3 of what the files
+  //      named then, and the files themselves did not shrink under 70% (or to nothing): that is a likely writer
+  //      fault and waits for the attended accept.
+  // The write is conditional on the revision of the members item that was read (a concurrent accept wins; a lost
+  // race removes no one, and is not an error). FILE_SET_SK is not rewritten here, so the baseline is the accept's.
+  const removeDropped = async (otherNow = new Set()) => {
+    if (files.length === 0 || !prevMembers || !files.every((f) => fileRes.get(f.key).outcome === "ok")) return 0;
+    const prevSet = new Set(Array.isArray(prevMembers.dids) ? prevMembers.dids : []);
+    const setItem = await db.get(audiencePk(app), FILE_SET_SK);
+    const fg = (x) => JSON.stringify(Object.entries(x ?? {}).sort());
+    if (!setItem || setItem.sig !== sourcesSig(spec) || fg(setItem.file_gen) !== fg(prevMembers.file_gen) || !Array.isArray(setItem.dids)) return 0;
+    const was = new Set(setItem.dids);
+    const fileNow = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
+    const gone = [...was].filter((x) => prevSet.has(x) && !fileNow.has(x) && !otherNow.has(x));
+    const already = [...was].filter((x) => !prevSet.has(x)).length;
+    const limit = was.size * REMOVED_SHARE + REMOVED_SLACK;
+    const fault = fileNow.size === 0 || (was.size >= 10 && fileNow.size < Math.ceil(was.size * SHRINK_FLOOR)) || already + gone.length > limit;
+    if (fault || gone.length === 0) return 0;
+    const out = new Set(gone);
+    const kept = [...prevSet].filter((x) => !out.has(x));
+    const ok = await db.put({ ...prevMembers, dids: sorted(kept), count: kept.length, built_at: at, rev: (prevMembers.rev ?? 0) + 1 }, { ifRev: prevMembers.rev ?? null });
+    return ok ? gone.length : 0;
+  };
+  const fileOnly = files.length > 0 && files.length === spec.sources.length;
+
   // 1. The block lists, stored on their own, whatever happens to the rest. A block list
   // that can't be read, or was read in a smaller shape than before, never lets anyone
   // through: the last denied set stays (and the audience stays shut until a denied set
@@ -386,12 +418,24 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   if (files.length > 0) {
     const read = files.filter((f) => fileRes.get(f.key).deny);
     const fresh = new Set(read.flatMap((f) => [...fileRes.get(f.key).deny]));
+    // A file never denies the owner's own DID (when one is configured): he is the one who decides who is denied.
+    if (spec.owner_did) fresh.delete(spec.owner_did);
     const prevFD = await db.get(audiencePk(app), FILE_DENIED_SK);
     const prevIds = Array.isArray(prevFD?.dids) ? prevFD.dids : [];
     if (read.length > 0) {
       const kept = new Set(fresh);
       let freed = 0;
       if (!unblock) for (const d of prevIds) if (!kept.has(d)) (kept.add(d), freed++);
+      // A file that denies many more people at once than before (more than 25, or 10% of the denied set, whichever
+      // is larger) is held for a person: the denied set only grows by itself, so it can't be undone unattended.
+      const had = new Set(prevIds);
+      const grew = [...fresh].filter((x) => !had.has(x)).length;
+      const room = Math.max(FILE_DENY_GROWTH, Math.ceil(prevIds.length * 0.1));
+      if (grew > room && !accept && !unblock) {
+        const h = ["held", "audience_growth", { file_denied_would_add: grew, ...(prevFD ? { file_denied: prevIds.length } : {}) }];
+        // Nothing of this file's audience or deny is applied until a person looks (the last good list stays whole).
+        return finish(h[0], h[1], { ...(deniedCount === undefined ? {} : { denied: deniedCount }), ...h[2] });
+      }
       if (kept.size > MAX_FILE_DENIED) {
         if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept.size }];
       } else {
@@ -407,7 +451,7 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   }
   const blockCounts = { ...(deniedCount === undefined ? {} : { denied: deniedCount }), ...(fileDeniedCount === undefined ? {} : { file_denied: fileDeniedCount }) };
   // The audience itself is not refreshed while a block list is in trouble; the last good list stays.
-  if (blocksTrouble) return finish(blocksTrouble[0], blocksTrouble[1], blocksTrouble[2]);
+  if (blocksTrouble) return finish(blocksTrouble[0], blocksTrouble[1], { ...blocksTrouble[2], ...(fileOnly ? { removed_now: await removeDropped() } : {}) });
 
   if (spec.sources.length === 0) return deniedHeld ? finish(deniedHeld[0], deniedHeld[1], { count: 0, ...blockCounts, ...deniedHeld[2] }) : finish("ok", undefined, { count: 0, ...blockCounts });
 
@@ -418,7 +462,8 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   try {
     for (const s of spec.sources) perSource.push(s.kind === "file" ? fileRes.get(s.key).dids : await sourceMembers(bsky, s, ctx));
   } catch (err) {
-    return finish("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read" });
+    // With other sources some of which were not read, only a file-only config can still say who was dropped.
+    return finish("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read", ...(fileOnly ? { removed_now: await removeDropped() } : {}) });
   }
   const union = new Set(perSource.flatMap((s) => [...s]));
   const counts = perSource.map((s) => s.size);
@@ -431,31 +476,15 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   const perAdded = perSource.map((s) => [...s].filter((d) => !prevSet.has(d)).length);
   const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
 
-  // A hold keeps the last good list whole, with one exception, for people the audience *files* dropped: someone the
-  // Simcluster left out (an opt-out, a block of the owner) is simply absent from `dids`, and must not stay for
-  // the days a hold may last. So a held refresh still removes, and only removes, a person who (1) was named by a
-  // file at the last accepted refresh (FILE_SET_SK), (2) is absent now from every file, which were all read
-  // completely (any failed read returned above), and (3) is not in any pack, list or mutuals read. Nobody is
-  // added, and a person who came from a pack never leaves this way (a shrunken pack is the AppView's gap, held).
-  // It is skipped when the files themselves look like a writer fault: the files shrank under 70% of their last
-  // count (or to nothing), or more than 30% + 3 of them would go: those wait for the attended accept.
+  // A hold keeps the last good list whole, with one exception, removeDropped() above: people the audience *files*
+  // dropped. It is not used when a non-file source tripped the hold (a shrunken or flooding pack is the AppView's
+  // doing, and a hold on it removes no one, even someone a file also dropped): with other sources only a hold
+  // for growth that no other source caused qualifies.
   const heldKeepingRemovals = async (reason, over) => {
+    const others = spec.sources.map((s, i) => (s.kind === "file" ? -1 : i)).filter((i) => i >= 0);
+    const otherTripped = others.length > 0 && (reason !== "audience_growth" || over.accept_refused === true || others.some((i) => perAdded[i] > spec.max_add));
     let removedNow = 0;
-    if (files.length > 0 && prev && prevSet.size > 0) {
-      const setItem = await db.get(audiencePk(app), FILE_SET_SK);
-      const was = new Set(Array.isArray(setItem?.dids) ? setItem.dids : []);
-      const fileNow = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
-      const otherNow = new Set(spec.sources.flatMap((s, i) => (s.kind === "file" ? [] : [...perSource[i]])));
-      const gone = [...was].filter((x) => prevSet.has(x) && !fileNow.has(x) && !otherNow.has(x));
-      const writerFault = was.size > 0 && (fileNow.size === 0 || (was.size >= 10 && fileNow.size < Math.ceil(was.size * SHRINK_FLOOR)) || gone.length > was.size * REMOVED_SHARE + REMOVED_SLACK);
-      if (!writerFault && gone.length > 0) {
-        const out = new Set(gone);
-        const kept = [...prevSet].filter((x) => !out.has(x));
-        await db.put({ ...prev, dids: sorted(kept), count: kept.length, built_at: at });
-        await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted([...was].filter((x) => !out.has(x))), count: was.size - out.size, built_at: at });
-        removedNow = gone.length;
-      }
-    }
+    if (files.length > 0 && !otherTripped) removedNow = await removeDropped(new Set(others.flatMap((i) => [...perSource[i]])));
     return finish("held", reason, { ...over, ...(files.length > 0 ? { removed_now: removedNow } : {}) });
   };
   if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return heldKeepingRemovals("audience_too_big", info);
@@ -477,10 +506,17 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return heldKeepingRemovals("audience_shrunk", info);
 
-  await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, ...(files.length > 0 ? { file_gen: Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) } : {}) });
+  const fileGen = files.length > 0 ? Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) : undefined;
+  const stored = await db.put(
+    { pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, rev: (prev?.rev ?? 0) + 1, ...(fileGen ? { file_gen: fileGen } : {}) },
+    { ifRev: prev?.rev ?? null },
+  );
+  // The list changed under this refresh (an accept, say): it wrote nothing and says so; the next one reads afresh.
+  if (!stored) return finish("failed", "store_failed", info);
   if (files.length > 0) {
+    // Who the files named, with what it belongs to: removeDropped() ignores it unless the sources and generations match.
     const named = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
-    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, built_at: at });
+    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, sig, file_gen: fileGen, built_at: at });
   }
   // A held denied set (a block list that read shorter) is still a hold for the alarm, though the audience was refreshed.
   if (deniedHeld) return finish(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
@@ -561,7 +597,7 @@ export function withAudience(settings, spec, stored) {
   return {
     ...settings,
     allowlist: {
-      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && !(filesNamed && stored.fileDenied?.has(did)) && (base.has(did) || (open && stored.members.has(did))),
+      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && !(filesNamed && did !== spec.owner_did && stored.fileDenied?.has(did)) && (base.has(did) || (open && stored.members.has(did))),
     },
   };
 }
