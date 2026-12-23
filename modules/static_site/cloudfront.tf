@@ -58,7 +58,7 @@ resource "aws_cloudfront_response_headers_policy" "this" {
   custom_headers_config {
     items {
       header   = "Permissions-Policy"
-      value    = "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+      value    = "camera=(), microphone=(), geolocation=()"
       override = true
     }
   }
