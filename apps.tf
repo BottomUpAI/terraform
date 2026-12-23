@@ -38,6 +38,14 @@ locals {
   # /apps/* covers it; until it is put, AI calls fail closed.
   apps_openai_key_param = "/apps/openai-api-key"
 
+  # True only when some app's audience names audience_files (the Simcluster's files in the apps
+  # bucket, audience/<name>.json). Off by default: with none, the role gets no read of audience/.
+  # The boolean alone is not secret (and a sensitive condition would hide the whole policy diff).
+  apps_audience_files = nonsensitive(try(anytrue([
+    for app in values(jsondecode(var.apps_config).apps) :
+    length(try(tolist(app.audience.audience_files), [])) > 0
+  ]), false))
+
   apps_ceilings = {
     month_usd             = 50
     app_month_usd         = 45
@@ -112,15 +120,17 @@ variable "apps_config" {
     condition = try(alltrue([
       for app in values(jsondecode(var.apps_config).apps) :
       !can(app.audience) ? true : (
-        alltrue([for k in keys(app.audience) : contains(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add"], k)]) &&
+        alltrue([for k in keys(app.audience) : contains(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add", "audience_files"], k)]) &&
         # Each is a list of distinct strings (a map or a repeat is refused by the Lambda, so the plan must refuse it first).
-        alltrue([for f in ["lists", "starter_packs", "mutuals_of", "block_lists", "deny_dids"] : !can(app.audience[f]) ? true : (can(tolist(app.audience[f])) && length(distinct(tolist(app.audience[f]))) == length(tolist(app.audience[f])))]) &&
+        alltrue([for f in ["lists", "starter_packs", "mutuals_of", "block_lists", "deny_dids", "audience_files"] : !can(app.audience[f]) ? true : (can(tolist(app.audience[f])) && length(distinct(tolist(app.audience[f]))) == length(tolist(app.audience[f])))]) &&
         alltrue([for u in try(app.audience.lists, []) : can(regex("^at://did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)/app\\.bsky\\.graph\\.list/[A-Za-z0-9._~:-]{1,512}$", u))]) &&
         alltrue([for u in try(app.audience.starter_packs, []) : can(regex("^at://did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)/app\\.bsky\\.graph\\.starterpack/[A-Za-z0-9._~:-]{1,512}$", u))]) &&
         alltrue([for u in try(app.audience.mutuals_of, []) : can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$", u))]) &&
+        # audience_files: object keys in the apps bucket, each exactly audience/<name>.json (the Simcluster's file).
+        alltrue([for u in try(app.audience.audience_files, []) : can(regex("^audience/[a-z0-9][a-z0-9-]{0,30}[a-z0-9]\\.json$", u))]) &&
         alltrue([for u in try(app.audience.deny_dids, []) : can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$", u))]) &&
         length(try(app.audience.deny_dids, [])) <= 50 &&
-        length(try(app.audience.lists, [])) + length(try(app.audience.starter_packs, [])) + length(try(app.audience.mutuals_of, [])) <= 12 &&
+        length(try(app.audience.lists, [])) + length(try(app.audience.starter_packs, [])) + length(try(app.audience.mutuals_of, [])) + length(try(app.audience.audience_files, [])) <= 12 &&
         length(try(app.audience.block_lists, [])) <= 12 &&
         # A block list wins over everything, so every one must be a list the named owner owns.
         (length(try(app.audience.block_lists, [])) == 0 || (
@@ -130,10 +140,10 @@ variable "apps_config" {
         (!can(app.audience.owner_did) || can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$", app.audience.owner_did))) &&
         (!can(app.audience.max_add) || try(app.audience.max_add == floor(app.audience.max_add) && app.audience.max_add >= 0 && app.audience.max_add <= 500, false)) &&
         # Something to admit or to refuse.
-        (length(try(app.audience.lists, [])) + length(try(app.audience.starter_packs, [])) + length(try(app.audience.mutuals_of, [])) + length(try(app.audience.block_lists, [])) + length(try(app.audience.deny_dids, [])) > 0)
+        (length(try(app.audience.lists, [])) + length(try(app.audience.starter_packs, [])) + length(try(app.audience.mutuals_of, [])) + length(try(app.audience.audience_files, [])) + length(try(app.audience.block_lists, [])) + length(try(app.audience.deny_dids, [])) > 0)
       )
     ]), false)
-    error_message = "apps.<name>.audience may only have lists, starter_packs (at:// URIs), mutuals_of, deny_dids (DIDs, at most 50), block_lists with the owner_did that owns every one, and max_add (0 to 500); at most 12 sources; at least one of them."
+    error_message = "apps.<name>.audience may only have lists, starter_packs (at:// URIs), mutuals_of, deny_dids (DIDs, at most 50), block_lists with the owner_did that owns every one, audience_files (keys of the form audience/<name>.json in the apps bucket), and max_add (0 to 500); at most 12 sources (lists, starter packs, mutuals and files together); at least one of them."
   }
 }
 
@@ -282,7 +292,7 @@ resource "aws_iam_role_policy" "apps_platform" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid    = "Table"
         Effect = "Allow"
@@ -352,7 +362,16 @@ resource "aws_iam_role_policy" "apps_platform" {
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
         Resource = "${aws_cloudwatch_log_group.apps_platform.arn}:*"
       },
-    ]
+      ], local.apps_audience_files ? [
+      # Read-only, only the audience/ objects (the Simcluster's writer role puts them). No ListBucket: a
+      # missing file reads as AccessDenied, which the refresh treats like a missing one (audience.mjs).
+      {
+        Sid      = "AudienceFiles"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "${aws_s3_bucket.apps.arn}/audience/*"
+      },
+    ] : [])
   })
 }
 

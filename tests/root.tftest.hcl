@@ -1224,6 +1224,323 @@ run "apps_config_over_4000_bytes" {
   expect_failures = [aws_ssm_parameter.apps_config]
 }
 
+# An app's audience_files (the Simcluster's files in the apps bucket): off by default; a plan that names
+# one lets the platform role read audience/* and nothing more.
+run "apps_config_audience_files_valid_and_iam" {
+  command = plan
+
+  override_data {
+    target = data.aws_caller_identity.current
+    values = { account_id = "123456789012" }
+  }
+
+  override_resource {
+    target          = aws_s3_bucket.apps
+    override_during = plan
+    values = {
+      arn    = "arn:aws:s3:::apps.build.bitterbridge.net"
+      bucket = "apps.build.bitterbridge.net"
+    }
+  }
+
+  override_resource {
+    target          = aws_dynamodb_table.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:dynamodb:us-east-1:123456789012:table/apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_lambda_function.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:lambda:us-east-1:123456789012:function:apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_cloudwatch_log_group.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/apps-platform"
+    }
+  }
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience = {
+            audience_files = ["audience/night-shift.json"]
+            lists          = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc"]
+          }
+        }
+      }
+    })
+  }
+
+  assert {
+    condition     = jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).apps["night-shift"].audience.audience_files == ["audience/night-shift.json"]
+    error_message = "audience_files reaches SSM as written"
+  }
+
+  assert {
+    condition = (
+      [
+        for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement : s
+        if s.Sid == "AudienceFiles"
+        ] == [{
+          Sid      = "AudienceFiles"
+          Effect   = "Allow"
+          Action   = ["s3:GetObject"]
+          Resource = "arn:aws:s3:::apps.build.bitterbridge.net/audience/*"
+      }] &&
+      alltrue([
+        for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement :
+        !contains(flatten([s.Action]), "s3:ListBucket") || s.Sid == "ListMedia"
+      ])
+    )
+    error_message = "with audience_files the platform role gets GetObject on audience/* only, and no new ListBucket"
+  }
+}
+
+run "apps_config_without_audience_files_has_no_audience_read" {
+  command = plan
+
+  override_data {
+    target = data.aws_caller_identity.current
+    values = { account_id = "123456789012" }
+  }
+
+  override_resource {
+    target          = aws_s3_bucket.apps
+    override_during = plan
+    values = {
+      arn    = "arn:aws:s3:::apps.build.bitterbridge.net"
+      bucket = "apps.build.bitterbridge.net"
+    }
+  }
+
+  override_resource {
+    target          = aws_dynamodb_table.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:dynamodb:us-east-1:123456789012:table/apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_lambda_function.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:lambda:us-east-1:123456789012:function:apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_cloudwatch_log_group.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/apps-platform"
+    }
+  }
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience       = { lists = ["at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.graph.list/3kabc"] }
+        }
+      }
+    })
+  }
+
+  assert {
+    condition = (
+      length([for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement : s if s.Sid == "AudienceFiles"]) == 0 &&
+      !anytrue([for r in flatten([for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement : flatten([s.Resource])]) : strcontains(r, "/audience/")])
+    )
+    error_message = "no audience_files, no read of audience/"
+  }
+}
+
+run "apps_config_audience_files_alone_is_a_source" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/night-shift.json"] } } }
+    })
+  }
+}
+
+run "apps_config_audience_files_twelve_sources_with_lists" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience = {
+            audience_files = ["audience/night-shift.json"]
+            mutuals_of     = [for i in range(11) : "did:plc:${substr("aaaaaaaaaaaaaaaaaaaaaaaa", 0, 23)}${substr("abcdefghijk", i, 1)}"]
+          }
+        }
+      }
+    })
+  }
+}
+
+run "apps_config_audience_files_thirteen_sources" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = []
+          audience = {
+            audience_files = ["audience/night-shift.json"]
+            mutuals_of     = [for i in range(12) : "did:plc:${substr("aaaaaaaaaaaaaaaaaaaaaaaa", 0, 23)}${substr("abcdefghijkl", i, 1)}"]
+          }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_repeat_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/night-shift.json", "audience/night-shift.json"] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_map_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = { a = "audience/night-shift.json" } } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_string_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = "audience/night-shift.json" } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_wrong_prefix_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["registry/night-shift.json"] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_nested_or_odd_key_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/a/night-shift.json"] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_uppercase_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/Night-Shift.json"] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_not_json_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = ["audience/night-shift.txt"] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_non_string_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = [7] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_audience_files_empty_alone_refused" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { night-shift = { enabled = true, allowlist_dids = [], audience = { audience_files = [] } } }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
 run "apps_audience_refresh_schedule" {
   command = plan
 
