@@ -66,7 +66,7 @@ Every switch from `ATTENDED.md` still works: one app (`enabled: false`, 410), th
 
 Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` table, `gh` rights on the terraform repo's secrets, `jq`, Node 22.
 
-**Order of merges.** (1) the apps-caps pull request (ceiling $20 to $45; this branch is built on it), (2) this one. If this is merged and applied first, it brings the $45 ceiling with it. The small-council apps-caps pull request (builder accepts caps to 45) merges after the platform apply, as `ATTENDED.md` says.
+**Order of merges.** The apps-caps change (app month ceiling $20 to $45) is already on `main` here. Merge this pull request, let its Apply run, then follow the steps below. The small-council apps-caps pull request (the builder accepts caps up to 45) still merges after the platform apply, as `ATTENDED.md` says; the small-council pull request for this feature (a plan and a report, no code) can merge any time.
 
 1. **Preview, no AWS.** Make the working copy of the config (`ATTENDED.md` section 1, step 1) and add the app's `audience` block with the lists and packs from the plan's recommendation. Then:
 
