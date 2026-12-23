@@ -106,6 +106,29 @@ const isDid = (v) => typeof v === "string" && DID_RE.test(v);
 const usesAuth = (req) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes("auth");
 const uses = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
 const notFound = () => failure(404, "not found");
+
+// What a player who isn't on the list is told. The same words for everyone who
+// is refused (not on a list, or on a block list), so the answer says nothing about
+// why; it names no one and says how to ask, and it contacts no one.
+export const NOT_INVITED_MESSAGE =
+  "This game is shared with people in the Simcluster community and a few friends of its maker, and your account isn't on the list yet. " +
+  "If you'd like to play, ask whoever shared the link with you, or write to the maker on Bluesky and ask to be added. Nothing about you was kept, and nobody was told you tried.";
+
+const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+/**
+ * 403 "not invited". A browser that navigated here (Accept: text/html) gets a small
+ * kind page, anything else the JSON error with the same message for the app's own page to show.
+ */
+export function notInvited(req) {
+  const accept = String(req.headers?.accept ?? "");
+  if (/\btext\/html\b/i.test(accept)) {
+    const title = escapeHtml(text(req.manifest?.title, 80) || "This game");
+    const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font:18px/1.5 system-ui,sans-serif;max-width:32rem;margin:12vh auto;padding:0 1.25rem;color:#222;background:#fafaf7}h1{font-size:1.4rem}a{color:#245}</style></head><body><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></body></html>`;
+    return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };
+  }
+  return { status: 403, body: { error: "not invited", message: NOT_INVITED_MESSAGE } };
+}
 const unavailable = () => failure(503, "platform unavailable");
 const text = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
@@ -235,7 +258,7 @@ async function loginRoute(req, deps) {
   }
   if (!isDid(did)) return failure(400, "couldn't find that handle");
   // By DID, so a handle change or a lookalike makes no difference.
-  if (!req.settings.allowlist.has(did)) return failure(403, "not invited");
+  if (!req.settings.allowlist.has(did)) return notInvited(req);
 
   let key;
   try {
@@ -332,7 +355,7 @@ async function callbackSteps(req, deps, signal, deadlineAt) {
     // The browser that brings the code must be the one that started this login
     // (a token exists by now, so this sits inside the try that signs it out).
     if (!sameBrowser(req.cookies?.[LOGIN_COOKIE], signedIn.state)) return because(failure(400, "login failed"), "state_mismatch");
-    if (!isDid(did) || !req.settings.allowlist.has(did)) return failure(403, "not invited");
+    if (!isDid(did) || !req.settings.allowlist.has(did)) return notInvited(req);
     const cookie = randomBytes(32).toString("base64url");
     try {
       signal.throwIfAborted();

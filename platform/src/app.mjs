@@ -31,6 +31,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { NAME_RE, appSettings, loadConfig, loadManifest } from "./config.mjs";
 import { registerAi } from "./ai.mjs";
+import { loadAudience, refreshAudiences, withAudience } from "./audience.mjs";
 import { registerAuth } from "./auth.mjs";
 import { registerBsky } from "./bsky.mjs";
 import { registerErase } from "./erase.mjs";
@@ -151,8 +152,17 @@ export function createPlatform(deps) {
     if (!manifest) return failure(404, "not found");
     entry.app = app;
 
-    const settings = appSettings(config, app);
+    let settings = appSettings(config, app);
     if (!settings.enabled) return failure(410, "closed");
+    // The stored audience (audience.mjs) joins the allowlist; if it can't be read, nobody is let in.
+    if (settings.audience) {
+      try {
+        settings = withAudience(settings, settings.audience, await loadAudience(db, clock, app));
+      } catch {
+        entry.reason = "store_failed";
+        return failure(503, "platform unavailable");
+      }
+    }
 
     const found = findRoute(req.method, req.path);
     const route = found?.route;
@@ -238,6 +248,11 @@ export function createPlatform(deps) {
         reason: entry.reason,
       });
       return res;
+    },
+
+    // The scheduled refresh of the audiences, and an attended one ({ app, accept }): audience.mjs.
+    async audiences(opts) {
+      return refreshAudiences(deps, opts);
     },
 
     // Events the platform sends itself (AI jobs, Task 9). An unknown worker is logged and dropped;

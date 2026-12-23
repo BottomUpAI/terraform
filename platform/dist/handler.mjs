@@ -19783,11 +19783,290 @@ import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 
 // src/app.mjs
-import { createHash as createHash8, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+import { createHash as createHash9, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
 
-// src/manifest.mjs
+// src/audience.mjs
 import { createHash } from "node:crypto";
+
+// src/log.mjs
+var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "members", "added", "removed"];
+var REASONS = /* @__PURE__ */ new Set([
+  "scope_refused",
+  // the authorization server refused the scope
+  "login_denied",
+  // the player, or the server, said no at Bluesky
+  "par_failed",
+  // the pushed authorization request failed
+  "token_failed",
+  // the code exchange failed
+  "resolve_failed",
+  // the handle, DID document or server metadata didn't resolve
+  "state_unknown",
+  // a callback with a missing, unknown or reused state
+  "state_mismatch",
+  // a callback without the pre-login cookie that started it
+  "callback_failed",
+  // any other refusal inside the OAuth client's callback
+  "key_failed",
+  // the app's signing key couldn't be read or made
+  "deadline",
+  // the callback ran past its deadline
+  "appview_failed",
+  // a public AppView read failed
+  "appview_malformed",
+  // an AppView answer wasn't the expected shape
+  "relationships_failed",
+  // a public getRelationships read (blocks) failed
+  "closeness_unavailable",
+  // the player's own records couldn't all be read; the moot list kept the follows order, or what was read
+  "store_failed",
+  // a table or bucket write failed
+  "revoke_failed",
+  // signing the token out failed (best effort)
+  "avatar_unavailable",
+  // a reference "avatar" job had no avatar the edit call takes (none, a GIF, or a failed read); it drew from the prompt alone
+  "refused",
+  // OpenAI refused a job's request on its content (a fixed error code); the job failed
+  "audience_failed",
+  // the audience refresh couldn't read every source; the last good list stays
+  "audience_shrunk",
+  // a source or the list shrank too far at once; the last good list stays
+  "audience_growth",
+  // a source added more people at once than allowed, or there was no list to compare with; held
+  "audience_too_big",
+  // the audience would pass its fixed size limit; held
+  "internal"
+]);
+function log(fields) {
+  const out = {};
+  for (const k of FIELDS) {
+    if (fields && Object.hasOwn(fields, k) && fields[k] !== void 0) out[k] = fields[k];
+  }
+  if (out.reason !== void 0 && !REASONS.has(out.reason)) out.reason = "internal";
+  console.log(JSON.stringify(out));
+}
+
+// src/audience.mjs
+var MAX_MEMBERS = 5e3;
+var MAX_SOURCES = 12;
+var MAX_DENY = 50;
+var MAX_ADD_DEFAULT = 25;
+var MAX_ADD_CEILING = 500;
+var SHRINK_FLOOR = 0.7;
+var REMOVED_SHARE = 0.3;
+var REMOVED_SLACK = 3;
+var PAGE = 100;
+var MAX_PAGES = 100;
+var CACHE_SECONDS = 60;
+var RETRIES = 2;
+var REFRESH_DEADLINE_MS = 15e4;
+var DID_RE = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$/;
+var LIST_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}))\/app\.bsky\.graph\.list\/([A-Za-z0-9._~:-]{1,512})$/;
+var PACK_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}))\/app\.bsky\.graph\.starterpack\/([A-Za-z0-9._~:-]{1,512})$/;
+var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isDid = (v) => typeof v === "string" && DID_RE.test(v);
+var audiencePk = (app) => `audience#${app}`;
+var MEMBERS_SK = "members";
+var DENIED_SK = "denied";
+var STATUS_SK = "status";
+function parseAudience(raw) {
+  if (!isObject(raw)) return null;
+  const known = /* @__PURE__ */ new Set(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add"]);
+  if (!Object.keys(raw).every((k) => known.has(k))) return null;
+  const arr = (k, ok, max) => {
+    const v = raw[k] ?? [];
+    return Array.isArray(v) && v.length <= max && v.every(ok) && new Set(v).size === v.length ? [...v] : null;
+  };
+  const lists = arr("lists", (u) => typeof u === "string" && LIST_URI_RE.test(u), MAX_SOURCES);
+  const packs = arr("starter_packs", (u) => typeof u === "string" && PACK_URI_RE.test(u), MAX_SOURCES);
+  const mutuals = arr("mutuals_of", isDid, MAX_SOURCES);
+  const blocks = arr("block_lists", (u) => typeof u === "string" && LIST_URI_RE.test(u), MAX_SOURCES);
+  const deny = arr("deny_dids", isDid, MAX_DENY);
+  if (!lists || !packs || !mutuals || !blocks || !deny) return null;
+  if (lists.length + packs.length + mutuals.length > MAX_SOURCES) return null;
+  let ownerDid = null;
+  if (raw.owner_did !== void 0) {
+    if (!isDid(raw.owner_did)) return null;
+    ownerDid = raw.owner_did;
+  }
+  if (blocks.length > 0 && (ownerDid === null || !blocks.every((u) => LIST_URI_RE.exec(u)[1] === ownerDid))) return null;
+  let maxAdd = MAX_ADD_DEFAULT;
+  if (raw.max_add !== void 0) {
+    if (!Number.isSafeInteger(raw.max_add) || raw.max_add < 0 || raw.max_add > MAX_ADD_CEILING) return null;
+    maxAdd = raw.max_add;
+  }
+  const sources = [
+    ...lists.map((uri) => ({ kind: "list", uri })),
+    ...packs.map((uri) => ({ kind: "pack", uri })),
+    ...mutuals.map((did) => ({ kind: "mutuals", did }))
+  ];
+  if (sources.length === 0 && blocks.length === 0 && deny.length === 0) return null;
+  return { sources, block_lists: blocks, owner_did: ownerDid, deny_dids: deny, max_add: maxAdd };
+}
+function sourcesSig(spec) {
+  const parts = spec.sources.map((s) => `${s.kind}:${s.uri ?? s.did}`).sort();
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+}
+var malformed = (what) => Object.assign(new Error(`${what} answer malformed`), { reason: "appview_malformed" });
+var failed = (err) => err?.reason ? err : Object.assign(new Error("AppView failed"), { reason: "appview_failed", cause: err });
+var defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function get(bsky, nsid, params, { signal, sleep }) {
+  let last;
+  for (let attempt = 0; attempt <= RETRIES; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      return await bsky.get(nsid, params, { signal });
+    } catch (err) {
+      last = err;
+      if (signal?.aborted) break;
+      if (attempt < RETRIES) await sleep(500 * (attempt + 1));
+    }
+  }
+  throw failed(last);
+}
+async function pages(bsky, nsid, params, pick, ctx) {
+  const dids = /* @__PURE__ */ new Set();
+  let cursor;
+  for (let i = 0; i < MAX_PAGES; i++) {
+    const r = await get(bsky, nsid, { ...params, limit: PAGE, ...cursor ? { cursor } : {} }, ctx);
+    const items = pick(r);
+    if (!Array.isArray(items)) throw malformed(nsid);
+    for (const it of items) {
+      if (!isObject(it) || typeof it.did !== "string") throw malformed(nsid);
+      if (DID_RE.test(it.did)) dids.add(it.did);
+    }
+    if (r.cursor != null && typeof r.cursor !== "string") throw malformed(nsid);
+    cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
+    if (!cursor || items.length === 0) return dids;
+  }
+  throw Object.assign(new Error("list too long"), { reason: "appview_failed" });
+}
+var listMembers = (bsky, uri, ctx) => pages(bsky, "app.bsky.graph.getList", { list: uri }, (r) => isObject(r) && Array.isArray(r.items) ? r.items.map((i) => isObject(i) ? i.subject : null).map((s) => isObject(s) ? s : {}) : null, ctx);
+async function packMembers(bsky, uri, ctx) {
+  const r = await get(bsky, "app.bsky.graph.getStarterPack", { starterPack: uri }, ctx);
+  const list = isObject(r) && isObject(r.starterPack) ? r.starterPack.list?.uri ?? r.starterPack.record?.list : null;
+  if (typeof list !== "string" || !LIST_URI_RE.test(list)) throw malformed("getStarterPack");
+  return listMembers(bsky, list, ctx);
+}
+async function mutualsOf(bsky, did, ctx) {
+  const follows = await pages(bsky, "app.bsky.graph.getFollows", { actor: did }, (r) => isObject(r) ? r.follows : null, ctx);
+  const followers = await pages(bsky, "app.bsky.graph.getFollowers", { actor: did }, (r) => isObject(r) ? r.followers : null, ctx);
+  return new Set([...follows].filter((d) => followers.has(d)));
+}
+var sourceMembers = (bsky, s, ctx) => s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
+var sorted = (set) => [...set].sort();
+async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSleep } = {}) {
+  const { db, bsky, clock } = deps;
+  const at = clock.now();
+  const ctx = { signal: AbortSignal.timeout(REFRESH_DEADLINE_MS), sleep };
+  const prevStatus = await db.get(audiencePk(app), STATUS_SK);
+  const failStreak = Number.isSafeInteger(prevStatus?.fail_streak) ? prevStatus.fail_streak : 0;
+  const result = { at, outcome: "ok" };
+  const finish2 = async (outcome, reason, counts2 = {}) => {
+    const streak = outcome === "ok" ? 0 : failStreak + 1;
+    const status = { pk: audiencePk(app), sk: STATUS_SK, at, outcome, fail_streak: streak, ...counts2, ...reason ? { reason } : {} };
+    if (outcome === "ok") status.last_ok = at;
+    else if (Number.isSafeInteger(prevStatus?.last_ok)) status.last_ok = prevStatus.last_ok;
+    await db.put(status);
+    log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts2.count, added: counts2.added, removed: counts2.removed });
+    return { ...result, outcome, ...reason ? { reason } : {}, ...counts2 };
+  };
+  let deniedCount;
+  if (spec.block_lists.length > 0 || spec.deny_dids.length > 0) {
+    const denied = new Set(spec.deny_dids);
+    let denyOk = true;
+    for (const uri of spec.block_lists) {
+      try {
+        if (LIST_URI_RE.exec(uri)?.[1] !== spec.owner_did) throw new Error("not the owner's list");
+        for (const d of await listMembers(bsky, uri, ctx)) denied.add(d);
+      } catch {
+        denyOk = false;
+      }
+    }
+    if (denyOk) {
+      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(denied), count: denied.size, built_at: at });
+      deniedCount = denied.size;
+    } else if (!await db.get(audiencePk(app), DENIED_SK)) {
+      return finish2("failed", "audience_failed", { block_lists_unread: true });
+    }
+  }
+  const blockCounts = deniedCount === void 0 ? {} : { denied: deniedCount };
+  if (spec.sources.length === 0) return finish2("ok", void 0, { count: 0, ...blockCounts });
+  const perSource = [];
+  try {
+    for (const s of spec.sources) perSource.push(await sourceMembers(bsky, s, ctx));
+  } catch (err) {
+    return finish2("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read" });
+  }
+  const union = new Set(perSource.flatMap((s) => [...s]));
+  const counts = perSource.map((s) => s.size);
+  const sig = sourcesSig(spec);
+  const prev = await db.get(audiencePk(app), MEMBERS_SK);
+  const prevSet = new Set(Array.isArray(prev?.dids) ? prev.dids : []);
+  const sameSources = prev?.sig === sig && Array.isArray(prev.per_source) && prev.per_source.length === counts.length;
+  const added = [...union].filter((d) => !prevSet.has(d)).length;
+  const removed = prev ? [...prevSet].filter((d) => !union.has(d)).length : 0;
+  const perAdded = perSource.map((s) => [...s].filter((d) => !prevSet.has(d)).length);
+  const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
+  if (union.size > MAX_MEMBERS) return finish2("held", "audience_too_big", info);
+  if (!accept) {
+    if (sameSources) {
+      const shrunk = counts.some((n, i) => prev.per_source[i] > 0 && (n === 0 || prev.per_source[i] >= 10 && n < Math.ceil(prev.per_source[i] * SHRINK_FLOOR)));
+      if (shrunk || prevSet.size > 0 && removed > prevSet.size * REMOVED_SHARE + REMOVED_SLACK) return finish2("held", "audience_shrunk", info);
+    }
+    if (perAdded.some((n) => n > spec.max_add)) return finish2("held", "audience_growth", info);
+  }
+  if (union.size === 0 && prevSet.size > 0 && !accept) return finish2("held", "audience_shrunk", info);
+  await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at });
+  return finish2("ok", void 0, info);
+}
+async function refreshAudiences(deps, { app, accept = false, sleep } = {}) {
+  const config = await loadConfig(deps.ssm, deps.clock, deps.env.CONFIG_PARAM);
+  const out = {};
+  if (!config) return { error: "config unreadable" };
+  if (accept && typeof app !== "string") return { error: "accept needs an app" };
+  for (const [name, a] of Object.entries(config.apps)) {
+    if (app !== void 0 && name !== app || !a.audience) continue;
+    try {
+      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, sleep });
+    } catch {
+      log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: name, call: "audience refresh", outcome: "audience_failed", reason: "store_failed" });
+      out[name] = { outcome: "failed", reason: "store_failed" };
+    }
+  }
+  return out;
+}
+var caches = /* @__PURE__ */ new WeakMap();
+async function loadAudience(db, clock, app) {
+  let cache2 = caches.get(db);
+  if (!cache2) caches.set(db, cache2 = /* @__PURE__ */ new Map());
+  const now2 = clock.now();
+  const hit = cache2.get(app);
+  if (hit && now2 - hit.at < CACHE_SECONDS) return hit.value;
+  const [m, d] = await Promise.all([db.get(audiencePk(app), MEMBERS_SK), db.get(audiencePk(app), DENIED_SK)]);
+  const value = {
+    members: new Set(Array.isArray(m?.dids) ? m.dids.filter(isDid) : []),
+    denied: new Set(Array.isArray(d?.dids) ? d.dids.filter(isDid) : []),
+    deniedKnown: Boolean(d)
+  };
+  cache2.set(app, { value, at: now2 });
+  return value;
+}
+function withAudience(settings, spec, stored) {
+  const base = settings.allowlist;
+  const deny = new Set(spec.deny_dids);
+  const open = spec.block_lists.length === 0 || stored.deniedKnown;
+  return {
+    ...settings,
+    allowlist: {
+      has: (did) => typeof did === "string" && !deny.has(did) && !stored.denied.has(did) && (base.has(did) || open && stored.members.has(did))
+    }
+  };
+}
+
+// src/manifest.mjs
+import { createHash as createHash2 } from "node:crypto";
 var MAX_MANIFEST_BYTES = 32 * 1024;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
@@ -19812,14 +20091,14 @@ var CAP_LIMITS = /* @__PURE__ */ new Map([
   ["ai_usd_per_player_day", 5],
   ["ai_usd_per_app_month", 45]
 ]);
-var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isObject2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isInt = (v) => typeof v === "number" && Number.isInteger(v);
 var isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 var isText = (v, lo, hi) => typeof v === "string" && v.isWellFormed() && v.length >= lo && v.length <= hi;
 var shown = (keys) => [...keys].map((k) => k.replace(/[^\x20-\x7e]/g, "?").slice(0, 40)).sort().join(", ").slice(0, 80);
 function recipeProblems(name, r, uses5, out) {
   if (!RECIPE_NAME.test(name)) return ["a recipe name isn't 1-32 of a-z, 0-9, _ and -"];
-  if (!isObject(r)) return [`recipe ${name} isn't an object`];
+  if (!isObject2(r)) return [`recipe ${name} isn't an object`];
   const problems = [];
   const extra = Object.keys(r).filter((k) => !RECIPE_KEYS.has(k));
   if (extra.length) problems.push(`recipe ${name} has unknown keys: ${shown(extra)}`);
@@ -19849,7 +20128,7 @@ function recipeProblems(name, r, uses5, out) {
   const params = /* @__PURE__ */ new Set();
   if (has("choices")) {
     const ch = r.choices;
-    if (!isObject(ch) || Object.keys(ch).length > 4) {
+    if (!isObject2(ch) || Object.keys(ch).length > 4) {
       problems.push(`recipe ${name}: choices must be an object of at most 4 params`);
     } else {
       for (const [p, opts] of Object.entries(ch)) {
@@ -19886,7 +20165,7 @@ function recipeProblems(name, r, uses5, out) {
     if (has("shared")) done.shared = true;
     const hashed = [r.template, kind, input, size, maxTokens];
     if (has("reference")) hashed.push(r.reference);
-    done.template_hash = createHash("sha256").update(JSON.stringify(hashed)).digest("hex").slice(0, 16);
+    done.template_hash = createHash2("sha256").update(JSON.stringify(hashed)).digest("hex").slice(0, 16);
     out.push([name, done]);
   }
   return problems;
@@ -19894,7 +20173,7 @@ function recipeProblems(name, r, uses5, out) {
 function validateManifest(data, rawBytesLength) {
   const problems = [];
   if (!Number.isInteger(rawBytesLength) || rawBytesLength < 0 || rawBytesLength > MAX_MANIFEST_BYTES) problems.push("it is over 32 KB");
-  if (!isObject(data)) return { ok: false, problems: [...problems, "it isn't a JSON object"] };
+  if (!isObject2(data)) return { ok: false, problems: [...problems, "it isn't a JSON object"] };
   const extra = Object.keys(data).filter((k) => !MANIFEST_KEYS.has(k));
   if (extra.length) problems.push(`unknown keys: ${shown(extra)}`);
   const has = (k) => Object.hasOwn(data, k);
@@ -19913,7 +20192,7 @@ function validateManifest(data, rawBytesLength) {
   if (has("recipes")) {
     if (!uses5.has("ai")) {
       problems.push("recipes need ai in uses");
-    } else if (!isObject(data.recipes) || Object.keys(data.recipes).length < 1 || Object.keys(data.recipes).length > 16) {
+    } else if (!isObject2(data.recipes) || Object.keys(data.recipes).length < 1 || Object.keys(data.recipes).length > 16) {
       problems.push("recipes must be an object of 1-16 recipes");
     } else {
       for (const [name, r] of Object.entries(data.recipes)) problems.push(...recipeProblems(name, r, uses5, recipes));
@@ -19934,7 +20213,7 @@ function validateManifest(data, rawBytesLength) {
   }
   if (has("caps")) {
     const caps = data.caps;
-    if (!isObject(caps) || Object.keys(caps).some((k) => !CAP_LIMITS.has(k))) {
+    if (!isObject2(caps) || Object.keys(caps).some((k) => !CAP_LIMITS.has(k))) {
       problems.push(`caps may hold only ${[...CAP_LIMITS.keys()].join(", ")}`);
     } else {
       for (const [k, v] of Object.entries(caps)) {
@@ -19963,9 +20242,9 @@ function validateManifest(data, rawBytesLength) {
 // src/config.mjs
 var CEILINGS = Object.freeze({ month_usd: 50, app_month_usd: 45, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 });
 var NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
-var CACHE_SECONDS = 60;
+var CACHE_SECONDS2 = 60;
 var systemClock = { now: () => Math.floor(Date.now() / 1e3) };
-var isObject2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isObject3 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 function deepFreeze(v) {
   if (typeof v === "object" && v !== null && !Object.isFrozen(v)) {
     Object.freeze(v);
@@ -19973,13 +20252,13 @@ function deepFreeze(v) {
   }
   return v;
 }
-var caches = /* @__PURE__ */ new WeakMap();
+var caches2 = /* @__PURE__ */ new WeakMap();
 async function cached(client, key, clock, read3) {
-  let cache2 = caches.get(client);
-  if (!cache2) caches.set(client, cache2 = /* @__PURE__ */ new Map());
+  let cache2 = caches2.get(client);
+  if (!cache2) caches2.set(client, cache2 = /* @__PURE__ */ new Map());
   const now2 = clock.now();
   const hit = cache2.get(key);
-  if (hit && now2 - hit.at < CACHE_SECONDS) return hit.value;
+  if (hit && now2 - hit.at < CACHE_SECONDS2) return hit.value;
   let value;
   try {
     value = await read3();
@@ -19992,15 +20271,17 @@ async function cached(client, key, clock, read3) {
   return value;
 }
 function checkConfig(c) {
-  if (!isObject2(c) || typeof c.platform_enabled !== "boolean" || !isObject2(c.apps)) return null;
+  if (!isObject3(c) || typeof c.platform_enabled !== "boolean" || !isObject3(c.apps)) return null;
   const apps = {};
   for (const [name, a] of Object.entries(c.apps)) {
-    if (!NAME_RE.test(name) || !isObject2(a) || typeof a.enabled !== "boolean") return null;
+    if (!NAME_RE.test(name) || !isObject3(a) || typeof a.enabled !== "boolean") return null;
     if (!Array.isArray(a.allowlist_dids) || !a.allowlist_dids.every((d) => typeof d === "string")) return null;
-    if (a.caps !== void 0 && (!isObject2(a.caps) || !Object.values(a.caps).every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0))) {
+    if (a.caps !== void 0 && (!isObject3(a.caps) || !Object.values(a.caps).every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0))) {
       return null;
     }
-    apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...a.caps ?? {} } };
+    const audience = a.audience === void 0 ? void 0 : parseAudience(a.audience);
+    if (audience === null) return null;
+    apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...a.caps ?? {} }, ...audience ? { audience } : {} };
   }
   return { platform_enabled: c.platform_enabled, apps };
 }
@@ -20023,6 +20304,8 @@ function appSettings(config, name) {
   return {
     enabled: a ? a.enabled === true : true,
     allowlist: new Set(a?.allowlist_dids ?? []),
+    // The audience Nathan's config names, if any (audience.mjs adds the stored people to the allowlist).
+    audience: a?.audience ?? null,
     caps: {
       app_month_usd: capOf(a?.caps, "ai_usd_per_app_month", CEILINGS.app_month_usd),
       player_day_usd: capOf(a?.caps, "ai_usd_per_player_day", CEILINGS.player_day_usd)
@@ -20052,10 +20335,10 @@ async function loadManifest(s3, name, clock = systemClock, bucket = process.env.
 }
 
 // src/ai.mjs
-import { createHash as createHash4, randomBytes } from "node:crypto";
+import { createHash as createHash5, randomBytes } from "node:crypto";
 
 // src/bsky.mjs
-import { createHash as createHash2, createHmac } from "node:crypto";
+import { createHash as createHash3, createHmac } from "node:crypto";
 
 // src/http.mjs
 var BASE_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
@@ -20149,7 +20432,9 @@ var APPVIEW_CALLS = /* @__PURE__ */ new Set([
   "app.bsky.graph.getFollowers",
   "app.bsky.actor.getProfiles",
   "app.bsky.feed.getAuthorFeed",
-  "app.bsky.graph.getRelationships"
+  "app.bsky.graph.getRelationships",
+  "app.bsky.graph.getList",
+  "app.bsky.graph.getStarterPack"
 ]);
 var MOOTS_SK = "bsky#moots";
 var HIDDEN_PREFIX = "hidden#";
@@ -20157,9 +20442,9 @@ var MAX_HIDDEN = 2e3;
 var POSTS_SK = "bsky#posts";
 var MAX_MOOTS = 50;
 var MAX_POSTS = 50;
-var CACHE_SECONDS2 = 24 * 3600;
-var PAGE = 100;
-var MAX_PAGES = 20;
+var CACHE_SECONDS3 = 24 * 3600;
+var PAGE2 = 100;
+var MAX_PAGES2 = 20;
 var POST_PAGES = 3;
 var RELATIONSHIPS_PER_CALL = 30;
 var RELATIONSHIP_CALLS_AT_ONCE = 4;
@@ -20167,9 +20452,9 @@ var APPVIEW_TIMEOUT_MS = 5e3;
 var MAX_ANSWER_BYTES = 4 * 1024 * 1024;
 var AVATAR_PREFIX = "https://cdn.bsky.app/";
 var HIDDEN_LABELS = /* @__PURE__ */ new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
-var DID_RE = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
+var DID_RE2 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
 var REF_RE = /^[A-Za-z0-9_-]{16}$/;
-var sha16 = (s) => createHash2("sha256").update(s).digest("hex").slice(0, 16);
+var sha16 = (s) => createHash3("sha256").update(s).digest("hex").slice(0, 16);
 function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeoutMs = APPVIEW_TIMEOUT_MS } = {}) {
   return {
     async get(nsid, params = {}, { signal } = {}) {
@@ -20187,25 +20472,25 @@ function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeoutMs = A
     }
   };
 }
-var malformed = (what) => Object.assign(new Error(`${what} answer malformed`), { reason: "appview_malformed" });
-var failed = (err) => err?.reason ? err : Object.assign(new Error("AppView failed"), { reason: "appview_failed", cause: err });
-var isObject3 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var malformed2 = (what) => Object.assign(new Error(`${what} answer malformed`), { reason: "appview_malformed" });
+var failed2 = (err) => err?.reason ? err : Object.assign(new Error("AppView failed"), { reason: "appview_failed", cause: err });
+var isObject4 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 async function allPages(bsky, nsid, key, actor) {
   const items = [];
   let cursor;
-  for (let i = 0; i < MAX_PAGES; i++) {
+  for (let i = 0; i < MAX_PAGES2; i++) {
     let r;
     try {
-      r = await bsky.get(nsid, { actor, limit: PAGE, ...cursor ? { cursor } : {} });
+      r = await bsky.get(nsid, { actor, limit: PAGE2, ...cursor ? { cursor } : {} });
     } catch (err) {
-      throw failed(err);
+      throw failed2(err);
     }
-    if (!isObject3(r) || !Array.isArray(r[key])) throw malformed(nsid);
+    if (!isObject4(r) || !Array.isArray(r[key])) throw malformed2(nsid);
     for (const it of r[key]) {
-      if (!isObject3(it) || typeof it.did !== "string") throw malformed(nsid);
+      if (!isObject4(it) || typeof it.did !== "string") throw malformed2(nsid);
       items.push(it);
     }
-    if (r.cursor != null && typeof r.cursor !== "string") throw malformed(nsid);
+    if (r.cursor != null && typeof r.cursor !== "string") throw malformed2(nsid);
     cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
     if (!cursor || r[key].length === 0) return { items, truncated: false };
   }
@@ -20247,13 +20532,13 @@ async function blockedMoots(bsky, did, candidates, { signal } = {}) {
   return out;
 }
 function checkRelationships(r, did, asked) {
-  const bad = () => malformed("getRelationships");
-  if (!isObject3(r) || r.actor !== did || !Array.isArray(r.relationships)) throw bad();
+  const bad = () => malformed2("getRelationships");
+  if (!isObject4(r) || r.actor !== did || !Array.isArray(r.relationships)) throw bad();
   const want = new Set(asked);
   const got = /* @__PURE__ */ new Set();
   const out = [];
   for (const it of r.relationships) {
-    if (!isObject3(it)) throw bad();
+    if (!isObject4(it)) throw bad();
     if (it.notFound === true) {
       if (it.$type !== void 0 && it.$type !== "app.bsky.graph.defs#notFoundActor") throw bad();
       if (typeof it.actor !== "string" || !want.has(it.actor)) throw bad();
@@ -20284,7 +20569,7 @@ function buildMootList({ candidates, profiles, blockedDids = [], hiddenDids = []
   const seen = /* @__PURE__ */ new Set();
   for (const did of order) {
     if (out.length >= MAX_MOOTS) break;
-    if (typeof did !== "string" || !DID_RE.test(did) || seen.has(did) || excluded.has(did)) continue;
+    if (typeof did !== "string" || !DID_RE2.test(did) || seen.has(did) || excluded.has(did)) continue;
     seen.add(did);
     const p = byDid.get(did);
     if (!p || typeof p.handle !== "string" || p.handle === "" || p.handle === "handle.invalid") continue;
@@ -20305,7 +20590,7 @@ function keptMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSecret2
   const out = [];
   const seen = /* @__PURE__ */ new Set();
   for (const did of Array.isArray(candidates) ? candidates : []) {
-    if (typeof did !== "string" || !DID_RE.test(did) || seen.has(did) || excluded.has(did)) continue;
+    if (typeof did !== "string" || !DID_RE2.test(did) || seen.has(did) || excluded.has(did)) continue;
     seen.add(did);
     out.push({ ref: mootRef(refSecret2, app, did), did });
   }
@@ -20327,7 +20612,7 @@ function excludedMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSec
   const out = [];
   const seen = /* @__PURE__ */ new Set();
   for (const did of Array.isArray(candidates) ? candidates : []) {
-    if (typeof did !== "string" || !DID_RE.test(did) || seen.has(did) || !excluded.has(did)) continue;
+    if (typeof did !== "string" || !DID_RE2.test(did) || seen.has(did) || !excluded.has(did)) continue;
     seen.add(did);
     out.push({ ref: mootRef(refSecret2, app, did), did });
   }
@@ -20379,7 +20664,7 @@ async function refreshMoots(deps, { app, did, candidates, truncated = false, pro
   const moots = buildMootList(lists, secret, app);
   if (truncated) await dropOnly(db, s3, app, did, excludedMoots(lists, secret, app), env.BUCKET);
   else await dropStale(db, s3, app, did, keptMoots(lists, secret, app), env.BUCKET);
-  await db.put({ pk, sk: MOOTS_SK, moots, expires_at: clock.now() + CACHE_SECONDS2 });
+  await db.put({ pk, sk: MOOTS_SK, moots, expires_at: clock.now() + CACHE_SECONDS3 });
   return moots.length;
 }
 async function resolveRef(db, pk, ref) {
@@ -20403,10 +20688,10 @@ async function fetchOwnPosts(bsky, did) {
   const seen = /* @__PURE__ */ new Set();
   let cursor;
   for (let i = 0; i < POST_PAGES && out.length < MAX_POSTS; i++) {
-    const r = await bsky.get("app.bsky.feed.getAuthorFeed", { actor: did, limit: PAGE, filter: "posts_no_replies", ...cursor ? { cursor } : {} });
-    if (!isObject3(r) || !Array.isArray(r.feed)) throw malformed("getAuthorFeed");
-    if (r.feed.some((item) => !isObject3(item) || !isObject3(item.post))) throw malformed("getAuthorFeed");
-    if (r.cursor != null && typeof r.cursor !== "string") throw malformed("getAuthorFeed");
+    const r = await bsky.get("app.bsky.feed.getAuthorFeed", { actor: did, limit: PAGE2, filter: "posts_no_replies", ...cursor ? { cursor } : {} });
+    if (!isObject4(r) || !Array.isArray(r.feed)) throw malformed2("getAuthorFeed");
+    if (r.feed.some((item) => !isObject4(item) || !isObject4(item.post))) throw malformed2("getAuthorFeed");
+    if (r.cursor != null && typeof r.cursor !== "string") throw malformed2("getAuthorFeed");
     const feed = r.feed;
     for (const item of feed) {
       const post = item.post;
@@ -20444,7 +20729,7 @@ async function playerPosts({ db, bsky, clock }, pk, did) {
   } catch {
     throw Object.assign(new Error("AppView failed"), { status: 502 });
   }
-  await db.put({ pk, sk: POSTS_SK, posts, expires_at: clock.now() + CACHE_SECONDS2 });
+  await db.put({ pk, sk: POSTS_SK, posts, expires_at: clock.now() + CACHE_SECONDS3 });
   return posts;
 }
 async function getPosts(req, deps) {
@@ -20501,58 +20786,8 @@ function registerBsky(platform) {
   platform.route("DELETE", "/_platform/v1/bsky/moots/hidden", unhideAll, { auth: true });
 }
 
-// src/log.mjs
-var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason"];
-var REASONS = /* @__PURE__ */ new Set([
-  "scope_refused",
-  // the authorization server refused the scope
-  "login_denied",
-  // the player, or the server, said no at Bluesky
-  "par_failed",
-  // the pushed authorization request failed
-  "token_failed",
-  // the code exchange failed
-  "resolve_failed",
-  // the handle, DID document or server metadata didn't resolve
-  "state_unknown",
-  // a callback with a missing, unknown or reused state
-  "state_mismatch",
-  // a callback without the pre-login cookie that started it
-  "callback_failed",
-  // any other refusal inside the OAuth client's callback
-  "key_failed",
-  // the app's signing key couldn't be read or made
-  "deadline",
-  // the callback ran past its deadline
-  "appview_failed",
-  // a public AppView read failed
-  "appview_malformed",
-  // an AppView answer wasn't the expected shape
-  "relationships_failed",
-  // a public getRelationships read (blocks) failed
-  "closeness_unavailable",
-  // the player's own records couldn't all be read; the moot list kept the follows order, or what was read
-  "store_failed",
-  // a table or bucket write failed
-  "revoke_failed",
-  // signing the token out failed (best effort)
-  "avatar_unavailable",
-  // a reference "avatar" job had no avatar the edit call takes (none, a GIF, or a failed read); it drew from the prompt alone
-  "refused",
-  // OpenAI refused a job's request on its content (a fixed error code); the job failed
-  "internal"
-]);
-function log(fields) {
-  const out = {};
-  for (const k of FIELDS) {
-    if (fields && Object.hasOwn(fields, k) && fields[k] !== void 0) out[k] = fields[k];
-  }
-  if (out.reason !== void 0 && !REASONS.has(out.reason)) out.reason = "internal";
-  console.log(JSON.stringify(out));
-}
-
 // src/media.mjs
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 var AVATAR_HOST = "cdn.bsky.app";
 var MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 var MAX_MEDIA_BYTES = 4 * 1024 * 1024;
@@ -20563,7 +20798,7 @@ var AVATAR_TIMEOUT_MS = 1e4;
 var MAX_HOPS = 3;
 var AVATAR_TYPES = /* @__PURE__ */ new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 var PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-var sha162 = (s) => createHash3("sha256").update(s).digest("hex").slice(0, 16);
+var sha162 = (s) => createHash4("sha256").update(s).digest("hex").slice(0, 16);
 var mediaDir = (app, did) => `media/${app}/${sha162(did)}/`;
 var mediaKey = (app, did, id) => `${mediaDir(app, did)}${id}.png`;
 var mediaSk = (id) => `media#${id}`;
@@ -20586,7 +20821,7 @@ function avatarCid(url, did) {
 }
 var sharedSk = ({ recipe, recipeHash, did, cid }) => `shared#${recipe}#${recipeHash}#${sha162(did)}#${cid}`;
 var sharedDir = (app) => `media/${app}/shared/`;
-var sharedMediaKey = (app, sk) => `${sharedDir(app)}${createHash3("sha256").update(sk).digest("hex").slice(0, 32)}.png`;
+var sharedMediaKey = (app, sk) => `${sharedDir(app)}${createHash4("sha256").update(sk).digest("hex").slice(0, 32)}.png`;
 function cdnUrl(raw, base) {
   let u;
   try {
@@ -20726,7 +20961,7 @@ var COUNT_CEILING = { image: CEILINGS.images_per_player_day, text: CEILINGS.text
 var PRICE_KEYS = ["text_in", "text_out", "image_in", "image_out"];
 var DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 var MONTH_RE = /^(\d{4})-(\d{2})$/;
-var isObject4 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isObject5 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isAmount = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 var NOISE = 1e-6;
 function toMicro(usd) {
@@ -20749,7 +20984,7 @@ function monthExpiry(month) {
   return Date.UTC(+m[1], +m[2], 1) / 1e3 + MONTH_TTL_DAYS * DAY_SECONDS;
 }
 var isPrice = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
-var checkPrices = (p) => isObject4(p) && PRICE_KEYS.every((k) => isPrice(p[k])) ? p : null;
+var checkPrices = (p) => isObject5(p) && PRICE_KEYS.every((k) => isPrice(p[k])) ? p : null;
 function loadPrices(env = process.env) {
   try {
     const p = JSON.parse(env.PRICES);
@@ -20776,9 +21011,9 @@ function reserveUsd(kind, { promptChars, maxTokens, quality = "medium", inputIma
 }
 var cfgCap = (caps, key, absent) => caps[key] === void 0 ? absent : isAmount(caps[key]) ? caps[key] : 0;
 function effectiveCaps(appCfg, manifestCaps) {
-  if (!isObject4(appCfg)) return null;
-  const c = isObject4(appCfg.caps) ? appCfg.caps : {};
-  const m = isObject4(manifestCaps) ? manifestCaps : {};
+  if (!isObject5(appCfg)) return null;
+  const c = isObject5(appCfg.caps) ? appCfg.caps : {};
+  const m = isObject5(manifestCaps) ? manifestCaps : {};
   const man = (key) => m[key] === void 0 ? Infinity : isAmount(m[key]) ? m[key] : 0;
   return {
     month_usd: Math.min(CEILINGS.month_usd, cfgCap(c, "month_usd", CEILINGS.month_usd)),
@@ -20787,7 +21022,7 @@ function effectiveCaps(appCfg, manifestCaps) {
   };
 }
 function capsFor(config, name, manifestCaps) {
-  if (!isObject4(config)) return null;
+  if (!isObject5(config)) return null;
   try {
     return effectiveCaps(appSettings(config, name), manifestCaps);
   } catch {
@@ -20795,7 +21030,7 @@ function capsFor(config, name, manifestCaps) {
   }
 }
 function checkCaps(caps) {
-  if (!isObject4(caps) || !["month_usd", "app_month_usd", "player_day_usd"].every((k) => isAmount(caps[k]))) return null;
+  if (!isObject5(caps) || !["month_usd", "app_month_usd", "player_day_usd"].every((k) => isAmount(caps[k]))) return null;
   return {
     all: capMicro(Math.min(caps.month_usd, CEILINGS.month_usd)),
     app: capMicro(Math.min(caps.app_month_usd, CEILINGS.app_month_usd)),
@@ -20846,7 +21081,7 @@ async function reserve(db, { app, did, kind, usd, caps, day: day2, month } = {})
 }
 async function settle(db, reservation, actualUsd) {
   const r = reservation;
-  if (!isObject4(r) || !isObject4(r.keys) || !Number.isSafeInteger(r.reserved_micro)) return { ok: false, error: "not a reservation" };
+  if (!isObject5(r) || !isObject5(r.keys) || !Number.isSafeInteger(r.reserved_micro)) return { ok: false, error: "not a reservation" };
   if (r.settled) return { ok: false, error: "already settled" };
   r.settled = true;
   if (!isAmount(actualUsd)) return { ok: true, charged_micro: r.reserved_micro, tripped: false };
@@ -21040,8 +21275,8 @@ var THEMES_SCHEMA = {
   required: ["themes"],
   properties: { themes: { type: "array", items: { type: "string" }, maxItems: 8 } }
 };
-var isObject5 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-var sha163 = (s) => createHash4("sha256").update(s).digest("hex").slice(0, 16);
+var isObject6 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var sha163 = (s) => createHash5("sha256").update(s).digest("hex").slice(0, 16);
 var hasSlot = (template, slot) => [...template.matchAll(SLOT_RE)].some((m) => m[1] === slot);
 var needsMotifs = (recipe) => recipe.input === "moot" && hasSlot(recipe.template, "moot.motifs");
 var needsThemes = (recipe) => recipe.input === "player.posts" && hasSlot(recipe.template, "posts.themes");
@@ -21076,7 +21311,7 @@ ${SAFETY_RULES}`;
 function checkParams(recipe, raw) {
   const choices = recipe.choices ?? {};
   const given = raw === void 0 ? {} : raw;
-  if (!isObject5(given)) return null;
+  if (!isObject6(given)) return null;
   if (Object.keys(given).some((k) => !Object.hasOwn(choices, k))) return null;
   const out = [];
   for (const [p, options] of Object.entries(choices)) {
@@ -21187,7 +21422,7 @@ async function runRecipe(req, deps) {
   } catch {
     return failure(400, "bad request");
   }
-  if (!isObject5(ask) || Object.keys(ask).some((k) => !RUN_KEYS.has(k))) return failure(400, "bad request");
+  if (!isObject6(ask) || Object.keys(ask).some((k) => !RUN_KEYS.has(k))) return failure(400, "bad request");
   const recipes = req.manifest.recipes ?? {};
   const name = ask.recipe;
   if (typeof name !== "string" || !Object.hasOwn(recipes, name)) return failure(400, "unknown recipe");
@@ -21313,12 +21548,12 @@ function parseJson(text3) {
 }
 var words = (v, max, n) => Array.isArray(v) ? v.map((x) => clean(x, max)).filter((x) => x !== "").slice(0, n) : [];
 function keepMotifs(answer) {
-  if (!isObject5(answer)) return null;
+  if (!isObject6(answer)) return null;
   const palette = words(answer.palette, 40, 6);
   if (!KEEP_ALL.has(answer.subject)) return { palette, shapes: [], objects: [], texture: "" };
   return { palette, shapes: words(answer.shapes, 40, 6), objects: words(answer.objects, 40, 6), texture: clean(answer.texture, 60) };
 }
-var validMotifs = (m) => isObject5(m) && ["palette", "shapes", "objects"].every((k) => Array.isArray(m[k]) && m[k].every((x) => typeof x === "string")) && typeof m.texture === "string";
+var validMotifs = (m) => isObject6(m) && ["palette", "shapes", "objects"].every((k) => Array.isArray(m[k]) && m[k].every((x) => typeof x === "string")) && typeof m.texture === "string";
 async function motifsFor(deps, { pk, moot, vision, key, prices, cost, readAvatar }) {
   const { db, env } = deps;
   const sk = motifSk(moot.did);
@@ -21365,7 +21600,7 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
     text: { format: { type: "json_schema", name: "themes", strict: true, schema: THEMES_SCHEMA } }
   }, key, cost, textPrice(prices));
   const answer = parseJson(outputText(res));
-  if (!isObject5(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
+  if (!isObject6(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
   return answer.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
 }
 function avatarOnce(deps, moot) {
@@ -21397,7 +21632,7 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
   const manifest = await loadManifest(s3, app, clock, env.BUCKET);
   const recipe = manifest?.recipes?.[job.recipe];
   if (!uses2(manifest, "ai") || !recipe || recipe.template_hash !== job.template_hash) throw new Error("recipe changed");
-  const values = { params: isObject5(job.params) ? job.params : {} };
+  const values = { params: isObject6(job.params) ? job.params : {} };
   let readAvatar = null;
   if (recipe.input === "moot") {
     const moot = await resolveRef(deps.db, pk, job.ref);
@@ -21486,7 +21721,7 @@ async function aiWorker(event, deps) {
     if (typeof event.shared === "string" && SHARED_SK_RE.test(event.shared)) await releaseShared(db, app, event.shared, id);
     return;
   }
-  if (job.status !== "queued" || !isObject5(job.reservation)) return;
+  if (job.status !== "queued" || !isObject6(job.reservation)) return;
   if (!await claim(db, pk, id, "running", job.expires_at)) return;
   const wrote = { sks: /* @__PURE__ */ new Set(), keys: /* @__PURE__ */ new Set() };
   const tracked = {
@@ -21592,7 +21827,7 @@ function registerAi(platform) {
 }
 
 // src/auth.mjs
-import { createHash as createHash7, randomBytes as randomBytes4, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { createHash as createHash8, randomBytes as randomBytes4, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 
 // node_modules/@atproto-labs/fetch-node/dist/unicast.js
 var import_ipaddr2 = __toESM(require_ipaddr(), 1);
@@ -29830,8 +30065,8 @@ var Keyset = (() => {
 import { Buffer as Buffer2 } from "node:buffer";
 
 // node_modules/jose/dist/node/esm/runtime/digest.js
-import { createHash as createHash5 } from "node:crypto";
-var digest = (algorithm, data) => createHash5(algorithm).update(data).digest();
+import { createHash as createHash6 } from "node:crypto";
+var digest = (algorithm, data) => createHash6(algorithm).update(data).digest();
 var digest_default = digest;
 
 // node_modules/jose/dist/node/esm/lib/buffer_utils.js
@@ -30153,7 +30388,7 @@ var is_disjoint_default = isDisjoint;
 function isObjectLike(value) {
   return typeof value === "object" && value !== null;
 }
-function isObject6(input) {
+function isObject7(input) {
   if (!isObjectLike(input) || Object.prototype.toString.call(input) !== "[object Object]") {
     return false;
   }
@@ -30172,7 +30407,7 @@ import { KeyObject } from "node:crypto";
 
 // node_modules/jose/dist/node/esm/lib/is_jwk.js
 function isJWK(key) {
-  return isObject6(key) && typeof key.kty === "string";
+  return isObject7(key) && typeof key.kty === "string";
 }
 function isPrivateJWK(key) {
   return key.kty !== "oct" && typeof key.d === "string";
@@ -30277,7 +30512,7 @@ async function importPKCS8(pkcs8, alg, options) {
   return fromPKCS8(pkcs8, alg, options);
 }
 async function importJWK(jwk, alg) {
-  if (!isObject6(jwk)) {
+  if (!isObject7(jwk)) {
     throw new TypeError("JWK must be an object");
   }
   alg ||= jwk.alg;
@@ -30659,7 +30894,7 @@ var verify_default = verify2;
 
 // node_modules/jose/dist/node/esm/jws/flattened/verify.js
 async function flattenedVerify(jws, key, options) {
-  if (!isObject6(jws)) {
+  if (!isObject7(jws)) {
     throw new JWSInvalid("Flattened JWS must be an object");
   }
   if (jws.protected === void 0 && jws.header === void 0) {
@@ -30674,7 +30909,7 @@ async function flattenedVerify(jws, key, options) {
   if (typeof jws.signature !== "string") {
     throw new JWSInvalid("JWS Signature missing or incorrect type");
   }
-  if (jws.header !== void 0 && !isObject6(jws.header)) {
+  if (jws.header !== void 0 && !isObject7(jws.header)) {
     throw new JWSInvalid("JWS Unprotected Header incorrect type");
   }
   let parsedProt = {};
@@ -30860,7 +31095,7 @@ var jwt_claims_set_default = (protectedHeader, encodedPayload, options = {}) => 
     payload = JSON.parse(decoder2.decode(encodedPayload));
   } catch {
   }
-  if (!isObject6(payload)) {
+  if (!isObject7(payload)) {
     throw new JWTInvalid("JWT Claims Set must be a top-level JSON object");
   }
   const { typ } = options;
@@ -31060,7 +31295,7 @@ function validateInput(label, input) {
 var ProduceJWT = class {
   _payload;
   constructor(payload = {}) {
-    if (!isObject6(payload)) {
+    if (!isObject7(payload)) {
       throw new TypeError("JWT Claims Set MUST be an object");
     }
     this._payload = payload;
@@ -31142,7 +31377,7 @@ var check = (value, description) => {
   }
 };
 async function calculateJwkThumbprint(jwk, digestAlgorithm) {
-  if (!isObject6(jwk)) {
+  if (!isObject7(jwk)) {
     throw new TypeError("JWK must be an object");
   }
   digestAlgorithm ??= "sha256";
@@ -34350,7 +34585,7 @@ var OAuthClient = class {
 };
 
 // node_modules/@atproto/oauth-client-node/dist/node-oauth-client.js
-import { createHash as createHash6, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash7, randomBytes as randomBytes2 } from "node:crypto";
 
 // node_modules/@atproto/oauth-client-node/dist/node-dpop-store.js
 function toDpopKeyStore(store2) {
@@ -34383,7 +34618,7 @@ var NodeOAuthClient = class extends OAuthClient {
     requestLock,
     createKey: (algs) => JoseKey.generate(algs),
     getRandomValues: randomBytes2,
-    digest: (bytes, algorithm) => createHash6(algorithm.name).update(bytes).digest()
+    digest: (bytes, algorithm) => createHash7(algorithm.name).update(bytes).digest()
   }, ...options }) {
     if (!runtimeImplementation.requestLock) {
       console.warn("No lock mechanism provided. Credentials might get revoked.");
@@ -34405,7 +34640,7 @@ var PLC = "https://plc.directory/";
 var COLLECTIONS = /* @__PURE__ */ new Set(["app.bsky.feed.like", "app.bsky.feed.repost", "app.bsky.feed.post"]);
 var CLOSENESS_PAGES = 10;
 var CLOSENESS_BUDGET_MS = 15e3;
-var PAGE2 = 100;
+var PAGE3 = 100;
 var WINDOW_DAYS = 180;
 var FUTURE_SKEW_SECONDS = 600;
 var REQUEST_TIMEOUT_MS = 5e3;
@@ -34415,11 +34650,11 @@ var LIST_RECORDS = "/xrpc/com.atproto.repo.listRecords";
 var DID_DOC = "/.well-known/did.json";
 var PLC_RE = /^did:plc:[a-z2-7]{24}$/;
 var WEB_RE = /^did:web:([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
-var DID_RE2 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
+var DID_RE3 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
 var DATE_RE = /^\d{4}-\d{2}-\d{2}T/;
 var LIST_PARAMS = /* @__PURE__ */ new Set(["repo", "collection", "limit", "cursor"]);
 var LIMIT_RE = /^(100|[1-9][0-9]?)$/;
-var isObject7 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isObject8 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 function allowedUrl(url) {
   if (!(url instanceof URL) || url.protocol !== "https:" || url.username || url.password || url.hash) return false;
   if (url.origin === new URL(PLC).origin) return PLC_RE.test(url.pathname.slice(1)) && url.search === "";
@@ -34428,7 +34663,7 @@ function allowedUrl(url) {
     const q = url.searchParams;
     const keys = [...q.keys()];
     if (keys.some((k) => !LIST_PARAMS.has(k)) || keys.length !== new Set(keys).size) return false;
-    return COLLECTIONS.has(q.get("collection")) && DID_RE2.test(q.get("repo") ?? "") && LIMIT_RE.test(q.get("limit") ?? "");
+    return COLLECTIONS.has(q.get("collection")) && DID_RE3.test(q.get("repo") ?? "") && LIMIT_RE.test(q.get("limit") ?? "");
   }
   return false;
 }
@@ -34471,8 +34706,8 @@ function didDocumentUrl(did) {
   return null;
 }
 function pdsEndpoint(doc, did) {
-  if (!isObject7(doc) || doc.id !== did || !Array.isArray(doc.service)) return null;
-  const s = doc.service.find((x) => isObject7(x) && (x.id === "#atproto_pds" || x.id === `${did}#atproto_pds`) && x.type === "AtprotoPersonalDataServer");
+  if (!isObject8(doc) || doc.id !== did || !Array.isArray(doc.service)) return null;
+  const s = doc.service.find((x) => isObject8(x) && (x.id === "#atproto_pds" || x.id === `${did}#atproto_pds`) && x.type === "AtprotoPersonalDataServer");
   if (typeof s?.serviceEndpoint !== "string") return null;
   let url;
   try {
@@ -34488,7 +34723,7 @@ function uriDid(uri) {
   const rest = uri.slice(5);
   const end = rest.indexOf("/");
   const authority = end === -1 ? rest : rest.slice(0, end);
-  return DID_RE2.test(authority) ? authority : null;
+  return DID_RE3.test(authority) ? authority : null;
 }
 function recency(createdAt, now2) {
   if (typeof createdAt !== "string" || !DATE_RE.test(createdAt)) return 0;
@@ -34506,22 +34741,22 @@ function weights(collection, v) {
   if (collection === "app.bsky.feed.like") out.push([uriDid(v.subject?.uri), 1]);
   else if (collection === "app.bsky.feed.repost") out.push([uriDid(v.subject?.uri), 2]);
   else if (collection === "app.bsky.feed.post") {
-    if (isObject7(v.reply)) {
+    if (isObject8(v.reply)) {
       const parent = uriDid(v.reply.parent?.uri);
       const root = uriDid(v.reply.root?.uri);
       out.push([parent, 3]);
       if (root !== parent) out.push([root, 1]);
     }
-    if (isObject7(v.embed)) {
+    if (isObject8(v.embed)) {
       if (v.embed.$type === "app.bsky.embed.record") out.push([uriDid(v.embed.record?.uri), 2]);
       else if (v.embed.$type === "app.bsky.embed.recordWithMedia") out.push([uriDid(v.embed.record?.record?.uri), 2]);
     }
     if (Array.isArray(v.facets)) {
       const mentioned = /* @__PURE__ */ new Set();
       for (const f of v.facets) {
-        if (!isObject7(f) || !Array.isArray(f.features)) continue;
+        if (!isObject8(f) || !Array.isArray(f.features)) continue;
         for (const x of f.features) {
-          if (isObject7(x) && x.$type === "app.bsky.richtext.facet#mention" && typeof x.did === "string" && DID_RE2.test(x.did)) mentioned.add(x.did);
+          if (isObject8(x) && x.$type === "app.bsky.richtext.facet#mention" && typeof x.did === "string" && DID_RE3.test(x.did)) mentioned.add(x.did);
         }
       }
       for (const d of mentioned) out.push([d, 3]);
@@ -34536,7 +34771,7 @@ async function readCollection(repos, pds, did, collection, now2, add, signal) {
     const url = new URL(LIST_RECORDS, pds);
     url.searchParams.set("repo", did);
     url.searchParams.set("collection", collection);
-    url.searchParams.set("limit", String(PAGE2));
+    url.searchParams.set("limit", String(PAGE3));
     if (cursor) url.searchParams.set("cursor", cursor);
     let r;
     try {
@@ -34544,11 +34779,11 @@ async function readCollection(repos, pds, did, collection, now2, add, signal) {
     } catch {
       return false;
     }
-    if (!isObject7(r) || !Array.isArray(r.records) || r.cursor != null && typeof r.cursor !== "string") return false;
+    if (!isObject8(r) || !Array.isArray(r.records) || r.cursor != null && typeof r.cursor !== "string") return false;
     let inWindow = false;
     for (const rec of r.records) {
-      const v = isObject7(rec) ? rec.value : null;
-      if (!isObject7(v)) continue;
+      const v = isObject8(rec) ? rec.value : null;
+      if (!isObject8(v)) continue;
       const w = recency(v.createdAt, now2);
       if (w === 0) continue;
       inWindow = true;
@@ -34579,8 +34814,8 @@ async function closenessScores(repos, did, candidates, { now: now2, signal, scor
 function closestFirst({ ids, profiles }, scores) {
   const byDid = /* @__PURE__ */ new Map();
   for (const p of Array.isArray(profiles) ? profiles : []) if (p && typeof p.did === "string" && !byDid.has(p.did)) byDid.set(p.did, p);
-  const sorted = ids.map((d, i) => [d, i]).sort((a, b) => (scores.get(b[0]) ?? 0) - (scores.get(a[0]) ?? 0) || a[1] - b[1]).map(([d]) => d);
-  return { ids: sorted, profiles: sorted.map((d) => byDid.get(d)).filter(Boolean) };
+  const sorted2 = ids.map((d, i) => [d, i]).sort((a, b) => (scores.get(b[0]) ?? 0) - (scores.get(a[0]) ?? 0) || a[1] - b[1]).map(([d]) => d);
+  return { ids: sorted2, profiles: sorted2.map((d) => byDid.get(d)).filter(Boolean) };
 }
 async function closeness(repos, did, found, { now: now2, signal, budgetMs = CLOSENESS_BUDGET_MS }) {
   const budget = new AbortController();
@@ -34853,11 +35088,22 @@ var CLOSENESS_RESERVE_MS = 1e4;
 var MAX_ANSWER_BYTES4 = 4 * 1024 * 1024;
 var HANDLE_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 var BAD_TLDS = /* @__PURE__ */ new Set(["alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion"]);
-var DID_RE3 = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
-var isDid2 = (v) => typeof v === "string" && DID_RE3.test(v);
+var DID_RE4 = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
+var isDid3 = (v) => typeof v === "string" && DID_RE4.test(v);
 var usesAuth = (req) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes("auth");
 var uses4 = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
 var notFound = () => failure(404, "not found");
+var NOT_INVITED_MESSAGE = "This game is shared with people in the Simcluster community and a few friends of its maker, and your account isn't on the list yet. If you'd like to play, ask whoever shared the link with you, or write to the maker on Bluesky and ask to be added. Nothing about you was kept, and nobody was told you tried.";
+var escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+function notInvited(req) {
+  const accept = String(req.headers?.accept ?? "");
+  if (/\btext\/html\b/i.test(accept)) {
+    const title = escapeHtml(text2(req.manifest?.title, 80) || "This game");
+    const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font:18px/1.5 system-ui,sans-serif;max-width:32rem;margin:12vh auto;padding:0 1.25rem;color:#222;background:#fafaf7}h1{font-size:1.4rem}a{color:#245}</style></head><body><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></body></html>`;
+    return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };
+  }
+  return { status: 403, body: { error: "not invited", message: NOT_INVITED_MESSAGE } };
+}
 var unavailable2 = () => failure(503, "platform unavailable");
 var text2 = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
 function normalizeHandle2(raw) {
@@ -34887,7 +35133,7 @@ function clientMetadata(app, domain, title) {
 }
 var sessionCookie = (value, maxAge) => `${SESSION_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
 var loginCookie = (value, maxAge) => `${LOGIN_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
-var nonceHash = (nonce) => createHash7("sha256").update(nonce).digest("base64url");
+var nonceHash = (nonce) => createHash8("sha256").update(nonce).digest("base64url");
 var because = (res, reason) => ({ ...res, reason: REASONS.has(reason) ? reason : "internal" });
 function tagged(err, reason) {
   if (err && typeof err === "object" && REASONS.has(err.reason)) return err;
@@ -34958,8 +35204,8 @@ async function loginRoute(req, deps) {
   } catch {
     return because(failure(400, "couldn't find that handle"), "resolve_failed");
   }
-  if (!isDid2(did)) return failure(400, "couldn't find that handle");
-  if (!req.settings.allowlist.has(did)) return failure(403, "not invited");
+  if (!isDid3(did)) return failure(400, "couldn't find that handle");
+  if (!req.settings.allowlist.has(did)) return notInvited(req);
   let key;
   try {
     key = await getOrCreateKey(deps.ssm, keyName(deps.env, req.app));
@@ -34976,11 +35222,11 @@ async function loginRoute(req, deps) {
   if (!url.startsWith("https://")) return because(failure(502, "bluesky unavailable"), "par_failed");
   return { status: 302, headers: { location: url }, cookies: [loginCookie(nonce, LOGIN_COOKIE_SECONDS)] };
 }
-var isObject8 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isObject9 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 function appState(state) {
   try {
     const s = JSON.parse(state);
-    return isObject8(s) ? s : null;
+    return isObject9(s) ? s : null;
   } catch {
     return null;
   }
@@ -35039,7 +35285,7 @@ async function callbackSteps(req, deps, signal, deadlineAt) {
   const { did, session } = signedIn;
   try {
     if (!sameBrowser(req.cookies?.[LOGIN_COOKIE], signedIn.state)) return because(failure(400, "login failed"), "state_mismatch");
-    if (!isDid2(did) || !req.settings.allowlist.has(did)) return failure(403, "not invited");
+    if (!isDid3(did) || !req.settings.allowlist.has(did)) return notInvited(req);
     const cookie = randomBytes4(32).toString("base64url");
     try {
       signal.throwIfAborted();
@@ -35224,7 +35470,7 @@ var SESSION_COOKIE = "__Host-akmon_session";
 var LOGIN_PATH = "/_platform/v1/auth/login";
 var SECRET_CACHE_SECONDS = 60;
 var SAFE_METHODS = /* @__PURE__ */ new Set(["GET", "HEAD"]);
-var sha256 = (s) => createHash8("sha256").update(s).digest();
+var sha256 = (s) => createHash9("sha256").update(s).digest();
 var playerPk = (app, did) => `app#${app}/player#${did}`;
 var sharedPk = (app) => `app#${app}/shared`;
 var sessionPk = (cookie) => `session#${sha256(cookie).toString("hex")}`;
@@ -35305,8 +35551,16 @@ function createPlatform(deps) {
     }
     if (!manifest) return failure(404, "not found");
     entry.app = app;
-    const settings = appSettings(config, app);
+    let settings = appSettings(config, app);
     if (!settings.enabled) return failure(410, "closed");
+    if (settings.audience) {
+      try {
+        settings = withAudience(settings, settings.audience, await loadAudience(db, clock, app));
+      } catch {
+        entry.reason = "store_failed";
+        return failure(503, "platform unavailable");
+      }
+    }
     const found = findRoute(req.method, req.path);
     const route2 = found?.route;
     if (!SAFE_METHODS.has(req.method) || route2?.mutating) {
@@ -35384,6 +35638,10 @@ function createPlatform(deps) {
       });
       return res;
     },
+    // The scheduled refresh of the audiences, and an attended one ({ app, accept }): audience.mjs.
+    async audiences(opts) {
+      return refreshAudiences(deps, opts);
+    },
     // Events the platform sends itself (AI jobs, Task 9). An unknown worker is logged and dropped;
     // a failed one is logged and not retried.
     async work(event) {
@@ -35455,7 +35713,7 @@ function checkOps(ops) {
 }
 function dynamoDb({ client, table, clock }) {
   const now2 = () => clock.now();
-  async function get(pk, sk) {
+  async function get2(pk, sk) {
     checkKey(pk, sk);
     const r = await client.send(new GetCommand({ TableName: table, Key: { pk, sk }, ConsistentRead: true }));
     return r.Item && isLive(r.Item, now2()) ? r.Item : null;
@@ -35604,7 +35862,7 @@ function dynamoDb({ client, table, clock }) {
     } while (start);
     return out;
   }
-  return { get, put, query, delete: del, deletePartition, addWithCaps, scan };
+  return { get: get2, put, query, delete: del, deletePartition, addWithCaps, scan };
 }
 
 // src/handler.mjs
@@ -35689,7 +35947,11 @@ function createHandler(makePlatform) {
   return async function handler2(event) {
     platform ??= makePlatform();
     if (event?.requestContext?.http) return toUrlResult(await platform.handle(fromUrlEvent(event)));
-    if (typeof event?.worker === "string") await platform.work(event);
+    if (typeof event?.worker === "string") return void await platform.work(event);
+    if (event && typeof event.audience_refresh === "object" && event.audience_refresh !== null && !Array.isArray(event.audience_refresh)) {
+      const { app, accept } = event.audience_refresh;
+      return platform.audiences({ ...typeof app === "string" ? { app } : {}, accept: accept === true });
+    }
   };
 }
 var handler = createHandler(() => createPlatform(awsDeps(process.env)));
