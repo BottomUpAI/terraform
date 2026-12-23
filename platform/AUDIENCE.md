@@ -28,11 +28,61 @@ Mutuals are computed the same way (his follows that follow back), so they cost t
   "block_lists":   ["at://<owner_did>/app.bsky.graph.list/<rkey>"],
   "owner_did":     "did:plc:...",
   "deny_dids":     [],
-  "max_add":       25
+  "max_add":       25,
+  "audience_files": ["audience/<name>.json"]
 }
 ```
 
-At most 12 sources (lists, packs and mutuals together), 12 block lists, 50 `deny_dids`, `max_add` 0 to 500 (default 25). Every `block_lists` entry must be a list owned by `owner_did`, so a block list always comes from an account he controls. The same rules are checked by `apps_config`'s validation in `apps.tf` (so a typo fails the plan) and by `parseAudience` in `src/audience.mjs` (a config whose audience doesn't parse is refused whole, 503, so a mistyped block list is never read as "no block list"). The list URIs hold other people's DIDs, so the config stays in the Actions secret, never in the repo. The SSM parameter holding it is limited to 4 KB (`apps.tf` stops a plan over 4,000 bytes); the people are in the table, so only the few dozen bytes per source count.
+`audience_files` is optional and **off by default**: with none, nothing below changes and the Lambda makes no read of the apps bucket for audiences (see "The Simcluster's audience file").
+
+At most 12 sources (lists, packs, mutuals and files together), 12 block lists, 50 `deny_dids`, `max_add` 0 to 500 (default 25). Every `block_lists` entry must be a list owned by `owner_did`, so a block list always comes from an account he controls. The same rules are checked by `apps_config`'s validation in `apps.tf` (so a typo fails the plan) and by `parseAudience` in `src/audience.mjs` (a config whose audience doesn't parse is refused whole, 503, so a mistyped block list is never read as "no block list"). The list URIs hold other people's DIDs, so the config stays in the Actions secret, never in the repo. The SSM parameter holding it is limited to 4 KB (`apps.tf` stops a plan over 4,000 bytes); the people are in the table, so only the few dozen bytes per source count.
+
+## The Simcluster's audience file (`audience_files`, off by default)
+
+The small-council Simcluster membership service writes one JSON file per app into the apps bucket, `audience/<name>.json` (the format is `infra/simcluster/FORMAT.md` in the small-council repo). `audience_files: ["audience/<name>.json"]` makes the hourly refresh read it as **one more source**, the same kind of list as a pack but read from the bucket, so a Bluesky outage or an AppView that hides accounts does not touch it. Each key must be exactly `audience/<name>.json` (lowercase letters, digits and inner hyphens; no other prefix, no deeper path), distinct, in a list (not a map or a string), and counts toward the 12 sources. The Terraform validation and `parseAudience` agree on all of that. The file's own `app` must equal the app being refreshed, whatever its key.
+
+**Reading.** A plain GET once an hour (no conditional request: an unchanged file is read and found the same, which is not an error and changes nothing; the file is at most 2 MiB). The read has a byte limit (a `Content-Length` over 2 MiB is refused unread, and the stream is cut at the limit too) and a 20 s timeout. The file is parsed by `src/audience-file.mjs`, a port of the reference reader: UTF-8 with no BOM, strict JSON with no duplicate keys or NaN, integer `v` (1) and `count`, exact `YYYY-MM-DDTHH:MM:SSZ` timestamps, sorted unique DIDs (at most 50,000), `count` and `sha256` checked when present, valid `deny` entries, unknown fields ignored.
+
+**What each failure does.** Every row is "a source that can't be read completely": status `failed`, reason `audience_failed`, the last good list stays untouched, the `apps-audience-failed` alarm counts it (after three in a row), and the status item's `file_outcomes` names the code, in the order of the keys.
+
+| `file_outcomes` | What happened |
+|---|---|
+| `missing` | no such object, or the role may not read it (without `ListBucket` S3 answers 403 for a missing key; 403 and 404 are treated alike and say nothing more) |
+| `read` | any other S3 error, a stream that broke, or no answer in 20 s |
+| `too_big` | over 2 MiB, or a `deny` over 5,000 |
+| `malformed` | anything the strict parse refuses (wrong `v`, wrong `app`, bad hash or count, unsorted, bad DID, not UTF-8, a `generated_at` more than an hour ahead...) |
+| `stale` | past its `expires_at`, or `generated_at` more than 4 days ago (the writer is daily and expires at 7 days: two missed runs show here first) |
+| `rollback` | `generated_at` older than the last file that was accepted (stored as `file_gen`): an older file put back never replaces a newer list |
+| `ok` | read and valid |
+
+A file that is valid but moved a lot gets the guards every source has, with the same status, alarm (`apps-audience-held`) and logging and the same attended `accept` with `expect_count`: a file that shrinks below 70% of its last count (or to nothing), or that adds more than `max_add` people, is **held**; the last good list stays and `accept` must carry the count shown. An empty file is held when there was a list. Adding or removing a file in the config is a change of sources, as for any source: additions are counted against the people already listed and the shrink check is skipped for that refresh.
+
+**Deny.** A file's `deny` joins the denied people for the app, stored on its own (item `filedenied`), applied at sign-in beating `allowlist_dids` and the file's own `dids`, and, as for block lists, **it only grows by itself**: a person dropped from `deny` stays denied until a person runs the refresh with `accept_unblock` (the refresh is `held`, `audience_shrunk`, with `file_denied_would_free` as a count). So the Simcluster owner clearing an always-out person needs that attended step. A file that parsed but is `stale` or a `rollback` still adds its `deny` (more people denied is the safe side) and admits no one; a malformed file changes nothing. Removing the file from the config stops its denying at once (the stored item is left). Unlike the block lists a file never shuts the audience: while no file has been read, the other sources' people are still let in.
+
+Nothing in the status, the logs or `scripts/audience.mjs` carries a DID, a handle, a key or a bucket name: only counts and the codes above.
+
+### Turning it on (attended, Nathan only; nothing here has been applied)
+
+IAM: the Lambda role gets `s3:GetObject` on `<apps bucket>/audience/*` and nothing else (no `ListBucket`), only while some app's audience names `audience_files` (the `apps_audience_files` local in `apps.tf`). With none the role is unchanged. The writer's own role (`s3:PutObject` on `audience/*`) belongs to the Simcluster service, not here.
+
+**A union, not a side by side.** One app cannot compare two audiences at once: the stored list is one union of all its sources. So the first step adds the file *alongside* the packs and mutuals. What the union does: the app admits everybody the old sources admit plus everybody in the file, minus the file's `deny`. What it does **not** guarantee: it does not show who the file would admit alone, and it does not drop anyone the packs still list (a person who opted out or blocks the owner, whom the file leaves out, stays in through the packs until the packs are removed; but a `deny` from the file removes them at once). It also counts every person the file adds as "added" when the sources change, so the first union may be held by `max_add`. Preview the file by itself first, with no AWS in the script (see 2).
+
+1. **Merge and apply the Terraform change** (the validation accepts the key; the Lambda code has the source; nothing changes for any app until a config names a file). The first plan with no `audience_files` shows no IAM change.
+2. **Check the file, counts only.** Download the file yourself and look at it with the same strict check the Lambda makes:
+
+   ```sh
+   mkdir -p "$files" && aws s3 cp "s3://<apps bucket>/audience/<app>.json" "$files/<app>.json"
+   node platform/scripts/audience.mjs "$cfg" <app> --files-dir "$files"
+   ```
+
+   It prints `file <count> (ok)` (or `stale`, `malformed`, `missing`, `too_big`; without `--files-dir`: `not_checked`) and the union and admitted counts, no DID. Exit 1 means the refresh would refuse that file. Compare the count with the Simcluster report.
+3. **Add the file next to the old sources** in the working copy of the config (`ATTENDED.md` section 1): `"audience_files": ["audience/<app>.json"]` inside the app's `audience`, leaving `lists`, `starter_packs`, `mutuals_of`, `block_lists`, `owner_did` and `deny_dids` as they are. Set the secret and apply as steps 2 and 4 above (the plan adds the `AudienceFiles` statement to the role policy and nothing else).
+4. **Refresh by hand and look at the counts** (step 5 above, no `accept`). Expect `held` with `audience_growth` if the file adds more than `max_add` people: read `count`, `added`, `per_source` (the file is the first entry: keys sort before `list`) and `per_added`, and `file_outcomes` (`["ok"]`). `file_denied` is the number of people the file denies. If `file_outcomes` is anything but `ok`, nothing was stored: see the table.
+5. **Accept** (step 6 above) with the `count` you saw as `expect_count`. The audience is now the union.
+6. **Only later, remove the packs and mutuals** (and keep `block_lists`, `owner_did` and `deny_dids`: they are the owner's own lists and still win). That is a change of sources: the list is counted against the people already stored, additions are held at `max_add` as in step 4, and the people only the packs had leave on the accept. Do it once the file's counts have matched what you expect for a few days and `file_outcomes` has stayed `ok`. To use *only* the file, the config's audience becomes `{ "audience_files": [...], "block_lists": ..., "owner_did": ..., "deny_dids": ... }`.
+7. **Watch**: `file_outcomes` `ok` each hour, `fail_streak` 0. A stale or missing file never empties the audience: the last good list stays, the `apps-audience-failed` alarm fires after three hours, and the writer, not the platform, is what to fix.
+
+**Undo.** Remove `audience_files` from the app's audience in the config and apply: the file is no longer read, its deny stops at once, the stored list stays until the next refresh replaces it (the sources changed, so additions are held, shrink is not; accept it or remove the whole `audience`). If a bad file was accepted, restore the old sources in the config and accept. The statement `AudienceFiles` leaves the role policy at the next apply once no app names a file. To delete what was stored: `filedenied` joins the items in the undo step 10(b) below.
 
 ## Who is let in
 
@@ -51,7 +101,7 @@ A held refresh changes nothing but the status item, logs `audience_held` (the Cl
 
 **Known limits, not fixed:** a pack someone else edits can still add up to `max_add` people an hour (twice that over all sources) without a hold, and can swap people in and out at that rate: the status item and the hourly counts are where that shows, and the block list is the fast lever. Adding just over the limit every hour keeps refreshes held, which freezes the list (removals don't apply) until a person accepts. And a `403` at sign-in tells anyone who can read a public pack that a member is on the block list or in `deny_dids`.
 
-Logs and the `status` item carry counts only (members, added, removed, per-source counts): no DID, no handle, no list address.
+Logs and the `status` item carry counts only (members, added, removed, per-source counts, and for audience files the outcome codes): no DID, no handle, no list address, no file name.
 
 ## What a player who isn't on the list sees
 
@@ -122,7 +172,7 @@ Needs: AWS CLI rights to invoke `apps-platform` and read the `apps-platform` tab
 10. **Undo.** (a) Remove `audience` from the app in the config; apply (steps 2 and 4). Only `allowlist_dids` count; sessions of people not on it end within 60 seconds. (b) Optional, delete what was stored:
 
    ```sh
-   for sk in members denied status; do
+   for sk in members denied filedenied status; do
      aws dynamodb delete-item --region us-east-1 --table-name apps-platform --key "{\"pk\":{\"S\":\"audience#<app>\"},\"sk\":{\"S\":\"$sk\"}}"
    done
    ```

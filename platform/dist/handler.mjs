@@ -19783,14 +19783,200 @@ import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 
 // src/app.mjs
-import { createHash as createHash9, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+import { createHash as createHash10, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
 
 // src/audience.mjs
+import { createHash as createHash2 } from "node:crypto";
+
+// src/audience-file.mjs
 import { createHash } from "node:crypto";
+var MAX_FILE_BYTES = 2 * 1024 * 1024;
+var MAX_BYTES = MAX_FILE_BYTES;
+var MAX_FILE_DIDS = 5e4;
+var MAX_DIDS = MAX_FILE_DIDS;
+var MAX_DEPTH = 32;
+var APP_RE = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
+var DID_RE = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]+)$/;
+var TS_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z$/;
+var SHA_RE = /^[0-9a-f]{64}$/;
+var INT_RE = /^-?(0|[1-9][0-9]*)$/;
+var NUM_RE = /-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/y;
+var Num = class {
+  constructor(raw) {
+    this.raw = raw;
+  }
+};
+function parseJson(text3) {
+  let i = 0;
+  const fail = () => {
+    throw new Error("bad json");
+  };
+  const ws = () => {
+    while (i < text3.length && " 	\n\r".includes(text3[i])) i++;
+  };
+  const str = () => {
+    i++;
+    let out = "";
+    for (; ; ) {
+      if (i >= text3.length) fail();
+      const c = text3[i++];
+      if (c === '"') return out;
+      if (c.charCodeAt(0) < 32) fail();
+      if (c !== "\\") {
+        out += c;
+        continue;
+      }
+      const e = text3[i++];
+      if (e === void 0) fail();
+      const simple = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "	" };
+      if (e in simple) out += simple[e];
+      else if (e === "u") {
+        const h = text3.slice(i, i + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(h)) fail();
+        out += String.fromCharCode(parseInt(h, 16));
+        i += 4;
+      } else fail();
+    }
+  };
+  const value = (depth) => {
+    ws();
+    const c = text3[i];
+    if (c === "{") {
+      if (depth + 1 > MAX_DEPTH) fail();
+      i++;
+      const m2 = /* @__PURE__ */ new Map();
+      ws();
+      if (text3[i] === "}") {
+        i++;
+        return m2;
+      }
+      for (; ; ) {
+        ws();
+        if (text3[i] !== '"') fail();
+        const k = str();
+        if (m2.has(k)) fail();
+        ws();
+        if (text3[i++] !== ":") fail();
+        m2.set(k, value(depth + 1));
+        ws();
+        const d = text3[i++];
+        if (d === "}") return m2;
+        if (d !== ",") fail();
+      }
+    }
+    if (c === "[") {
+      if (depth + 1 > MAX_DEPTH) fail();
+      i++;
+      const a = [];
+      ws();
+      if (text3[i] === "]") {
+        i++;
+        return a;
+      }
+      for (; ; ) {
+        a.push(value(depth + 1));
+        ws();
+        const d = text3[i++];
+        if (d === "]") return a;
+        if (d !== ",") fail();
+      }
+    }
+    if (c === '"') return str();
+    if (text3.startsWith("true", i)) {
+      i += 4;
+      return true;
+    }
+    if (text3.startsWith("false", i)) {
+      i += 5;
+      return false;
+    }
+    if (text3.startsWith("null", i)) {
+      i += 4;
+      return null;
+    }
+    NUM_RE.lastIndex = i;
+    const m = NUM_RE.exec(text3);
+    if (!m) fail();
+    i += m[0].length;
+    return new Num(m[0]);
+  };
+  const v = value(0);
+  ws();
+  if (i !== text3.length) fail();
+  return v;
+}
+function parseTs(s) {
+  if (typeof s !== "string") return null;
+  const m = TS_RE.exec(s);
+  if (!m) return null;
+  const [y, mo, d, h, mi, se] = m.slice(1).map(Number);
+  if (y < 1 || mo < 1 || mo > 12 || h > 23 || mi > 59 || se > 59) return null;
+  const dt = /* @__PURE__ */ new Date(0);
+  dt.setUTCFullYear(y, mo - 1, d);
+  dt.setUTCHours(h, mi, se, 0);
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+  return dt.getTime() / 1e3;
+}
+var isDid = (s) => typeof s === "string" && DID_RE.test(s);
+function parseAudienceFile(buffer, app, nowSeconds, opts = {}) {
+  try {
+    return parse(buffer, app, nowSeconds, !!opts.allowExpired);
+  } catch {
+    return null;
+  }
+}
+function parse(buffer, app, now2, allowExpired) {
+  if (typeof app !== "string" || !APP_RE.test(app)) return null;
+  if (!(buffer instanceof Uint8Array) || buffer.length > MAX_BYTES) return null;
+  const text3 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+  const obj = parseJson(text3);
+  if (!(obj instanceof Map)) return null;
+  const v = obj.get("v");
+  if (!(v instanceof Num) || v.raw !== "1") return null;
+  if (obj.get("app") !== app) return null;
+  const gen = parseTs(obj.get("generated_at"));
+  if (gen === null) return null;
+  let exp = null;
+  if (obj.has("expires_at")) {
+    exp = parseTs(obj.get("expires_at"));
+    if (exp === null) return null;
+  }
+  const dids = obj.get("dids");
+  if (!Array.isArray(dids) || dids.length > MAX_DIDS) return null;
+  for (let k = 0; k < dids.length; k++) {
+    if (!isDid(dids[k])) return null;
+    if (k > 0 && !(dids[k - 1] < dids[k])) return null;
+  }
+  if (obj.has("count")) {
+    const c = obj.get("count");
+    if (!(c instanceof Num) || !INT_RE.test(c.raw) || Number(c.raw) !== dids.length) return null;
+  }
+  if (obj.has("sha256")) {
+    const h = obj.get("sha256");
+    if (typeof h !== "string" || !SHA_RE.test(h)) return null;
+    if (h !== createHash("sha256").update(dids.join("\n"), "utf8").digest("hex")) return null;
+  }
+  const deny = obj.has("deny") ? obj.get("deny") : [];
+  if (!Array.isArray(deny) || deny.length > MAX_DIDS || !deny.every(isDid)) return null;
+  const expired = exp !== null && now2 > exp;
+  if (expired && !allowExpired) return null;
+  const source = obj.get("source");
+  const level = obj.get("level");
+  return {
+    app,
+    dids: new Set(dids),
+    deny: new Set(deny),
+    generatedAt: gen,
+    expiresAt: exp,
+    source: typeof source === "string" ? source : null,
+    level: typeof level === "string" ? level : null,
+    expired
+  };
+}
 
 // src/log.mjs
-var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "members", "added", "removed"];
+var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "members", "added", "removed", "files"];
 var REASONS = /* @__PURE__ */ new Set([
   "scope_refused",
   // the authorization server refused the scope
@@ -19850,6 +20036,10 @@ function log(fields) {
 // src/audience.mjs
 var MAX_MEMBERS = 5e3;
 var MAX_SOURCES = 12;
+var FILE_MAX_AGE_SECONDS = 4 * 86400;
+var FILE_SKEW_SECONDS = 3600;
+var MAX_FILE_DENIED = 5e3;
+var FILE_TIMEOUT_MS = 2e4;
 var MAX_DENY = 50;
 var MAX_ADD_DEFAULT = 25;
 var MAX_ADD_CEILING = 500;
@@ -19863,18 +20053,20 @@ var RETRIES = 2;
 var REFRESH_DEADLINE_MS = 15e4;
 var MAX_ITEM_BYTES = 3e5;
 var itemBytes = (dids) => dids.reduce((n, d) => n + d.length + 3, 0);
-var DID_RE = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
+var DID_RE2 = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
 var LIST_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(?:%3[aA][0-9]{1,5})?))\/app\.bsky\.graph\.list\/([A-Za-z0-9._~:-]{1,512})$/;
 var PACK_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(?:%3[aA][0-9]{1,5})?))\/app\.bsky\.graph\.starterpack\/([A-Za-z0-9._~:-]{1,512})$/;
+var FILE_KEY_RE = /^audience\/([a-z0-9][a-z0-9-]{0,30}[a-z0-9])\.json$/;
 var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-var isDid = (v) => typeof v === "string" && DID_RE.test(v);
+var isDid2 = (v) => typeof v === "string" && DID_RE2.test(v);
 var audiencePk = (app) => `audience#${app}`;
 var MEMBERS_SK = "members";
 var DENIED_SK = "denied";
 var STATUS_SK = "status";
+var FILE_DENIED_SK = "filedenied";
 function parseAudience(raw) {
   if (!isObject(raw)) return null;
-  const known = /* @__PURE__ */ new Set(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add"]);
+  const known = /* @__PURE__ */ new Set(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add", "audience_files"]);
   if (!Object.keys(raw).every((k) => known.has(k))) return null;
   const arr = (k, ok, max) => {
     const v = raw[k] ?? [];
@@ -19882,14 +20074,15 @@ function parseAudience(raw) {
   };
   const lists = arr("lists", (u) => typeof u === "string" && LIST_URI_RE.test(u), MAX_SOURCES);
   const packs = arr("starter_packs", (u) => typeof u === "string" && PACK_URI_RE.test(u), MAX_SOURCES);
-  const mutuals = arr("mutuals_of", isDid, MAX_SOURCES);
+  const mutuals = arr("mutuals_of", isDid2, MAX_SOURCES);
   const blocks = arr("block_lists", (u) => typeof u === "string" && LIST_URI_RE.test(u), MAX_SOURCES);
-  const deny = arr("deny_dids", isDid, MAX_DENY);
-  if (!lists || !packs || !mutuals || !blocks || !deny) return null;
-  if (lists.length + packs.length + mutuals.length > MAX_SOURCES) return null;
+  const deny = arr("deny_dids", isDid2, MAX_DENY);
+  const files = arr("audience_files", (k) => typeof k === "string" && FILE_KEY_RE.test(k), MAX_SOURCES);
+  if (!lists || !packs || !mutuals || !blocks || !deny || !files) return null;
+  if (lists.length + packs.length + mutuals.length + files.length > MAX_SOURCES) return null;
   let ownerDid = null;
   if (raw.owner_did !== void 0) {
-    if (!isDid(raw.owner_did)) return null;
+    if (!isDid2(raw.owner_did)) return null;
     ownerDid = raw.owner_did;
   }
   if (blocks.length > 0 && (ownerDid === null || !blocks.every((u) => LIST_URI_RE.exec(u)[1] === ownerDid))) return null;
@@ -19901,16 +20094,18 @@ function parseAudience(raw) {
   const sources = [
     ...lists.map((uri) => ({ kind: "list", uri })),
     ...packs.map((uri) => ({ kind: "pack", uri })),
-    ...mutuals.map((did) => ({ kind: "mutuals", did }))
+    ...mutuals.map((did) => ({ kind: "mutuals", did })),
+    ...files.map((key) => ({ kind: "file", key }))
   ];
-  sources.sort((a, b) => (a.kind + (a.uri ?? a.did)).localeCompare(b.kind + (b.uri ?? b.did)));
+  sources.sort((a, b) => (a.kind + (a.uri ?? a.did ?? a.key)).localeCompare(b.kind + (b.uri ?? b.did ?? b.key)));
   if (sources.length === 0 && blocks.length === 0 && deny.length === 0) return null;
   return { sources, block_lists: blocks, owner_did: ownerDid, deny_dids: deny, max_add: maxAdd };
 }
-var blocksSig = (spec) => createHash("sha256").update(JSON.stringify([...spec.block_lists].sort())).digest("hex").slice(0, 16);
+var blocksSig = (spec) => createHash2("sha256").update(JSON.stringify([...spec.block_lists].sort())).digest("hex").slice(0, 16);
+var filesOf = (spec) => spec.sources.filter((s) => s.kind === "file");
 function sourcesSig(spec) {
-  const parts = spec.sources.map((s) => `${s.kind}:${s.uri ?? s.did}`).sort();
-  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+  const parts = spec.sources.map((s) => `${s.kind}:${s.uri ?? s.did ?? s.key}`).sort();
+  return createHash2("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
 }
 var malformed = (what) => Object.assign(new Error(`${what} answer malformed`), { reason: "appview_malformed" });
 var failed = (err) => err?.reason ? err : Object.assign(new Error("AppView failed"), { reason: "appview_failed", cause: err });
@@ -19938,7 +20133,7 @@ async function pages(bsky, nsid, params, pick, ctx) {
     if (!Array.isArray(items)) throw malformed(nsid);
     for (const it of items) {
       if (!isObject(it) || typeof it.did !== "string") throw malformed(nsid);
-      if (DID_RE.test(it.did)) dids.add(it.did);
+      if (DID_RE2.test(it.did)) dids.add(it.did);
     }
     if (r.cursor != null && typeof r.cursor !== "string") throw malformed(nsid);
     cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
@@ -19958,7 +20153,33 @@ async function mutualsOf(bsky, did, ctx) {
   const followers = await pages(bsky, "app.bsky.graph.getFollowers", { actor: did }, (r) => isObject(r) ? r.followers : null, ctx);
   return new Set([...follows].filter((d) => followers.has(d)));
 }
-var sourceMembers = (bsky, s, ctx) => s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
+var sourceMembers = (bsky, s, ctx) => s.kind === "file" ? Promise.reject(new Error("a file is not read from Bluesky")) : s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
+var isMissing = (err) => err?.name === "NoSuchKey" || err?.name === "AccessDenied" || err?.name === "NotFound" || [403, 404].includes(err?.$metadata?.httpStatusCode);
+function judgeFile(bytes, app, now2, lastGen) {
+  if (bytes.length > MAX_FILE_BYTES) return { outcome: "too_big" };
+  const p = parseAudienceFile(bytes, app, now2, { allowExpired: true });
+  if (!p) return { outcome: "malformed" };
+  if (p.generatedAt > now2 + FILE_SKEW_SECONDS) return { outcome: "malformed" };
+  if (p.deny.size > MAX_FILE_DENIED) return { outcome: "too_big" };
+  const base = { deny: p.deny, gen: p.generatedAt };
+  if (p.expired || now2 - p.generatedAt > FILE_MAX_AGE_SECONDS) return { outcome: "stale", ...base };
+  if (Number.isSafeInteger(lastGen) && p.generatedAt < lastGen) return { outcome: "rollback", ...base };
+  return { outcome: "ok", dids: p.dids, ...base };
+}
+async function readFile(deps, app, key, lastGen, now2, ctx) {
+  const bucket = deps.env?.BUCKET;
+  if (!deps.s3 || !bucket) return { outcome: "read" };
+  let bytes;
+  try {
+    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(FILE_TIMEOUT_MS)]);
+    bytes = await deps.s3.getObjectLimited(bucket, key, { maxBytes: MAX_FILE_BYTES, signal });
+  } catch (err) {
+    if (err?.reason === "too_big") return { outcome: "too_big" };
+    return { outcome: isMissing(err) ? "missing" : "read" };
+  }
+  if (!Buffer.isBuffer(bytes)) return { outcome: "read" };
+  return judgeFile(bytes, app, now2, lastGen);
+}
 var sorted = (set) => [...set].sort();
 async function refreshApp(deps, app, spec, { accept = false, expectCount, unblock = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
   const { db, bsky, clock } = deps;
@@ -19967,13 +20188,23 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   const prevStatus = await db.get(audiencePk(app), STATUS_SK);
   const failStreak = Number.isSafeInteger(prevStatus?.fail_streak) ? prevStatus.fail_streak : 0;
   const result = { at, outcome: "ok" };
-  const finish2 = async (outcome, reason, counts2 = {}) => {
+  const files = filesOf(spec);
+  const fileRes = /* @__PURE__ */ new Map();
+  let prevMembers;
+  let extra = {};
+  if (files.length > 0) {
+    prevMembers = await db.get(audiencePk(app), MEMBERS_SK);
+    for (const f of files) fileRes.set(f.key, await readFile(deps, app, f.key, prevMembers?.file_gen?.[f.key], at, ctx));
+    extra = { file_outcomes: files.map((f) => fileRes.get(f.key).outcome) };
+  }
+  const finish2 = async (outcome, reason, over = {}) => {
+    const counts2 = { ...extra, ...over };
     const streak = outcome === "ok" ? 0 : failStreak + 1;
     const status = { pk: audiencePk(app), sk: STATUS_SK, at, outcome, fail_streak: streak, ...counts2, ...reason ? { reason } : {} };
     if (outcome === "ok") status.last_ok = at;
     else if (Number.isSafeInteger(prevStatus?.last_ok)) status.last_ok = prevStatus.last_ok;
     await db.put(status);
-    log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts2.count, added: counts2.added, removed: counts2.removed });
+    log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts2.count, added: counts2.added, removed: counts2.removed, files: extra.file_outcomes?.join(",") });
     return { ...result, outcome, ...reason ? { reason } : {}, ...counts2 };
   };
   let deniedCount;
@@ -20008,19 +20239,44 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
       blocksTrouble = null;
     }
   }
-  const blockCounts = deniedCount === void 0 ? {} : { denied: deniedCount };
+  let fileDeniedCount;
+  if (files.length > 0) {
+    const read3 = files.filter((f) => fileRes.get(f.key).deny);
+    const fresh = new Set(read3.flatMap((f) => [...fileRes.get(f.key).deny]));
+    const prevFD = await db.get(audiencePk(app), FILE_DENIED_SK);
+    const prevIds = Array.isArray(prevFD?.dids) ? prevFD.dids : [];
+    if (read3.length > 0) {
+      const kept2 = new Set(fresh);
+      let freed = 0;
+      if (!unblock) {
+        for (const d of prevIds) if (!kept2.has(d)) kept2.add(d), freed++;
+      }
+      if (kept2.size > MAX_FILE_DENIED) {
+        if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept2.size }];
+      } else {
+        await db.put({ pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept2), count: kept2.size, built_at: at });
+        fileDeniedCount = kept2.size;
+        if (freed > 0 && read3.length === files.length) {
+          const h = ["held", "audience_shrunk", { file_denied_would_free: freed }];
+          deniedHeld = deniedHeld ? [deniedHeld[0], deniedHeld[1], { ...deniedHeld[2], ...h[2] }] : h;
+        }
+      }
+    } else if (prevFD) fileDeniedCount = prevIds.length;
+  }
+  const blockCounts = { ...deniedCount === void 0 ? {} : { denied: deniedCount }, ...fileDeniedCount === void 0 ? {} : { file_denied: fileDeniedCount } };
   if (blocksTrouble) return finish2(blocksTrouble[0], blocksTrouble[1], blocksTrouble[2]);
   if (spec.sources.length === 0) return deniedHeld ? finish2(deniedHeld[0], deniedHeld[1], { count: 0, ...blockCounts, ...deniedHeld[2] }) : finish2("ok", void 0, { count: 0, ...blockCounts });
+  if (files.some((f) => fileRes.get(f.key).outcome !== "ok")) return finish2("failed", "audience_failed", { ...blockCounts });
   const perSource = [];
   try {
-    for (const s of spec.sources) perSource.push(await sourceMembers(bsky, s, ctx));
+    for (const s of spec.sources) perSource.push(s.kind === "file" ? fileRes.get(s.key).dids : await sourceMembers(bsky, s, ctx));
   } catch (err) {
     return finish2("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read" });
   }
   const union = new Set(perSource.flatMap((s) => [...s]));
   const counts = perSource.map((s) => s.size);
   const sig = sourcesSig(spec);
-  const prev = await db.get(audiencePk(app), MEMBERS_SK);
+  const prev = prevMembers ?? await db.get(audiencePk(app), MEMBERS_SK);
   const prevSet = new Set(Array.isArray(prev?.dids) ? prev.dids : []);
   const sameSources = prev?.sig === sig && Array.isArray(prev.per_source) && prev.per_source.length === counts.length;
   const added = [...union].filter((d) => !prevSet.has(d)).length;
@@ -20039,7 +20295,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return finish2("held", "audience_growth", info);
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return finish2("held", "audience_shrunk", info);
-  await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at });
+  await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, ...files.length > 0 ? { file_gen: Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) } : {} });
   if (deniedHeld) return finish2(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish2("ok", void 0, info);
 }
@@ -20067,16 +20323,17 @@ async function refreshAudiences(deps, { app, accept = false, expectCount, unbloc
   return out;
 }
 var caches = /* @__PURE__ */ new WeakMap();
-async function loadAudience(db, clock, app) {
+async function loadAudience(db, clock, app, spec) {
   let cache2 = caches.get(db);
   if (!cache2) caches.set(db, cache2 = /* @__PURE__ */ new Map());
   const now2 = clock.now();
   const hit = cache2.get(app);
   if (hit && now2 - hit.at < CACHE_SECONDS) return hit.value;
-  const [m, d] = await Promise.all([db.get(audiencePk(app), MEMBERS_SK), db.get(audiencePk(app), DENIED_SK)]);
+  const [m, d, fd] = await Promise.all([db.get(audiencePk(app), MEMBERS_SK), db.get(audiencePk(app), DENIED_SK), spec && filesOf(spec).length > 0 ? db.get(audiencePk(app), FILE_DENIED_SK) : void 0]);
   const value = {
-    members: new Set(Array.isArray(m?.dids) ? m.dids.filter(isDid) : []),
-    denied: new Set(Array.isArray(d?.dids) ? d.dids.filter(isDid) : []),
+    members: new Set(Array.isArray(m?.dids) ? m.dids.filter(isDid2) : []),
+    denied: new Set(Array.isArray(d?.dids) ? d.dids.filter(isDid2) : []),
+    fileDenied: new Set(Array.isArray(fd?.dids) ? fd.dids.filter(isDid2) : []),
     deniedKnown: Boolean(d),
     deniedSig: typeof d?.sig === "string" ? d.sig : null
   };
@@ -20087,17 +20344,18 @@ function withAudience(settings, spec, stored) {
   const base = settings.allowlist;
   const deny = new Set(spec.deny_dids);
   const blocks = spec.block_lists.length > 0;
+  const filesNamed = filesOf(spec).length > 0;
   const open = !blocks || stored.deniedKnown && stored.deniedSig === blocksSig(spec);
   return {
     ...settings,
     allowlist: {
-      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && (base.has(did) || open && stored.members.has(did))
+      has: (did) => typeof did === "string" && !deny.has(did) && !(blocks && stored.denied.has(did)) && !(filesNamed && stored.fileDenied?.has(did)) && (base.has(did) || open && stored.members.has(did))
     }
   };
 }
 
 // src/manifest.mjs
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 var MAX_MANIFEST_BYTES = 32 * 1024;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
@@ -20196,7 +20454,7 @@ function recipeProblems(name, r, uses5, out) {
     if (has("shared")) done.shared = true;
     const hashed = [r.template, kind, input, size, maxTokens];
     if (has("reference")) hashed.push(r.reference);
-    done.template_hash = createHash2("sha256").update(JSON.stringify(hashed)).digest("hex").slice(0, 16);
+    done.template_hash = createHash3("sha256").update(JSON.stringify(hashed)).digest("hex").slice(0, 16);
     out.push([name, done]);
   }
   return problems;
@@ -20343,7 +20601,7 @@ function appSettings(config, name) {
     }
   };
 }
-var isMissing = (err) => err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404;
+var isMissing2 = (err) => err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404;
 async function loadManifest(s3, name, clock = systemClock, bucket = process.env.BUCKET) {
   if (typeof name !== "string" || !NAME_RE.test(name)) return null;
   return cached(s3, `registry:${bucket}/${name}`, clock, async () => {
@@ -20352,7 +20610,7 @@ async function loadManifest(s3, name, clock = systemClock, bucket = process.env.
     try {
       raw = await s3.getObject(bucket, `registry/${name}.json`);
     } catch (err) {
-      if (isMissing(err)) return null;
+      if (isMissing2(err)) return null;
       throw err;
     }
     if (!Buffer.isBuffer(raw) || raw.length > MAX_MANIFEST_BYTES) return null;
@@ -20366,10 +20624,10 @@ async function loadManifest(s3, name, clock = systemClock, bucket = process.env.
 }
 
 // src/ai.mjs
-import { createHash as createHash5, randomBytes } from "node:crypto";
+import { createHash as createHash6, randomBytes } from "node:crypto";
 
 // src/bsky.mjs
-import { createHash as createHash3, createHmac } from "node:crypto";
+import { createHash as createHash4, createHmac } from "node:crypto";
 
 // src/http.mjs
 var BASE_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
@@ -20483,9 +20741,9 @@ var APPVIEW_TIMEOUT_MS = 5e3;
 var MAX_ANSWER_BYTES = 4 * 1024 * 1024;
 var AVATAR_PREFIX = "https://cdn.bsky.app/";
 var HIDDEN_LABELS = /* @__PURE__ */ new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
-var DID_RE2 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
+var DID_RE3 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
 var REF_RE = /^[A-Za-z0-9_-]{16}$/;
-var sha16 = (s) => createHash3("sha256").update(s).digest("hex").slice(0, 16);
+var sha16 = (s) => createHash4("sha256").update(s).digest("hex").slice(0, 16);
 function publicAppView({ fetch = globalThis.fetch, base = APPVIEW, timeoutMs = APPVIEW_TIMEOUT_MS } = {}) {
   return {
     async get(nsid, params = {}, { signal } = {}) {
@@ -20600,7 +20858,7 @@ function buildMootList({ candidates, profiles, blockedDids = [], hiddenDids = []
   const seen = /* @__PURE__ */ new Set();
   for (const did of order) {
     if (out.length >= MAX_MOOTS) break;
-    if (typeof did !== "string" || !DID_RE2.test(did) || seen.has(did) || excluded.has(did)) continue;
+    if (typeof did !== "string" || !DID_RE3.test(did) || seen.has(did) || excluded.has(did)) continue;
     seen.add(did);
     const p = byDid.get(did);
     if (!p || typeof p.handle !== "string" || p.handle === "" || p.handle === "handle.invalid") continue;
@@ -20621,7 +20879,7 @@ function keptMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSecret2
   const out = [];
   const seen = /* @__PURE__ */ new Set();
   for (const did of Array.isArray(candidates) ? candidates : []) {
-    if (typeof did !== "string" || !DID_RE2.test(did) || seen.has(did) || excluded.has(did)) continue;
+    if (typeof did !== "string" || !DID_RE3.test(did) || seen.has(did) || excluded.has(did)) continue;
     seen.add(did);
     out.push({ ref: mootRef(refSecret2, app, did), did });
   }
@@ -20643,7 +20901,7 @@ function excludedMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSec
   const out = [];
   const seen = /* @__PURE__ */ new Set();
   for (const did of Array.isArray(candidates) ? candidates : []) {
-    if (typeof did !== "string" || !DID_RE2.test(did) || seen.has(did) || !excluded.has(did)) continue;
+    if (typeof did !== "string" || !DID_RE3.test(did) || seen.has(did) || !excluded.has(did)) continue;
     seen.add(did);
     out.push({ ref: mootRef(refSecret2, app, did), did });
   }
@@ -20818,7 +21076,7 @@ function registerBsky(platform) {
 }
 
 // src/media.mjs
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 var AVATAR_HOST = "cdn.bsky.app";
 var MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 var MAX_MEDIA_BYTES = 4 * 1024 * 1024;
@@ -20829,7 +21087,7 @@ var AVATAR_TIMEOUT_MS = 1e4;
 var MAX_HOPS = 3;
 var AVATAR_TYPES = /* @__PURE__ */ new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 var PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-var sha162 = (s) => createHash4("sha256").update(s).digest("hex").slice(0, 16);
+var sha162 = (s) => createHash5("sha256").update(s).digest("hex").slice(0, 16);
 var mediaDir = (app, did) => `media/${app}/${sha162(did)}/`;
 var mediaKey = (app, did, id) => `${mediaDir(app, did)}${id}.png`;
 var mediaSk = (id) => `media#${id}`;
@@ -20852,7 +21110,7 @@ function avatarCid(url, did) {
 }
 var sharedSk = ({ recipe, recipeHash, did, cid }) => `shared#${recipe}#${recipeHash}#${sha162(did)}#${cid}`;
 var sharedDir = (app) => `media/${app}/shared/`;
-var sharedMediaKey = (app, sk) => `${sharedDir(app)}${createHash4("sha256").update(sk).digest("hex").slice(0, 32)}.png`;
+var sharedMediaKey = (app, sk) => `${sharedDir(app)}${createHash5("sha256").update(sk).digest("hex").slice(0, 32)}.png`;
 function cdnUrl(raw, base) {
   let u;
   try {
@@ -21307,7 +21565,7 @@ var THEMES_SCHEMA = {
   properties: { themes: { type: "array", items: { type: "string" }, maxItems: 8 } }
 };
 var isObject6 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-var sha163 = (s) => createHash5("sha256").update(s).digest("hex").slice(0, 16);
+var sha163 = (s) => createHash6("sha256").update(s).digest("hex").slice(0, 16);
 var hasSlot = (template, slot) => [...template.matchAll(SLOT_RE)].some((m) => m[1] === slot);
 var needsMotifs = (recipe) => recipe.input === "moot" && hasSlot(recipe.template, "moot.motifs");
 var needsThemes = (recipe) => recipe.input === "player.posts" && hasSlot(recipe.template, "posts.themes");
@@ -21570,7 +21828,7 @@ async function call(deps, path, body, key, cost, priceOf) {
 }
 var textPrice = (prices) => (u) => usageUsd(u, prices.text_in, prices.text_out);
 var imagePrice = (prices) => (u) => usageUsd(u, prices.image_in, prices.image_out);
-function parseJson(text3) {
+function parseJson2(text3) {
   try {
     return JSON.parse(text3);
   } catch {
@@ -21604,7 +21862,7 @@ async function motifsFor(deps, { pk, moot, vision, key, prices, cost, readAvatar
     max_output_tokens: MOTIF_MAX_TOKENS,
     text: { format: { type: "json_schema", name: "motifs", strict: true, schema: MOTIF_SCHEMA } }
   }, key, cost, textPrice(prices));
-  const motifs = keepMotifs(parseJson(outputText(res)));
+  const motifs = keepMotifs(parseJson2(outputText(res)));
   if (!motifs) throw new Error("no motifs in the answer");
   await db.put({ pk, sk, motifs, expires_at: until });
   return motifs;
@@ -21630,7 +21888,7 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
     max_output_tokens: THEMES_MAX_TOKENS,
     text: { format: { type: "json_schema", name: "themes", strict: true, schema: THEMES_SCHEMA } }
   }, key, cost, textPrice(prices));
-  const answer = parseJson(outputText(res));
+  const answer = parseJson2(outputText(res));
   if (!isObject6(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
   return answer.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
 }
@@ -21858,7 +22116,7 @@ function registerAi(platform) {
 }
 
 // src/auth.mjs
-import { createHash as createHash8, randomBytes as randomBytes4, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { createHash as createHash9, randomBytes as randomBytes4, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 
 // node_modules/@atproto-labs/fetch-node/dist/unicast.js
 var import_ipaddr2 = __toESM(require_ipaddr(), 1);
@@ -30096,8 +30354,8 @@ var Keyset = (() => {
 import { Buffer as Buffer2 } from "node:buffer";
 
 // node_modules/jose/dist/node/esm/runtime/digest.js
-import { createHash as createHash6 } from "node:crypto";
-var digest = (algorithm, data) => createHash6(algorithm).update(data).digest();
+import { createHash as createHash7 } from "node:crypto";
+var digest = (algorithm, data) => createHash7(algorithm).update(data).digest();
 var digest_default = digest;
 
 // node_modules/jose/dist/node/esm/lib/buffer_utils.js
@@ -30527,13 +30785,13 @@ var fromPKCS8 = (pem) => createPrivateKey({
 
 // node_modules/jose/dist/node/esm/runtime/jwk_to_key.js
 import { createPrivateKey as createPrivateKey2, createPublicKey as createPublicKey2 } from "node:crypto";
-var parse = (key) => {
+var parse2 = (key) => {
   if (key.d) {
     return createPrivateKey2({ format: "jwk", key });
   }
   return createPublicKey2({ format: "jwk", key });
 };
-var jwk_to_key_default = parse;
+var jwk_to_key_default = parse2;
 
 // node_modules/jose/dist/node/esm/key/import.js
 async function importPKCS8(pkcs8, alg, options) {
@@ -34616,7 +34874,7 @@ var OAuthClient = class {
 };
 
 // node_modules/@atproto/oauth-client-node/dist/node-oauth-client.js
-import { createHash as createHash7, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash8, randomBytes as randomBytes2 } from "node:crypto";
 
 // node_modules/@atproto/oauth-client-node/dist/node-dpop-store.js
 function toDpopKeyStore(store2) {
@@ -34649,7 +34907,7 @@ var NodeOAuthClient = class extends OAuthClient {
     requestLock,
     createKey: (algs) => JoseKey.generate(algs),
     getRandomValues: randomBytes2,
-    digest: (bytes, algorithm) => createHash7(algorithm.name).update(bytes).digest()
+    digest: (bytes, algorithm) => createHash8(algorithm.name).update(bytes).digest()
   }, ...options }) {
     if (!runtimeImplementation.requestLock) {
       console.warn("No lock mechanism provided. Credentials might get revoked.");
@@ -34681,7 +34939,7 @@ var LIST_RECORDS = "/xrpc/com.atproto.repo.listRecords";
 var DID_DOC = "/.well-known/did.json";
 var PLC_RE = /^did:plc:[a-z2-7]{24}$/;
 var WEB_RE = /^did:web:([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
-var DID_RE3 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
+var DID_RE4 = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2000}$/;
 var DATE_RE = /^\d{4}-\d{2}-\d{2}T/;
 var LIST_PARAMS = /* @__PURE__ */ new Set(["repo", "collection", "limit", "cursor"]);
 var LIMIT_RE = /^(100|[1-9][0-9]?)$/;
@@ -34694,7 +34952,7 @@ function allowedUrl(url) {
     const q = url.searchParams;
     const keys = [...q.keys()];
     if (keys.some((k) => !LIST_PARAMS.has(k)) || keys.length !== new Set(keys).size) return false;
-    return COLLECTIONS.has(q.get("collection")) && DID_RE3.test(q.get("repo") ?? "") && LIMIT_RE.test(q.get("limit") ?? "");
+    return COLLECTIONS.has(q.get("collection")) && DID_RE4.test(q.get("repo") ?? "") && LIMIT_RE.test(q.get("limit") ?? "");
   }
   return false;
 }
@@ -34754,7 +35012,7 @@ function uriDid(uri) {
   const rest = uri.slice(5);
   const end = rest.indexOf("/");
   const authority = end === -1 ? rest : rest.slice(0, end);
-  return DID_RE3.test(authority) ? authority : null;
+  return DID_RE4.test(authority) ? authority : null;
 }
 function recency(createdAt, now2) {
   if (typeof createdAt !== "string" || !DATE_RE.test(createdAt)) return 0;
@@ -34787,7 +35045,7 @@ function weights(collection, v) {
       for (const f of v.facets) {
         if (!isObject8(f) || !Array.isArray(f.features)) continue;
         for (const x of f.features) {
-          if (isObject8(x) && x.$type === "app.bsky.richtext.facet#mention" && typeof x.did === "string" && DID_RE3.test(x.did)) mentioned.add(x.did);
+          if (isObject8(x) && x.$type === "app.bsky.richtext.facet#mention" && typeof x.did === "string" && DID_RE4.test(x.did)) mentioned.add(x.did);
         }
       }
       for (const d of mentioned) out.push([d, 3]);
@@ -34913,7 +35171,7 @@ var KEY_ALG = "ES256";
 var cache = /* @__PURE__ */ new WeakMap();
 var isNotFound = (err) => err?.name === "ParameterNotFound";
 var isAlreadyThere = (err) => err?.name === "ParameterAlreadyExists";
-async function parse2(raw) {
+async function parse3(raw) {
   const jwk = JSON.parse(raw);
   if (typeof jwk !== "object" || jwk === null || jwk.kty !== "EC" || jwk.crv !== "P-256" || typeof jwk.d !== "string" || typeof jwk.kid !== "string") {
     throw new Error("stored key has the wrong shape");
@@ -34924,7 +35182,7 @@ async function parse2(raw) {
 }
 async function read(ssm, name) {
   try {
-    return await parse2(await ssm.getParameter(name));
+    return await parse3(await ssm.getParameter(name));
   } catch (err) {
     if (isNotFound(err)) return null;
     throw err;
@@ -35119,8 +35377,8 @@ var CLOSENESS_RESERVE_MS = 1e4;
 var MAX_ANSWER_BYTES4 = 4 * 1024 * 1024;
 var HANDLE_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 var BAD_TLDS = /* @__PURE__ */ new Set(["alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion"]);
-var DID_RE4 = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
-var isDid3 = (v) => typeof v === "string" && DID_RE4.test(v);
+var DID_RE5 = /^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253}(%3[aA][0-9]{1,5})?)$/;
+var isDid4 = (v) => typeof v === "string" && DID_RE5.test(v);
 var usesAuth = (req) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes("auth");
 var uses4 = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
 var notFound = () => failure(404, "not found");
@@ -35164,7 +35422,7 @@ function clientMetadata(app, domain, title) {
 }
 var sessionCookie = (value, maxAge) => `${SESSION_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
 var loginCookie = (value, maxAge) => `${LOGIN_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
-var nonceHash = (nonce) => createHash8("sha256").update(nonce).digest("base64url");
+var nonceHash = (nonce) => createHash9("sha256").update(nonce).digest("base64url");
 var because = (res, reason) => ({ ...res, reason: REASONS.has(reason) ? reason : "internal" });
 function tagged(err, reason) {
   if (err && typeof err === "object" && REASONS.has(err.reason)) return err;
@@ -35235,7 +35493,7 @@ async function loginRoute(req, deps) {
   } catch {
     return because(failure(400, "couldn't find that handle"), "resolve_failed");
   }
-  if (!isDid3(did)) return failure(400, "couldn't find that handle");
+  if (!isDid4(did)) return failure(400, "couldn't find that handle");
   if (!req.settings.allowlist.has(did)) return notInvited(req);
   let key;
   try {
@@ -35316,7 +35574,7 @@ async function callbackSteps(req, deps, signal, deadlineAt) {
   const { did, session } = signedIn;
   try {
     if (!sameBrowser(req.cookies?.[LOGIN_COOKIE], signedIn.state)) return because(failure(400, "login failed"), "state_mismatch");
-    if (!isDid3(did) || !req.settings.allowlist.has(did)) return notInvited(req);
+    if (!isDid4(did) || !req.settings.allowlist.has(did)) return notInvited(req);
     const cookie = randomBytes4(32).toString("base64url");
     try {
       signal.throwIfAborted();
@@ -35501,7 +35759,7 @@ var SESSION_COOKIE = "__Host-akmon_session";
 var LOGIN_PATH = "/_platform/v1/auth/login";
 var SECRET_CACHE_SECONDS = 60;
 var SAFE_METHODS = /* @__PURE__ */ new Set(["GET", "HEAD"]);
-var sha256 = (s) => createHash9("sha256").update(s).digest();
+var sha256 = (s) => createHash10("sha256").update(s).digest();
 var playerPk = (app, did) => `app#${app}/player#${did}`;
 var sharedPk = (app) => `app#${app}/shared`;
 var sessionPk = (cookie) => `session#${sha256(cookie).toString("hex")}`;
@@ -35586,7 +35844,7 @@ function createPlatform(deps) {
     if (!settings.enabled) return failure(410, "closed");
     if (settings.audience) {
       try {
-        settings = withAudience(settings, settings.audience, await loadAudience(db, clock, app));
+        settings = withAudience(settings, settings.audience, await loadAudience(db, clock, app, settings.audience));
       } catch {
         entry.reason = "store_failed";
         return failure(503, "platform unavailable");
@@ -35922,6 +36180,28 @@ function awsDeps(env) {
       async getObject(bucket, key) {
         const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
         return Buffer.from(await r.Body.transformToByteArray());
+      },
+      // An audience file (audience.mjs): at most maxBytes, checked against Content-Length first and again while
+      // reading, so an object that is bigger (or lies about its size) is never held whole. A plain GET: the file is
+      // a few KB to 2 MiB once an hour, and its ETag is not needed. Throws { reason: "too_big" } past the limit.
+      async getObjectLimited(bucket, key, { maxBytes, signal }) {
+        const tooBig = () => Object.assign(new Error("object too big"), { reason: "too_big" });
+        const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal });
+        if (typeof r.ContentLength === "number" && r.ContentLength > maxBytes) {
+          r.Body?.destroy?.();
+          throw tooBig();
+        }
+        const chunks = [];
+        let n = 0;
+        for await (const c of r.Body) {
+          n += c.length;
+          if (n > maxBytes) {
+            r.Body.destroy?.();
+            throw tooBig();
+          }
+          chunks.push(c);
+        }
+        return Buffer.concat(chunks);
       },
       async deleteObject(bucket, key) {
         await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));

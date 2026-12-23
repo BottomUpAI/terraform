@@ -117,4 +117,4 @@ aws dynamodb delete-item --region us-east-1 --table-name apps-platform \
   --key '{"pk": {"S": "meter#tripped"}, "sk": {"S": "all"}}'
 ```
 
-**Who may play (audiences).** An app can admit people from public Bluesky lists, starter packs and mutuals, kept in the table and refreshed hourly, with a block list that always wins: `AUDIENCE.md` (design, guards, the attended steps to apply, check and undo).
+**Who may play (audiences).** An app can admit people from public Bluesky lists, starter packs and mutuals, kept in the table and refreshed hourly, with a block list that always wins: `AUDIENCE.md` (design, guards, the attended steps to apply, check and undo; the Simcluster's `audience_files` source, off by default).
