@@ -24,6 +24,11 @@ export const HANDLE_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-
 const APPVIEW = "https://public.api.bsky.app/xrpc/";
 const PLC = "https://plc.directory/";
 const TIMEOUT_MS = 8000;
+const MAX_BODY = 256 * 1024;
+// The atproto spec reserves these as never-resolving; refuse them before any request.
+const RESERVED_TLDS = new Set(["local", "arpa", "invalid", "localhost", "internal", "onion", "alt"]);
+// A did:web host must be a public-looking DNS name: no IP literal, no bare label, no reserved TLD.
+const publicHost = (h) => /\.[a-z]/.test(h) && !/^[0-9.]+$/.test(h) && !RESERVED_TLDS.has(h.split(".").pop());
 
 /** Normalise handles: trim, strip one leading @, lowercase, drop blanks, dedupe (order kept). */
 export function normalise(list) {
@@ -48,13 +53,16 @@ async function getJson(fetchFn, url, timeoutMs) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  const text = await res.text();
+  if (text.length > MAX_BODY) throw new Error("answer too large");
+  return JSON.parse(text);
 }
 
 /** Verify one (already normalised) handle. Returns { handle, did, ok, status }. */
 export async function verifyHandle(handle, { fetch: fetchFn = fetch, timeoutMs = TIMEOUT_MS } = {}) {
   const fail = (status, did = null) => ({ handle, did, ok: false, status });
   if (handle.length > 253 || !HANDLE_RE.test(handle)) return fail("invalid handle syntax");
+  if (RESERVED_TLDS.has(handle.split(".").pop())) return fail("reserved top-level domain");
   let did;
   try {
     const body = await getJson(fetchFn, `${APPVIEW}com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`, timeoutMs);
@@ -63,6 +71,7 @@ export async function verifyHandle(handle, { fetch: fetchFn = fetch, timeoutMs =
     return fail(`resolve failed: ${e?.message ?? e}`);
   }
   if (typeof did !== "string" || !DID_RE.test(did)) return fail("resolved DID is not did:plc or did:web syntax");
+  if (did.startsWith("did:web:") && !publicHost(did.slice("did:web:".length))) return fail("did:web host is not a public DNS name");
   let doc;
   try {
     const url = did.startsWith("did:plc:") ? PLC + did : `https://${did.slice("did:web:".length)}/.well-known/did.json`;
@@ -71,8 +80,9 @@ export async function verifyHandle(handle, { fetch: fetchFn = fetch, timeoutMs =
     return fail(`DID document failed: ${e?.message ?? e}`);
   }
   if (doc?.id !== did) return fail("DID document id does not match");
-  const aka = Array.isArray(doc.alsoKnownAs) ? doc.alsoKnownAs.filter((a) => typeof a === "string").map((a) => a.toLowerCase()) : [];
-  if (!aka.includes(`at://${handle}`)) return fail("DID document does not list this handle");
+  // The spec counts only the first at:// entry of alsoKnownAs as the account's handle.
+  const aka = Array.isArray(doc.alsoKnownAs) ? doc.alsoKnownAs.filter((a) => typeof a === "string" && a.toLowerCase().startsWith("at://")) : [];
+  if (aka[0]?.toLowerCase() !== `at://${handle}`) return fail("DID document's first at:// entry is not this handle");
   return { handle, did, ok: true, status: "verified" };
 }
 

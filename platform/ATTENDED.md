@@ -1,10 +1,12 @@
 # Attended steps: raise the cap, add players, test the switches
 
-Nothing here has been run. Each step is for a person at a terminal with the rights it names. `<app>` is the app's name (for Booth Six, the name in its `app.json`). `APPS_CONFIG` holds no secret of the OpenAI kind, but it lists who may play, so never paste it into a chat, issue or log.
+Nothing here has been run. Each step is for a person at a terminal with the rights it names. `<app>` is the app's name: its subdomain, `<app>.build.bitterbridge.net`, which is also the key in `APPS_CONFIG` `apps` and the file `registry/<app>.json` (`app.json` has no name field). Booth Six's is the one its builds folder carries. `APPS_CONFIG` holds no secret of the OpenAI kind, but it lists who may play, so never paste it into a chat, issue or log.
 
 ## What changed first (the pull request)
 
-The ceiling for `caps.ai_usd_per_app_month` is 45 (was 20) in `apps.tf` (the ceilings and the `apps_config` validation), in `src/config.mjs`, `src/manifest.mjs` and the built `dist/handler.mjs`. The platform month ($50, also OpenAI's own project limit) and the $5 player day are unchanged. A ceiling is only a ceiling: each app's real limit is the lowest of the ceiling, its `APPS_CONFIG` cap and its manifest (`app.json`) cap, so nothing spends more until the config says so.
+The ceiling for `caps.ai_usd_per_app_month` is 45 (was 20) in `apps.tf` (the ceilings and the `apps_config` validation), in `src/config.mjs`, `src/manifest.mjs` and the built `dist/handler.mjs`. The platform month ($50, the same figure as OpenAI's own project limit, which Nathan set) and the $5 player day are unchanged. A ceiling is only a ceiling: each app's real limit is the lowest of the ceiling, its `APPS_CONFIG` cap and its manifest (`app.json`) cap, so nothing spends more until the config says so.
+
+**Order, between the two pull requests.** Merge and apply this one (terraform) **first**; merge the small-council one (builder accepts caps up to 45) only after. If a builder-made `app.json` with a month cap between 20 and 45 reached the registry before this apply, the old Lambda would reject the manifest and every call for that app would answer 404. The same holds for a rollback of this change: first make every `app.json` and config cap 20 or less.
 
 ## 1. Raise the app's month cap in the `APPS_CONFIG` secret
 
@@ -19,11 +21,12 @@ Do this **after** the pull request is merged and its apply has finished (the App
    ```
 
    (`ceilings` is added by Terraform and must not be in the secret.)
-2. Edit the one number, and check it parses and fits (this prints no player data):
+2. Edit the one number, but only for an app that is already there (a wrong name must not create a new entry), and check every app fits the ceilings (this prints no player data). **A bad secret breaks Plan for all of Terraform, the hourly apply included, until it is fixed**, so check before step 3:
 
    ```sh
+   jq -e --arg a "<app>" '.apps | has($a)' "$cfg"                    # must print true
    jq --arg a "<app>" '.apps[$a].caps.ai_usd_per_app_month = 45' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
-   jq -e --arg a "<app>" '.apps[$a].caps | (.ai_usd_per_app_month <= 45 and .ai_usd_per_player_day <= 5)' "$cfg"   # prints true
+   jq -e '[.apps[] | (.caps.ai_usd_per_app_month // 0) <= 45 and (.caps.ai_usd_per_player_day // 0) <= 5 and (.enabled|type=="boolean")] | all' "$cfg"   # must print true
    ```
 3. Set **both** secrets with the same value (Dependabot's Plan fails without its copy):
 
@@ -31,15 +34,15 @@ Do this **after** the pull request is merged and its apply has finished (the App
    gh secret set APPS_CONFIG --repo BottomUpAI/terraform < "$cfg"
    gh secret set APPS_CONFIG --repo BottomUpAI/terraform --app dependabot < "$cfg"
    ```
-4. Plan first: Actions, "Apply/Plan Changes", Run workflow on `main` with *apply* off. The plan must show exactly one change: `aws_ssm_parameter.apps_config` updated in place (its value is sensitive). Anything else: stop. Then run it again with *apply* on (the hourly scheduled apply would also pick it up).
-5. Check, within a few minutes: a signed-in page's `GET /_platform/v1/ai/budget` for a fresh player answers `{images, texts}` that are larger than before (more room: the count ceilings, 20 images and 40 texts a day, still bind first for a player). The config is cached 60 seconds per warm Lambda.
+4. Once the secret is set, **the next push to `main` or the hourly scheduled apply applies it on its own** with no human plan step. So set it just after an hourly run (the cron is `0 * * * *`), or accept that the plan below is a look at what will happen anyway. Run Actions, "Apply/Plan Changes" on `main` with *apply* off and read the plan: exactly one change, `aws_ssm_parameter.apps_config` updated in place (its value is sensitive). Anything else: stop and set the secret back. Then run it with *apply* on (or wait for the hour).
+5. Check. A fresh player's `GET /_platform/v1/ai/budget` will **not** show the raise: for a fresh player the day's counts (20 images, 40 texts) and the $5 day bind first, before and after. The raise shows only as room when the app's month is nearly spent. So check the config instead: the plan in step 4 showed the one change, the apply is green, and the Lambda's log for the app's next AI run shows no refusal for the month. Writing down the apply's run time here is part of the test.
 6. Delete the temp file: `shred -u "$cfg"` (or `rm`).
 
 **Undo:** set the number back (20), repeat steps 3 and 4. Spending already metered stays; a lowered cap only refuses new calls. The app's own `app.json` cap still applies (it may say less than the config; `lowest wins`).
 
 ## 2. Add Bluesky handles to an app's allowlist
 
-`platform/scripts/allowlist.mjs` turns handles into DIDs and checks each **both ways** (handle to DID through the public AppView; then the DID document, from plc.directory or the did:web host, must list `at://<handle>`). It makes only public GETs; it never reads or writes `APPS_CONFIG`.
+`platform/scripts/allowlist.mjs` turns handles into DIDs and checks each **both ways** (handle to DID through the public AppView; then the DID document, from plc.directory or the did:web host, must list `at://<handle>`). It makes only public GETs (an 8 s timeout, 256 KiB answers, no redirects; reserved TLDs and non-public `did:web` hosts are refused before any request); it never reads or writes `APPS_CONFIG`. Limits: the handle-to-DID step asks Bluesky's public AppView, not the handle's own DNS `_atproto` record or well-known file, so a stale or wrong AppView answer is only caught by the second step; and only the **first** `at://` entry of the DID document counts, as in the spec, so an account whose first entry is another handle fails (that is correct: the handle is not its handle).
 
 ```sh
 printf '%s\n' alice.example.com bob.example.com > handles.txt     # one per line, @ optional
@@ -48,7 +51,7 @@ node platform/scripts/allowlist.mjs --file handles.txt            # or: ... alic
 
 Exit 0 and a table plus the fragment `"allowlist_dids": [ ... ]` when every handle passes. Exit 1 and **no fragment** if any fails (a mismatch, a handle that no longer resolves, a malformed handle), with the failing handle named; fix the list and run again. Exit 2 is a usage error. Then:
 
-1. Merge the fragment into the app's `allowlist_dids` in the working copy of the config from section 1 (union with the DIDs already there; `jq -s` or by hand), re-run the `jq -e` check, and look at the handles once more with your own eyes: a DID is permanent, a handle is not.
+1. Merge the fragment into the app's `allowlist_dids` in the working copy of the config from section 1 (union with the DIDs already there; the script's fragment is the body of a JSON object, so wrap it, `{ <fragment> }`, to feed it to `jq`, or merge by hand), re-run the `jq -e` check, and look at the handles once more with your own eyes: a DID is permanent, a handle is not.
 2. Set both secrets, plan, apply, as in section 1 steps 3 and 4. The `apps_config` validation refuses a malformed DID.
 3. Check with the player: they sign in and `/_platform/v1/me` answers 200. A DID that is not on the list is refused at login and a session whose DID was removed answers 401 on its next call (within 60 seconds).
 
@@ -70,19 +73,19 @@ Test each without a login for the first two (the platform checks the switch befo
 curl -s -o /dev/null -w '%{http_code}\n' https://<app>.build.bitterbridge.net/_platform/v1/me
 ```
 
-Normal (on) is `401` (no session); app off is `410`; platform off is `503`. Check one other app the same way: with only one app off, it must still say `401`.
+Normal (on) is `401` (no session); app off is `410`; platform off is `503`. Check one other app that has a registry entry the same way: with only one app off, it must still say `401` (an app with no registry entry answers 404). Print the body too (`curl -s -w '\n%{http_code}\n' ...`): `closed` means the switch, `platform unavailable` means the config could not be read, which is not the switch.
 
 For the AI key, signed in on the app's page, open the browser console and start a recipe the player has **not** run before (a finished one is reused for free and says 200):
 
 ```js
-fetch('/_platform/v1/ai/run', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({recipe:'<recipe name from app.json>', ref:'<a moot ref the page shows>', params:{}})}).then(r => r.status + ' ' + r.url)
+fetch('/_platform/v1/ai/run', {method:'POST', headers:{'content-type':'application/json','x-platform':'1'}, body: JSON.stringify({recipe:'<recipe>' /* , ref:'<moot ref>' only for a recipe whose input is "moot"; params only if it has choices, each one of them */})}).then(async r => r.status + ' ' + await r.text())
 ```
 
-Off: `503`. On: `202` (a job started) and the job finishes. Do not use `ref` or `params` outside the recipe's own choices (that is a 400, not the switch).
+Off: `503`. On: `202` (a job started) and the job finishes. Without the `x-platform: 1` header a state-changing call is a 403 whatever the switch says. Do not use `ref` or `params` outside the recipe's own choices (that is a 400, not the switch).
 
 **Limits to know:** the switches stop new calls. A job already queued or running is not stopped by a kill of the app or platform (the worker checks the key, not the flags); it finishes, and its cost was already reserved. Nothing here deletes data: that is `purge-app.mjs` (README, after killing the app).
 
-**Turn back on:** `"enabled": true` / `"platform_enabled": true` and apply; put the key back with `aws ssm put-parameter ... --overwrite --value "$OPENAI_API_KEY"` (README, "The OpenAI key"). Repeat the checks: `401` from curl, and a `202` AI run. If anything answers otherwise, the switch is not the cause: read the Lambda's log for the call's `outcome`.
+**Turn back on:** `"enabled": true` / `"platform_enabled": true` and apply; put the key back with the `put-parameter` command in the README's "The OpenAI key" (keep `--type SecureString`, or a deleted parameter comes back as plain text; the README's command puts the key on the command line, so do it on a machine nobody else uses). Repeat the checks: `401` from curl, and a `202` AI run. If anything answers otherwise, the switch is not the cause: read the Lambda's log for the call's `outcome`.
 
 ## 4. When the money runs out (what a player sees)
 

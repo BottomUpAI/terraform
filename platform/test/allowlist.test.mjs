@@ -4,7 +4,7 @@ import { main, buildAllowlist, verifyHandle, normalise, parseFile, DID_RE } from
 
 const D1 = "did:plc:" + "a".repeat(24);
 const D2 = "did:plc:" + "b".repeat(24);
-const jsonRes = (body, status = 200) => ({ ok: status < 400, status, json: async () => body });
+const jsonRes = (body, status = 200) => ({ ok: status < 400, status, text: async () => (typeof body === "string" ? body : JSON.stringify(body)) });
 
 // world: { handles: {handle: did}, docs: {url: doc} }
 function fakeFetch(world, calls = []) {
@@ -43,7 +43,7 @@ test("handle resolves but doc lacks the handle: rejected, no fragment", async ()
   w.docs[`https://plc.directory/${D1}`] = plcDoc(D1);
   const r = await run(["alice.example.com"], w);
   assert.equal(r.code, 1);
-  assert.match(r.out, /FAIL: DID document does not list this handle/);
+  assert.match(r.out, /FAIL: DID document's first at:\/\/ entry is not this handle/);
   assert.ok(!r.out.includes("allowlist_dids"));
   assert.ok(!r.out.split("\n").some((l) => l.includes(`\t${D1}\t`)), "bad DID not shown as usable");
 });
@@ -113,13 +113,14 @@ test("duplicates, case and @ collapse to one lookup", async () => {
   assert.equal(out.join("\n").match(new RegExp(D1, "g")).length, 2, "one table row and one fragment entry");
 });
 
-test("two handles for the same DID list it once", async () => {
+test("a second handle for the same DID is refused (only the first at:// entry is the handle)", async () => {
   const w = good();
   w.handles["alias.example.com"] = D1;
   w.docs[`https://plc.directory/${D1}`] = plcDoc(D1, "at://alice.example.com", "at://alias.example.com");
   const r = await buildAllowlist(["alice.example.com", "alias.example.com"], { fetch: fakeFetch(w) });
-  assert.equal(r.ok, true);
-  assert.equal(JSON.parse(`{${r.fragment}}`).allowlist_dids.length, 1);
+  assert.equal(r.ok, false);
+  assert.equal(r.fragment, null);
+  assert.deepEqual(r.results.map((x) => x.ok), [true, false]);
 });
 
 test("file input: comments and blanks ignored, mixed with args", async () => {
@@ -158,4 +159,32 @@ test("only GETs with a timeout signal are made", async () => {
   await verifyHandle("alice.example.com", { fetch: f });
   assert.equal(seen.length, 2);
   for (const i of seen) { assert.equal(i.method, "GET"); assert.ok(i.signal); assert.equal(i.headers.authorization, undefined); }
+});
+
+test("only the first at:// entry counts as the handle", async () => {
+  const w = good();
+  w.docs[`https://plc.directory/${D1}`] = plcDoc(D1, "at://other.example.com", "at://alice.example.com");
+  const r = await run(["alice.example.com"], w);
+  assert.equal(r.code, 1);
+  assert.ok(!r.out.includes("allowlist_dids"));
+  w.docs[`https://plc.directory/${D1}`] = plcDoc(D1, "https://x.example.com", "at://Alice.Example.com");
+  assert.equal((await run(["alice.example.com"], w)).code, 0);
+});
+
+test("reserved TLDs, local did:web hosts and oversize answers are refused", async () => {
+  for (const h of ["alice.local", "alice.invalid", "alice.onion", "alice.localhost"]) {
+    const r = await run([h], { handles: {}, docs: {} });
+    assert.equal(r.code, 1, h);
+    assert.match(r.out, /reserved top-level domain/);
+  }
+  for (const host of ["localhost", "127.0.0.1", "intranet", "box.internal"]) {
+    const r = await run(["alice.example.com"], { handles: { "alice.example.com": `did:web:${host}` }, docs: {} });
+    assert.equal(r.code, 1, host);
+    assert.match(r.out, /not a public DNS name/);
+  }
+  const big = good();
+  big.docs[`https://plc.directory/${D1}`] = "x".repeat(300 * 1024);
+  const r = await run(["alice.example.com"], big);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /answer too large/);
 });
