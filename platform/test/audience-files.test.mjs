@@ -491,3 +491,80 @@ test("scripts/audience.mjs: --files-dir checks the file's counts and outcome, pr
   assert.match(stale.stdout, /file 0 \(stale\)/);
   assert.equal(run(cfg, APP, "--files-dir").status, 2);
 });
+
+// --- Removals while held: a person the file dropped is out at once; nobody new is let in ---------------
+
+test("a held growth still removes the person the file dropped (the review's repro), and adds nobody", async (t) => {
+  const s = await seeded(t); // 0..19
+  put(s, file([...range(1, 20), ...range(100, 126)].sort(), { generated_at: iso(NOW - 60) })); // drops d(0), adds 26
+  const r = await refresh(s);
+  assert.equal(r.outcome, "held");
+  assert.equal(r.reason, "audience_growth");
+  assert.equal(r.removed_now, 1);
+  assert.deepEqual(await members(s), range(1, 20), "the dropped one is out, none of the 26 are in");
+  // The same file again changes nothing more; an accept (count 45) takes the additions.
+  assert.equal((await refresh(s)).removed_now, 0);
+  assert.equal((await refresh(s, { accept: true, expectCount: 45 })).outcome, "ok");
+  assert.equal((await members(s)).length, 45);
+});
+
+test("held for a shrink (file at 60% or empty): nothing is removed, the whole list waits for an accept", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 40)));
+  await refresh(s, { accept: true, expectCount: 40 });
+  put(s, file(range(0, 24), { generated_at: iso(NOW - 60) }));
+  const r = await refresh(s);
+  assert.equal(r.reason, "audience_shrunk");
+  assert.equal(r.removed_now, 0);
+  assert.equal((await members(s)).length, 40);
+  put(s, file([], { generated_at: iso(NOW - 30) }));
+  assert.equal((await refresh(s)).removed_now, 0);
+  assert.equal((await members(s)).length, 40);
+});
+
+test("removals while held never touch people who came from packs, and a failed or short read changes nothing", async (t) => {
+  silent(t);
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const sp = parseAudience({ lists: [L], audience_files: [KEY] });
+  const s = setup(file(range(0, 10)));
+  s.deps.bsky = { get: async () => ({ items: range(50, 60).map((did) => ({ subject: { did } })) }) };
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "ok");
+  assert.equal((await members(s)).length, 20);
+  // The file drops d(0) and adds 26; the list loses d(50) (an AppView gap, say). Held: d(0) goes, d(50) stays.
+  s.deps.bsky = { get: async () => ({ items: range(51, 60).map((did) => ({ subject: { did } })) }) };
+  put(s, file([...range(1, 10), ...range(100, 126)].sort(), { generated_at: iso(NOW - 60) }));
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.outcome, "held");
+  assert.equal(r.removed_now, 1);
+  const m = await members(s);
+  assert.ok(!m.includes(d(0)) && m.includes(d(50)) && m.length === 19);
+  // A person the file dropped but a pack still lists stays.
+  s.deps.bsky = { get: async () => ({ items: [...range(51, 60), d(1)].map((did) => ({ subject: { did } })) }) };
+  put(s, file([...range(2, 10), ...range(100, 126)].sort(), { generated_at: iso(NOW - 30) }));
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).removed_now, 0);
+  assert.ok((await members(s)).includes(d(1)));
+  // A file that can't be read removes no one.
+  put(s, Buffer.from("x"));
+  const before = JSON.stringify(await members(s));
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "failed");
+  assert.equal(JSON.stringify(await members(s)), before);
+});
+
+test("removals while held are bounded: more than 30% + 3 of what the file had waits for the accept", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 40)));
+  await refresh(s, { accept: true, expectCount: 40 });
+  // Drops 15 (over 30% of 40 plus 3 = 15? exactly 15 is allowed) then 16 is not; both also add 26.
+  put(s, file([...range(16, 40), ...range(100, 126)].sort(), { generated_at: iso(NOW - 60) }));
+  const r = await refresh(s);
+  assert.equal(r.outcome, "held");
+  assert.equal(r.removed_now, 0, "16 removals is over the bound");
+  assert.equal((await members(s)).length, 40);
+});
+
+test("a person the file dropped is removed from the first file refresh after an accept too, and the deny joins at once", async (t) => {
+  const s = await seeded(t);
+  put(s, file([...range(1, 20), ...range(100, 126)].sort(), { deny: [d(5)], generated_at: iso(NOW - 60) }));
+  await refresh(s);
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 1);
+});

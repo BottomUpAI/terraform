@@ -103,6 +103,7 @@ export const MEMBERS_SK = "members";
 export const DENIED_SK = "denied";
 export const STATUS_SK = "status";
 export const FILE_DENIED_SK = "filedenied";
+export const FILE_SET_SK = "fileset"; // who the files named at the last accepted refresh
 
 /**
  * The audience part of an app's config, checked and normalised, or null when it
@@ -429,26 +430,57 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   const perAdded = perSource.map((s) => [...s].filter((d) => !prevSet.has(d)).length);
   const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
 
-  if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return finish("held", "audience_too_big", info);
+  // A hold keeps the last good list whole, with one exception, for people the audience *files* dropped: someone the
+  // Simcluster left out (an opt-out, a block of the owner) is simply absent from `dids`, and must not stay for
+  // the days a hold may last. So a held refresh still removes, and only removes, a person who (1) was named by a
+  // file at the last accepted refresh (FILE_SET_SK), (2) is absent now from every file, which were all read
+  // completely (any failed read returned above), and (3) is not in any pack, list or mutuals read. Nobody is
+  // added, and a person who came from a pack never leaves this way (a shrunken pack is the AppView's gap, held).
+  // It is skipped when the files themselves look like a writer fault: the files shrank under 70% of their last
+  // count (or to nothing), or more than 30% + 3 of them would go: those wait for the attended accept.
+  const heldKeepingRemovals = async (reason, over) => {
+    let removedNow = 0;
+    if (files.length > 0 && prev && prevSet.size > 0) {
+      const setItem = await db.get(audiencePk(app), FILE_SET_SK);
+      const was = new Set(Array.isArray(setItem?.dids) ? setItem.dids : []);
+      const fileNow = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
+      const otherNow = new Set(spec.sources.flatMap((s, i) => (s.kind === "file" ? [] : [...perSource[i]])));
+      const gone = [...was].filter((x) => prevSet.has(x) && !fileNow.has(x) && !otherNow.has(x));
+      const writerFault = was.size > 0 && (fileNow.size === 0 || (was.size >= 10 && fileNow.size < Math.ceil(was.size * SHRINK_FLOOR)) || gone.length > was.size * REMOVED_SHARE + REMOVED_SLACK);
+      if (!writerFault && gone.length > 0) {
+        const out = new Set(gone);
+        const kept = [...prevSet].filter((x) => !out.has(x));
+        await db.put({ ...prev, dids: sorted(kept), count: kept.length, built_at: at });
+        await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted([...was].filter((x) => !out.has(x))), count: was.size - out.size, built_at: at });
+        removedNow = gone.length;
+      }
+    }
+    return finish("held", reason, { ...over, ...(files.length > 0 ? { removed_now: removedNow } : {}) });
+  };
+  if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return heldKeepingRemovals("audience_too_big", info);
   // An accept answers the count a person saw held (expect_count), not whatever the lists say a minute later:
   // a result more than max_add away from it, or an accept without it, is held again.
   if (accept && (!Number.isSafeInteger(expectCount) || Math.abs(union.size - expectCount) > spec.max_add)) {
-    return finish("held", "audience_growth", { ...info, accept_refused: true });
+    return heldKeepingRemovals("audience_growth", { ...info, accept_refused: true });
   }
 
   if (!accept) {
     // Shrinking: against the same sources only.
     if (sameSources) {
       const shrunk = counts.some((n, i) => prev.per_source[i] > 0 && (n === 0 || (prev.per_source[i] >= 10 && n < Math.ceil(prev.per_source[i] * SHRINK_FLOOR))));
-      if (shrunk || (prevSet.size > 0 && removed > prevSet.size * REMOVED_SHARE + REMOVED_SLACK)) return finish("held", "audience_shrunk", info);
+      if (shrunk || (prevSet.size > 0 && removed > prevSet.size * REMOVED_SHARE + REMOVED_SLACK)) return heldKeepingRemovals("audience_shrunk", info);
     }
     // Growing: from nothing, or from other sources, every DID is "added", so only a small seed passes alone.
     // Each source may add max_add; all of them together twice that, so five lists can't each add the limit.
-    if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return finish("held", "audience_growth", info);
+    if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return heldKeepingRemovals("audience_growth", info);
   }
-  if (union.size === 0 && prevSet.size > 0 && !accept) return finish("held", "audience_shrunk", info);
+  if (union.size === 0 && prevSet.size > 0 && !accept) return heldKeepingRemovals("audience_shrunk", info);
 
   await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, ...(files.length > 0 ? { file_gen: Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) } : {}) });
+  if (files.length > 0) {
+    const named = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
+    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, built_at: at });
+  }
   // A held denied set (a block list that read shorter) is still a hold for the alarm, though the audience was refreshed.
   if (deniedHeld) return finish(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish("ok", undefined, info);
