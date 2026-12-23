@@ -495,3 +495,20 @@ test("an app's manifest can't carry an audience, or anything else outside its fi
   }
   assert.equal(validateManifest({ ...m, caps: { audience: 1 } }, 100).ok, false);
 });
+
+test("all sources together may add twice max_add, not more", async () => {
+  const g = graph({ lists: { [LIST(1)]: range(0, 10), [LIST(2)]: range(100, 110), [LIST(3)]: range(200, 210) } });
+  const s = setup(g);
+  const sp = parseAudience({ lists: [LIST(1), LIST(2), LIST(3)], max_add: 10, });
+  await refreshApp(s.deps, APP, sp, { sleep: noSleep }); // 30 from nothing: more than 2*10, held
+  assert.equal(await members(s.db), null);
+  await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  g.lists[LIST(1)] = [...range(0, 10), ...range(300, 308)]; // +8
+  g.lists[LIST(2)] = [...range(100, 110), ...range(400, 408)]; // +8
+  g.lists[LIST(3)] = [...range(200, 210), ...range(500, 508)]; // +8: each under 10, 24 in all
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.reason, "audience_growth");
+  assert.equal(r.added, 24);
+  g.lists[LIST(3)] = range(200, 210); // +16 in all
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "ok");
+});
