@@ -104,6 +104,41 @@ variable "apps_config" {
     ]), false)
     error_message = "caps.ai_usd_per_app_month must be a number from 0 to 45 and caps.ai_usd_per_player_day from 0 to 5."
   }
+
+  # An app's audience (platform/src/audience.mjs, parseAudience): the same rules, so a
+  # typo fails the plan here and never reaches the Lambda, which would refuse the whole config.
+  # Only Nathan's config can set it; an app's manifest has no such field.
+  validation {
+    condition = try(alltrue([
+      for app in values(jsondecode(var.apps_config).apps) :
+      !can(app.audience) ? true : (
+        alltrue([for k in keys(app.audience) : contains(["lists", "starter_packs", "mutuals_of", "block_lists", "owner_did", "deny_dids", "max_add"], k)]) &&
+        alltrue([for u in try(app.audience.lists, []) : can(regex("^at://did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})/app\\.bsky\\.graph\\.list/[A-Za-z0-9._~:-]{1,512}$", u))]) &&
+        alltrue([for u in try(app.audience.starter_packs, []) : can(regex("^at://did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})/app\\.bsky\\.graph\\.starterpack/[A-Za-z0-9._~:-]{1,512}$", u))]) &&
+        alltrue([for u in try(app.audience.mutuals_of, []) : can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$", u))]) &&
+        alltrue([for u in try(app.audience.deny_dids, []) : can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$", u))]) &&
+        length(try(app.audience.deny_dids, [])) <= 50 &&
+        length(try(app.audience.lists, [])) + length(try(app.audience.starter_packs, [])) + length(try(app.audience.mutuals_of, [])) <= 12 &&
+        length(try(app.audience.block_lists, [])) <= 12 &&
+        # A block list wins over everything, so every one must be a list the named owner owns.
+        (length(try(app.audience.block_lists, [])) == 0 || (
+          can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$", app.audience.owner_did)) &&
+          alltrue([for u in try(app.audience.block_lists, []) : startswith(u, "at://${try(app.audience.owner_did, "")}/app.bsky.graph.list/") && can(regex("^at://[^/]+/app\\.bsky\\.graph\\.list/[A-Za-z0-9._~:-]{1,512}$", u))])
+        )) &&
+        (!can(app.audience.owner_did) || can(regex("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]{1,253})$", app.audience.owner_did))) &&
+        (!can(app.audience.max_add) || try(app.audience.max_add == floor(app.audience.max_add) && app.audience.max_add >= 0 && app.audience.max_add <= 500, false)) &&
+        # Something to admit or to refuse.
+        (length(try(app.audience.lists, [])) + length(try(app.audience.starter_packs, [])) + length(try(app.audience.mutuals_of, [])) + length(try(app.audience.block_lists, [])) + length(try(app.audience.deny_dids, [])) > 0)
+      )
+    ]), false)
+    error_message = "apps.<name>.audience may only have lists, starter_packs (at:// URIs), mutuals_of, deny_dids (DIDs, at most 50), block_lists with the owner_did that owns every one, and max_add (0 to 500); at most 12 sources; at least one of them."
+  }
+}
+
+variable "apps_alarm_topic_arn" {
+  description = "An SNS topic ARN the audience alarms notify (a held or repeatedly failing audience refresh). Empty: the alarms exist and show in the console, and tell no one."
+  type        = string
+  default     = ""
 }
 
 data "aws_caller_identity" "current" {}
@@ -188,6 +223,15 @@ resource "aws_ssm_parameter" "apps_config" {
   name  = "/apps/config"
   type  = "SecureString"
   value = jsonencode(merge(jsondecode(var.apps_config), { ceilings = local.apps_ceilings }))
+
+  # A standard parameter holds 4 KB. The audience lists are not here (they are in the table),
+  # so this holds a few dozen people at most; at 4000 bytes the plan says so, not SSM's apply.
+  lifecycle {
+    precondition {
+      condition     = length(jsonencode(merge(jsondecode(var.apps_config), { ceilings = local.apps_ceilings }))) <= 4000
+      error_message = "apps_config is over 4000 bytes: an SSM standard parameter holds 4096. Put people in an audience (lists, starter packs, mutuals), not in allowlist_dids."
+    }
+  }
 }
 
 resource "aws_ssm_parameter" "apps_origin_secret" {
@@ -363,4 +407,88 @@ resource "aws_lambda_permission" "apps_platform_url_invoke" {
   function_name            = aws_lambda_function.apps_platform.function_name
   principal                = "*"
   invoked_via_function_url = true
+}
+
+# --- The audience refresh ----------------------------------------------------------------
+#
+# An hour after an hour, the Lambda reads each app's audience sources (public Bluesky lists,
+# starter packs and mutuals, named in apps_config) and stores the members in the table
+# (platform/src/audience.mjs). A refresh that fails, shrinks suspiciously or grows past
+# max_add keeps the last good list and logs outcome "audience_held" or "audience_failed",
+# which the metric filters below count. EventBridge calls the function directly with the event
+# {audience_refresh: {}}; a function URL request can never carry that (handler.mjs).
+resource "aws_cloudwatch_event_rule" "apps_audience" {
+  name                = "apps-audience-refresh"
+  description         = "Hourly refresh of the apps' audiences (lists, starter packs, mutuals) into the table."
+  schedule_expression = "rate(1 hour)"
+}
+
+resource "aws_cloudwatch_event_target" "apps_audience" {
+  rule      = aws_cloudwatch_event_rule.apps_audience.name
+  target_id = "apps-platform"
+  arn       = aws_lambda_function.apps_platform.arn
+  input     = jsonencode({ audience_refresh = {} })
+}
+
+resource "aws_lambda_permission" "apps_audience_events" {
+  statement_id  = "AllowEventBridgeAudienceRefresh"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.apps_platform.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.apps_audience.arn
+}
+
+resource "aws_cloudwatch_log_metric_filter" "apps_audience_held" {
+  name           = "apps-audience-held"
+  log_group_name = aws_cloudwatch_log_group.apps_platform.name
+  pattern        = "{ $.outcome = \"audience_held\" }"
+
+  metric_transformation {
+    name      = "AudienceRefreshHeld"
+    namespace = "AppsPlatform"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "apps_audience_failed" {
+  name           = "apps-audience-failed"
+  log_group_name = aws_cloudwatch_log_group.apps_platform.name
+  pattern        = "{ $.outcome = \"audience_failed\" }"
+
+  metric_transformation {
+    name      = "AudienceRefreshFailed"
+    namespace = "AppsPlatform"
+    value     = "1"
+  }
+}
+
+# Held: a source shrank or grew past its limit, or the list is too big. Needs a person (the runbook).
+resource "aws_cloudwatch_metric_alarm" "apps_audience_held" {
+  alarm_name          = "apps-audience-held"
+  alarm_description   = "An app's audience refresh was held and the last good list is still in use. Look at the status item and accept or fix (platform/AUDIENCE.md)."
+  namespace           = "AppsPlatform"
+  metric_name         = "AudienceRefreshHeld"
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
+}
+
+# Failed three hours running: Bluesky unreachable, or a list deleted. One failure is noise.
+resource "aws_cloudwatch_metric_alarm" "apps_audience_failed" {
+  alarm_name          = "apps-audience-failed"
+  alarm_description   = "An app's audience refresh failed three hours in a row. The last good list is still in use (platform/AUDIENCE.md)."
+  namespace           = "AppsPlatform"
+  metric_name         = "AudienceRefreshFailed"
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
 }
