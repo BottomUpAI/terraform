@@ -441,7 +441,8 @@ resource "aws_lambda_permission" "apps_audience_events" {
 resource "aws_cloudwatch_log_metric_filter" "apps_audience_held" {
   name           = "apps-audience-held"
   log_group_name = aws_cloudwatch_log_group.apps_platform.name
-  pattern        = "{ $.outcome = \"audience_held\" }"
+  # The Lambda log lines are text (a timestamp and request id, then our JSON), so a JSON pattern would not match: a quoted term does.
+  pattern = "\"audience_held\""
 
   metric_transformation {
     name      = "AudienceRefreshHeld"
@@ -453,7 +454,7 @@ resource "aws_cloudwatch_log_metric_filter" "apps_audience_held" {
 resource "aws_cloudwatch_log_metric_filter" "apps_audience_failed" {
   name           = "apps-audience-failed"
   log_group_name = aws_cloudwatch_log_group.apps_platform.name
-  pattern        = "{ $.outcome = \"audience_failed\" }"
+  pattern        = "\"audience_failed\""
 
   metric_transformation {
     name      = "AudienceRefreshFailed"
