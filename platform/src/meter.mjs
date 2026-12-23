@@ -29,6 +29,11 @@ import { playerPk } from "./app.mjs";
 export const RESERVE_OUTPUT_TOKENS = Object.freeze({ low: 2000, medium: 8000, high: 25000, xhigh: 50000, max: 100000 });
 // A text call's image input, counted as this many input tokens.
 export const TEXT_IMAGE_INPUT_TOKENS = 1500;
+// An image call's input image (a recipe with reference "avatar": the moot's avatar
+// at the edit endpoint), counted as this many input tokens at image_in. A deliberate
+// over-estimate of one input image at the endpoint's default fidelity; the settle
+// charges the usage OpenAI reports.
+export const REFERENCE_IMAGE_INPUT_TOKENS = 8000;
 // The typical calls remaining() divides by: a 1,000-byte image prompt at medium,
 // and a 2,000-byte text prompt with the manifest's default 600 output tokens.
 // At the apps.tf prices that is $0.245 an image (20 on a $5 day, the count
@@ -96,18 +101,21 @@ export function loadPrices(env = process.env) {
 /**
  * The most a call can cost, in dollars. `promptChars` is the prompt's UTF-8
  * byte count, each byte counted as an input token.
- * image: bytes at the dearer input price + RESERVE_OUTPUT_TOKENS[quality] at image_out.
+ * image: bytes at the dearer input price + RESERVE_OUTPUT_TOKENS[quality] at image_out,
+ * + `inputImages` (default 0) times REFERENCE_IMAGE_INPUT_TOKENS at image_in.
  * text: (bytes + 1500 for the image input) at text_in + maxTokens at text_out.
  * Throws TypeError on a bad kind, quality, count or prices.
  */
-export function reserveUsd(kind, { promptChars, maxTokens, quality = "medium", prices } = {}) {
+export function reserveUsd(kind, { promptChars, maxTokens, quality = "medium", inputImages = 0, prices } = {}) {
   if (!checkPrices(prices)) throw new TypeError("reserveUsd: prices need text_in, text_out, image_in, image_out");
   if (!Number.isSafeInteger(promptChars) || promptChars < 0) throw new TypeError("reserveUsd: promptChars must be an integer >= 0");
   // Tokens times dollars per million tokens is micro-dollars.
   let micro;
   if (kind === "image") {
     if (!Object.hasOwn(RESERVE_OUTPUT_TOKENS, quality)) throw new TypeError(`reserveUsd: unknown quality ${quality}`);
-    micro = promptChars * Math.max(prices.image_in, prices.text_in) + RESERVE_OUTPUT_TOKENS[quality] * prices.image_out;
+    if (!Number.isSafeInteger(inputImages) || inputImages < 0) throw new TypeError("reserveUsd: inputImages must be an integer >= 0");
+    micro = promptChars * Math.max(prices.image_in, prices.text_in) + RESERVE_OUTPUT_TOKENS[quality] * prices.image_out +
+      inputImages * REFERENCE_IMAGE_INPUT_TOKENS * prices.image_in;
   } else if (kind === "text") {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new TypeError("reserveUsd: maxTokens must be an integer >= 1");
     micro = (promptChars + TEXT_IMAGE_INPUT_TOKENS) * prices.text_in + maxTokens * prices.text_out;

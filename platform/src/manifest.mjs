@@ -1,12 +1,26 @@
 // Manifest v1: the app.json every app publishes. The builder checks the same rules before it
 // publishes; this validator re-checks what the registry holds. Hand-written, no schema library.
+//
+// Two recipe keys are for creatures drawn from a moot, and only for a recipe
+// with kind "image" and input "moot":
+//   reference: "avatar"   the moot's avatar goes to the image model as the image
+//                         input of an edit call (ai.mjs). "avatar" is the only value.
+//   shared: true          one image per moot and recipe, made once and shown to every
+//                         invited player of the app whose own list has that moot
+//                         (ai.mjs). Only true: false or anything else is a problem
+//                         (leave the key out instead). A shared recipe has no
+//                         choices, so nothing a player picks can reach it; with
+//                         input "moot" it already can't use {{posts.themes}}.
+// Each is in the normalized recipe only when present, and `reference` joins
+// template_hash only when present, so a recipe without them hashes as before.
 import { createHash } from "node:crypto";
 
 export const MAX_MANIFEST_BYTES = 32 * 1024;
 
 const MANIFEST_KEYS = new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 const USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
-const RECIPE_KEYS = new Set(["kind", "input", "template", "size", "max_tokens", "choices"]);
+const RECIPE_KEYS = new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
+const REFERENCES = ["avatar"];
 const RECIPE_NAME = /^[a-z0-9_-]{1,32}$/;
 const PARAM_NAME = /^[a-z0-9_]{1,32}$/;
 const IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536"];
@@ -63,6 +77,14 @@ function recipeProblems(name, r, uses, out) {
   if (has("max_tokens") && (kind !== "text" || !isInt(r.max_tokens) || r.max_tokens < 1 || r.max_tokens > 1000)) {
     problems.push(`recipe ${name}: max_tokens is for text only, 1-1000`);
   }
+  const forMootImage = kind === "image" && input === "moot";
+  if (has("reference") && (!forMootImage || !REFERENCES.includes(r.reference))) {
+    problems.push(`recipe ${name}: reference must be avatar, on an image recipe with input moot`);
+  }
+  if (has("shared")) {
+    if (r.shared !== true || !forMootImage) problems.push(`recipe ${name}: shared must be true, on an image recipe with input moot`);
+    if (has("choices")) problems.push(`recipe ${name}: a shared recipe can't have choices`);
+  }
   const params = new Set();
   if (has("choices")) {
     const ch = r.choices;
@@ -99,9 +121,14 @@ function recipeProblems(name, r, uses, out) {
     if (has("choices")) {
       done.choices = Object.fromEntries(Object.entries(r.choices).map(([p, o]) => [p, [...o]]));
     }
+    if (has("reference")) done.reference = r.reference;
+    if (has("shared")) done.shared = true;
     // Over every field that changes what the model is asked; JSON keeps the boundaries unambiguous.
+    // `reference` only when present, so the hash of a recipe without it is unchanged.
+    const hashed = [r.template, kind, input, size, maxTokens];
+    if (has("reference")) hashed.push(r.reference);
     done.template_hash = createHash("sha256")
-      .update(JSON.stringify([r.template, kind, input, size, maxTokens]))
+      .update(JSON.stringify(hashed))
       .digest("hex")
       .slice(0, 16);
     out.push([name, done]);

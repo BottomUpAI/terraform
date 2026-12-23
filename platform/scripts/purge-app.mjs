@@ -9,26 +9,29 @@
 //   - every player partition, app#<name>/player#<did> (store, account, moots,
 //     hidden moots, posts, jobs, gens, motifs, media items, session pointers,
 //     day meters)
+//   - the app's shared partition, app#<name>/shared (the shared per-moot
+//     image items; their objects are under media/<name>/shared/)
 //   - every session whose app is <name> (session#<sha256(cookie)> / session)
 //   - the OAuth client's in-flight items (oauth#state#* / app#<name>,
 //     oauth#session#<name>#*)
-//   - every object under media/<name>/ in the bucket
+//   - every object under media/<name>/ in the bucket (players' and shared)
 // and prints the counts. It keeps registry/<name>.json (the deploy pipeline
 // owns it; disable the app first, or it stays live), the app's signing key at
 // /apps/keys/<name> in SSM, and the month's spend for the app
 // (meter#month#<YYYY-MM> / app#<name>), so a purge never resets a budget.
 // Disable the app (enabled: false) before purging, so nothing writes while it runs.
 import { pathToFileURL } from "node:url";
+import { sharedPk } from "../src/app.mjs";
 import { NAME_RE } from "../src/config.mjs";
 
 /**
  * Purge `name` with a Db (with scan) and an S3 adapter (listObjects, deleteObject).
- * Returns { partitions, items, sessions, oauth, objects }.
+ * Returns { partitions, items, shared, sessions, oauth, objects } (`shared`: shared image items).
  */
 export async function purgeApp({ db, s3, bucket, print = console.log }, name) {
   if (typeof name !== "string" || !NAME_RE.test(name)) throw new Error("purge-app: not an app name");
   if (!bucket) throw new Error("purge-app: no bucket");
-  const counts = { partitions: 0, items: 0, sessions: 0, oauth: 0, objects: 0 };
+  const counts = { partitions: 0, items: 0, shared: 0, sessions: 0, oauth: 0, objects: 0 };
 
   const prefix = `media/${name}/`;
   for (const key of await s3.listObjects(bucket, prefix)) {
@@ -42,6 +45,7 @@ export async function purgeApp({ db, s3, bucket, print = console.log }, name) {
     counts.items += await db.deletePartition(pk);
     counts.partitions++;
   }
+  counts.shared = await db.deletePartition(sharedPk(name));
 
   const oauth = [
     ...(await db.scan({ pkPrefix: "oauth#state#" })).filter((it) => it.sk === `app#${name}`),
@@ -58,7 +62,7 @@ export async function purgeApp({ db, s3, bucket, print = console.log }, name) {
     counts.sessions++;
   }
 
-  print(`purged ${name}: ${counts.partitions} player partitions (${counts.items} items), ${counts.sessions} sessions, ${counts.oauth} oauth items, ${counts.objects} media objects`);
+  print(`purged ${name}: ${counts.partitions} player partitions (${counts.items} items), ${counts.shared} shared images, ${counts.sessions} sessions, ${counts.oauth} oauth items, ${counts.objects} media objects`);
   return counts;
 }
 
