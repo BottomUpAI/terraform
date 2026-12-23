@@ -43,8 +43,8 @@
 // A held refresh keeps the last good list, records its counts in `status`, logs
 // outcome "audience_held" (the alarm in apps.tf watches that) and changes nothing.
 // A person looks at the sources and accepts it with { audience_refresh: { app,
-// accept: true } }, which re-reads the sources and passes only a result no bigger
-// than what was held (plus max_add). The first refresh of an app has no list to
+// accept: true, expect_count: <the count it showed> } }, which re-reads the sources
+// and passes only a result within max_add of that count (an accept without one is held). The first refresh of an app has no list to
 // compare with, so every member counts as added: it is held unless it is small (at
 // most max_add DIDs in all) or accepted: that is the attended seeding. After the
 // sources change in the config, additions are counted against the people already
@@ -176,7 +176,8 @@ async function pages(bsky, nsid, params, pick, ctx) {
     }
     if (r.cursor != null && typeof r.cursor !== "string") throw malformed(nsid);
     cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : undefined;
-    if (!cursor || items.length === 0) return dids;
+    // An empty page with a cursor is not the end: the AppView filters after paging (taken-down accounts).
+    if (!cursor) return dids;
   }
   throw Object.assign(new Error("list too long"), { reason: "appview_failed" });
 }
@@ -226,10 +227,10 @@ const sorted = (set) => [...set].sort();
 /**
  * Refreshes one app's audience. Returns { outcome, ... counts } and never throws
  * on a Bluesky problem. `outcome` is "ok", "held" or "failed". A table failure
- * throws (the caller logs it). `accept` lets a person's decision through a
+ * throws (the caller logs it). `accept` (with `expectCount`, the count the person saw held) lets a person's decision through a
  * growth or shrink hold; it never lets through a failed read or an oversize list.
  */
-export async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
+export async function refreshApp(deps, app, spec, { accept = false, expectCount, unblock = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
   const { db, bsky, clock } = deps;
   const at = clock.now();
   const ctx = { signal: AbortSignal.timeout(deadlineMs), sleep };
@@ -252,8 +253,10 @@ export async function refreshApp(deps, app, spec, { accept = false, sleep = defa
   // read from these very block lists exists), and the refresh is reported as failed or held.
   let deniedCount;
   let blocksTrouble = null;
-  if (spec.block_lists.length > 0 || spec.deny_dids.length > 0) {
-    const denied = new Set(spec.deny_dids);
+  let deniedHeld = null;
+  // (deny_dids are applied from the config itself at sign-in; only the block lists are stored.)
+  if (spec.block_lists.length > 0) {
+    const denied = new Set();
     let denyOk = true;
     for (const uri of spec.block_lists) {
       try {
@@ -269,20 +272,27 @@ export async function refreshApp(deps, app, spec, { accept = false, sleep = defa
       blocksTrouble = ["failed", "audience_failed", { block_lists_unread: true }];
     } else if (itemBytes([...denied]) > MAX_ITEM_BYTES) {
       blocksTrouble = ["failed", "audience_too_big", { denied: denied.size }];
-    } else if (!accept && prevDenied?.sig === blocksSig(spec) && prevDenied.count >= 10 && denied.size < Math.ceil(prevDenied.count * SHRINK_FLOOR)) {
-      // The AppView leaves out some accounts (blocks either way, deletions): a block list that reads much shorter
-      // than it did is held, so it can't quietly let people in.
-      blocksTrouble = ["held", "audience_shrunk", { denied: denied.size, denied_was: prevDenied.count }];
     } else {
-      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(denied), count: denied.size, sig: blocksSig(spec), built_at: at });
-      deniedCount = denied.size;
+      // The denied set only grows by itself. The public AppView may leave an account out of a list it blocks (a block
+      // either way, a deletion), so a shorter read never frees anyone: the people already denied stay denied, new ones
+      // are added at once, and the shortfall is held for a person, who frees them with accept_unblock.
+      const kept = new Set(denied);
+      let freed = 0;
+      if (!unblock && prevDenied?.sig === blocksSig(spec) && Array.isArray(prevDenied.dids)) {
+        for (const d of prevDenied.dids) if (!kept.has(d)) (kept.add(d), freed++);
+      }
+      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(kept), count: kept.size, sig: blocksSig(spec), built_at: at });
+      deniedCount = kept.size;
+      if (freed > 0) blocksTrouble = ["held", "audience_shrunk", { denied: kept.size, denied_would_free: freed }];
+      deniedHeld = blocksTrouble;
+      blocksTrouble = null;
     }
   }
   const blockCounts = deniedCount === undefined ? {} : { denied: deniedCount };
   // The audience itself is not refreshed while a block list is in trouble; the last good list stays.
   if (blocksTrouble) return finish(blocksTrouble[0], blocksTrouble[1], blocksTrouble[2]);
 
-  if (spec.sources.length === 0) return finish("ok", undefined, { count: 0, ...blockCounts });
+  if (spec.sources.length === 0) return deniedHeld ? finish(deniedHeld[0], deniedHeld[1], { count: 0, ...blockCounts, ...deniedHeld[2] }) : finish("ok", undefined, { count: 0, ...blockCounts });
 
   // 2. The sources: all of them, or the last good list stays.
   const perSource = [];
@@ -303,10 +313,10 @@ export async function refreshApp(deps, app, spec, { accept = false, sleep = defa
   const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
 
   if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return finish("held", "audience_too_big", info);
-  // An accept answers the numbers a person saw held, not whatever the lists say a minute later:
-  // a list edited in between that now holds more than the held count plus max_add is held again.
-  if (accept && prevStatus?.outcome === "held" && Number.isSafeInteger(prevStatus.count) && union.size > prevStatus.count + spec.max_add) {
-    return finish("held", "audience_growth", info);
+  // An accept answers the count a person saw held (expect_count), not whatever the lists say a minute later:
+  // a result more than max_add away from it, or an accept without it, is held again.
+  if (accept && (!Number.isSafeInteger(expectCount) || Math.abs(union.size - expectCount) > spec.max_add)) {
+    return finish("held", "audience_growth", { ...info, accept_refused: true });
   }
 
   if (!accept) {
@@ -322,6 +332,8 @@ export async function refreshApp(deps, app, spec, { accept = false, sleep = defa
   if (union.size === 0 && prevSet.size > 0 && !accept) return finish("held", "audience_shrunk", info);
 
   await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at });
+  // A held denied set (a block list that read shorter) is still a hold for the alarm, though the audience was refreshed.
+  if (deniedHeld) return finish(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish("ok", undefined, info);
 }
 
@@ -329,11 +341,11 @@ export async function refreshApp(deps, app, spec, { accept = false, sleep = defa
  * Refreshes every app whose config has an audience, or only `app`. One app's
  * failure never stops the next. Returns { <app>: result } (counts only).
  */
-export async function refreshAudiences(deps, { app, accept = false, sleep } = {}) {
+export async function refreshAudiences(deps, { app, accept = false, expectCount, unblock = false, sleep } = {}) {
   const config = await loadConfig(deps.ssm, deps.clock, deps.env.CONFIG_PARAM);
   const out = {};
   if (!config) return { error: "config unreadable" };
-  if (accept && typeof app !== "string") return { error: "accept needs an app" };
+  if ((accept || unblock) && typeof app !== "string") return { error: "accept needs an app" };
   // One budget for all apps, under the Lambda's 300 s: an app that gets under 10 s of it is skipped and says so.
   const end = Date.now() + 240_000;
   for (const [name, a] of Object.entries(config.apps)) {
@@ -345,7 +357,7 @@ export async function refreshAudiences(deps, { app, accept = false, sleep } = {}
       continue;
     }
     try {
-      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, sleep, deadlineMs: left });
+      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, expectCount, unblock: unblock === true, sleep, deadlineMs: left });
     } catch {
       log({ at: new Date(deps.clock.now() * 1000).toISOString(), app: name, call: "audience refresh", outcome: "audience_failed", reason: "store_failed" });
       out[name] = { outcome: "failed", reason: "store_failed" };

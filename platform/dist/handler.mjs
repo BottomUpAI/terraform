@@ -19942,7 +19942,7 @@ async function pages(bsky, nsid, params, pick, ctx) {
     }
     if (r.cursor != null && typeof r.cursor !== "string") throw malformed(nsid);
     cursor = typeof r.cursor === "string" && r.cursor !== "" ? r.cursor : void 0;
-    if (!cursor || items.length === 0) return dids;
+    if (!cursor) return dids;
   }
   throw Object.assign(new Error("list too long"), { reason: "appview_failed" });
 }
@@ -19960,7 +19960,7 @@ async function mutualsOf(bsky, did, ctx) {
 }
 var sourceMembers = (bsky, s, ctx) => s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
 var sorted = (set) => [...set].sort();
-async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
+async function refreshApp(deps, app, spec, { accept = false, expectCount, unblock = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
   const { db, bsky, clock } = deps;
   const at = clock.now();
   const ctx = { signal: AbortSignal.timeout(deadlineMs), sleep };
@@ -19978,8 +19978,9 @@ async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSlee
   };
   let deniedCount;
   let blocksTrouble = null;
-  if (spec.block_lists.length > 0 || spec.deny_dids.length > 0) {
-    const denied = new Set(spec.deny_dids);
+  let deniedHeld = null;
+  if (spec.block_lists.length > 0) {
+    const denied = /* @__PURE__ */ new Set();
     let denyOk = true;
     for (const uri of spec.block_lists) {
       try {
@@ -19994,16 +19995,22 @@ async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSlee
       blocksTrouble = ["failed", "audience_failed", { block_lists_unread: true }];
     } else if (itemBytes([...denied]) > MAX_ITEM_BYTES) {
       blocksTrouble = ["failed", "audience_too_big", { denied: denied.size }];
-    } else if (!accept && prevDenied?.sig === blocksSig(spec) && prevDenied.count >= 10 && denied.size < Math.ceil(prevDenied.count * SHRINK_FLOOR)) {
-      blocksTrouble = ["held", "audience_shrunk", { denied: denied.size, denied_was: prevDenied.count }];
     } else {
-      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(denied), count: denied.size, sig: blocksSig(spec), built_at: at });
-      deniedCount = denied.size;
+      const kept2 = new Set(denied);
+      let freed = 0;
+      if (!unblock && prevDenied?.sig === blocksSig(spec) && Array.isArray(prevDenied.dids)) {
+        for (const d of prevDenied.dids) if (!kept2.has(d)) kept2.add(d), freed++;
+      }
+      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(kept2), count: kept2.size, sig: blocksSig(spec), built_at: at });
+      deniedCount = kept2.size;
+      if (freed > 0) blocksTrouble = ["held", "audience_shrunk", { denied: kept2.size, denied_would_free: freed }];
+      deniedHeld = blocksTrouble;
+      blocksTrouble = null;
     }
   }
   const blockCounts = deniedCount === void 0 ? {} : { denied: deniedCount };
   if (blocksTrouble) return finish2(blocksTrouble[0], blocksTrouble[1], blocksTrouble[2]);
-  if (spec.sources.length === 0) return finish2("ok", void 0, { count: 0, ...blockCounts });
+  if (spec.sources.length === 0) return deniedHeld ? finish2(deniedHeld[0], deniedHeld[1], { count: 0, ...blockCounts, ...deniedHeld[2] }) : finish2("ok", void 0, { count: 0, ...blockCounts });
   const perSource = [];
   try {
     for (const s of spec.sources) perSource.push(await sourceMembers(bsky, s, ctx));
@@ -20021,8 +20028,8 @@ async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSlee
   const perAdded = perSource.map((s) => [...s].filter((d) => !prevSet.has(d)).length);
   const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
   if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return finish2("held", "audience_too_big", info);
-  if (accept && prevStatus?.outcome === "held" && Number.isSafeInteger(prevStatus.count) && union.size > prevStatus.count + spec.max_add) {
-    return finish2("held", "audience_growth", info);
+  if (accept && (!Number.isSafeInteger(expectCount) || Math.abs(union.size - expectCount) > spec.max_add)) {
+    return finish2("held", "audience_growth", { ...info, accept_refused: true });
   }
   if (!accept) {
     if (sameSources) {
@@ -20033,13 +20040,14 @@ async function refreshApp(deps, app, spec, { accept = false, sleep = defaultSlee
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return finish2("held", "audience_shrunk", info);
   await db.put({ pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at });
+  if (deniedHeld) return finish2(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish2("ok", void 0, info);
 }
-async function refreshAudiences(deps, { app, accept = false, sleep } = {}) {
+async function refreshAudiences(deps, { app, accept = false, expectCount, unblock = false, sleep } = {}) {
   const config = await loadConfig(deps.ssm, deps.clock, deps.env.CONFIG_PARAM);
   const out = {};
   if (!config) return { error: "config unreadable" };
-  if (accept && typeof app !== "string") return { error: "accept needs an app" };
+  if ((accept || unblock) && typeof app !== "string") return { error: "accept needs an app" };
   const end = Date.now() + 24e4;
   for (const [name, a] of Object.entries(config.apps)) {
     if (app !== void 0 && name !== app || !a.audience) continue;
@@ -20050,7 +20058,7 @@ async function refreshAudiences(deps, { app, accept = false, sleep } = {}) {
       continue;
     }
     try {
-      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, sleep, deadlineMs: left });
+      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, expectCount, unblock: unblock === true, sleep, deadlineMs: left });
     } catch {
       log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: name, call: "audience refresh", outcome: "audience_failed", reason: "store_failed" });
       out[name] = { outcome: "failed", reason: "store_failed" };
@@ -35972,8 +35980,13 @@ function createHandler(makePlatform) {
     if (event?.requestContext?.http) return toUrlResult(await platform.handle(fromUrlEvent(event)));
     if (typeof event?.worker === "string") return void await platform.work(event);
     if (event && typeof event.audience_refresh === "object" && event.audience_refresh !== null && !Array.isArray(event.audience_refresh)) {
-      const { app, accept } = event.audience_refresh;
-      return platform.audiences({ ...typeof app === "string" ? { app } : {}, accept: accept === true });
+      const { app, accept, expect_count: expectCount, accept_unblock: unblock } = event.audience_refresh;
+      return platform.audiences({
+        ...typeof app === "string" ? { app } : {},
+        accept: accept === true,
+        ...Number.isSafeInteger(expectCount) ? { expectCount } : {},
+        unblock: unblock === true
+      });
     }
   };
 }

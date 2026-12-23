@@ -168,7 +168,7 @@ test("the first refresh of a big list is held until a person accepts it; a small
   assert.equal(held.reason, "audience_growth");
   assert.equal(await members(s.db), null, "nothing stored");
   assert.equal((await status(s.db)).fail_streak, 1);
-  const ok = await refreshApp(s.deps, APP, spec(), { accept: true, sleep: noSleep });
+  const ok = await refreshApp(s.deps, APP, spec(), { accept: true, expectCount: 26, sleep: noSleep });
   assert.equal(ok.outcome, "ok");
   assert.equal((await members(s.db)).length, 26);
   assert.equal((await status(s.db)).fail_streak, 0);
@@ -181,7 +181,7 @@ test("a source that gains more than max_add at once is held, the last good list 
   const g = graph({ lists: { [LIST(1)]: range(0, 20), [LIST(2)]: range(100, 110) } });
   const s = setup(g);
   const sp = parseAudience({ lists: [LIST(1), LIST(2)] });
-  await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 30, sleep: noSleep });
   g.lists[LIST(1)] = [...range(0, 20), ...range(500, 526)]; // +26 from one list
   const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
   assert.equal(r.outcome, "held");
@@ -195,7 +195,7 @@ test("a source that gains more than max_add at once is held, the last good list 
   // And a bigger jump passes only when accepted.
   g.lists[LIST(1)] = [...range(0, 20), ...range(500, 525), ...range(600, 700)];
   assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "held");
-  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep })).outcome, "ok");
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 155, sleep: noSleep })).outcome, "ok");
   assert.equal((await members(s.db)).length, 155);
 });
 
@@ -203,7 +203,7 @@ test("a source that shrinks below 70% (or to nothing) is held and the last good 
   const g = graph({ lists: { [LIST(1)]: range(0, 20), [LIST(2)]: range(100, 120) } });
   const s = setup(g);
   const sp = parseAudience({ lists: [LIST(1), LIST(2)] });
-  await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 40, sleep: noSleep });
   g.lists[LIST(2)] = range(100, 113); // 20 -> 13, 65%
   const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
   assert.equal(r.reason, "audience_shrunk");
@@ -223,7 +223,7 @@ test("a list that churns past 30% is held even when no one source shrank much", 
   const g = graph({ lists: { [LIST(1)]: range(0, 20), [LIST(2)]: range(0, 20) } });
   const s = setup(g);
   const sp = parseAudience({ lists: [LIST(1), LIST(2)] });
-  await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 20, sleep: noSleep });
   g.lists[LIST(1)] = range(0, 14);
   g.lists[LIST(2)] = range(0, 14);
   // 6 gone of 20: 6 <= 0.3*20+3: fine. 10 gone: held.
@@ -231,7 +231,7 @@ test("a list that churns past 30% is held even when no one source shrank much", 
   const g2 = graph({ lists: { [LIST(1)]: range(0, 40), [LIST(2)]: range(40, 80) } });
   const s2 = setup(g2);
   const sp2 = parseAudience({ lists: [LIST(1), LIST(2)], max_add: 100 });
-  await refreshApp(s2.deps, APP, sp2, { accept: true, sleep: noSleep });
+  await refreshApp(s2.deps, APP, sp2, { accept: true, expectCount: 80, sleep: noSleep });
   g2.lists[LIST(1)] = range(8, 40); // 32 of 40 = 80%
   g2.lists[LIST(2)] = range(48, 80); // 80%: 16 gone of 80 = 20% -> ok
   assert.equal((await refreshApp(s2.deps, APP, sp2, { sleep: noSleep })).outcome, "ok");
@@ -255,7 +255,7 @@ test("a source that can't be read keeps the last good list and counts the failur
   const g = graph({ lists: { [LIST(1)]: range(0, 20), [LIST(2)]: range(30, 40) } });
   const s = setup(g);
   const sp = parseAudience({ lists: [LIST(1), LIST(2)] });
-  await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 30, sleep: noSleep });
   for (const [name, fail] of [
     ["a 500", (nsid, p) => { if (p.list === LIST(2)) throw new Error("AppView answered 500"); }],
     ["a deleted list", (nsid, p) => { if (p.list === LIST(2)) throw new Error("AppView answered 400"); }],
@@ -308,7 +308,7 @@ test("a list that never ends, an answer of the wrong shape, and a pack without a
 test("an audience over the fixed size is held, even when accepted", async () => {
   const g = graph({ lists: { [LIST(1)]: range(0, MAX_MEMBERS + 1) } });
   const s = setup(g);
-  const r = await refreshApp(s.deps, APP, spec({ max_add: 500 }), { accept: true, sleep: noSleep });
+  const r = await refreshApp(s.deps, APP, spec({ max_add: 500 }), { accept: true, expectCount: MAX_MEMBERS + 1, sleep: noSleep });
   assert.equal(r.reason, "audience_too_big");
   assert.equal(await members(s.db), null);
 });
@@ -318,18 +318,18 @@ test("a block list he owns is stored on its own and survives a held or failed au
   const s = setup(g);
   const sp = parseAudience({ lists: [LIST(1)], block_lists: [OWN_LIST(1)], owner_did: OWNER, deny_dids: [d(4)] });
   await refreshApp(s.deps, APP, sp, { sleep: noSleep });
-  assert.deepEqual((await s.db.get(audiencePk(APP), DENIED_SK)).dids.sort(), [d(3), d(4)].sort());
+  assert.deepEqual((await s.db.get(audiencePk(APP), DENIED_SK)).dids, [d(3)], "only the block list is stored; deny_dids come from the config");
   // The source breaks, and the block list gains someone: the new denial is stored anyway.
   g.lists[OWN_LIST(1)] = [d(3), d(5)];
   g.fail = (nsid, p) => { if (p.list === LIST(1)) throw new Error("down"); };
   assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "failed");
-  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).dids.length, 3);
+  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).dids.length, 2);
   // The block list can't be read: the last denied set stays, and the refresh says it failed (and the audience is not refreshed).
   g.fail = (nsid, p) => { if (p.list === OWN_LIST(1)) throw new Error("down"); };
   const bad = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
   assert.equal(bad.outcome, "failed");
   assert.equal(bad.block_lists_unread, true);
-  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).dids.length, 3);
+  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).dids.length, 2);
 });
 
 test("a block list that has never been read fails the refresh (nothing stored, nothing admitted)", async () => {
@@ -366,7 +366,7 @@ test("refresh logs and the stored status carry counts only, never a DID or handl
   const s = setup(g);
   const sp = parseAudience({ lists: [LIST(1)], block_lists: [OWN_LIST(1)], owner_did: OWNER });
   await refreshApp(s.deps, APP, sp, { sleep: noSleep });
-  await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 30, sleep: noSleep });
   assert.ok(lines.length >= 2);
   for (const l of lines) {
     assert.doesNotMatch(l, /did:|at:\/\/|someone\.test/, l);
@@ -467,11 +467,13 @@ test("the scheduled event refreshes; a function URL event can't", async () => {
   const platform = { handle: async (r) => (seen.push(["handle", r]), { status: 200, headers: {}, body: "" }), work: async () => seen.push(["work"]), audiences: async (o) => (seen.push(["audiences", o]), { ok: true }) };
   const handler = createHandler(() => platform);
   assert.deepEqual(await handler({ audience_refresh: {} }), { ok: true });
-  assert.deepEqual(seen.pop(), ["audiences", { accept: false }]);
-  await handler({ audience_refresh: { app: "booth-six", accept: true } });
-  assert.deepEqual(seen.pop(), ["audiences", { app: "booth-six", accept: true }]);
+  assert.deepEqual(seen.pop(), ["audiences", { accept: false, unblock: false }]);
+  await handler({ audience_refresh: { app: "booth-six", accept: true, expect_count: 700, accept_unblock: true } });
+  assert.deepEqual(seen.pop(), ["audiences", { app: "booth-six", accept: true, expectCount: 700, unblock: true }]);
+  await handler({ audience_refresh: { app: "booth-six", accept: true, expect_count: "700" } });
+  assert.deepEqual(seen.pop(), ["audiences", { app: "booth-six", accept: true, unblock: false }]);
   await handler({ audience_refresh: { app: 5, accept: "yes" } });
-  assert.deepEqual(seen.pop(), ["audiences", { accept: false }]);
+  assert.deepEqual(seen.pop(), ["audiences", { accept: false, unblock: false }]);
   // Nothing for a malformed event.
   for (const ev of [{ audience_refresh: null }, { audience_refresh: [] }, { audience_refresh: "x" }, {}]) {
     assert.equal(await handler(ev), undefined);
@@ -507,7 +509,7 @@ test("all sources together may add twice max_add, not more", async () => {
   const sp = parseAudience({ lists: [LIST(1), LIST(2), LIST(3)], max_add: 10, });
   await refreshApp(s.deps, APP, sp, { sleep: noSleep }); // 30 from nothing: more than 2*10, held
   assert.equal(await members(s.db), null);
-  await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 30, sleep: noSleep });
   g.lists[LIST(1)] = [...range(0, 10), ...range(300, 308)]; // +8
   g.lists[LIST(2)] = [...range(100, 110), ...range(400, 408)]; // +8
   g.lists[LIST(3)] = [...range(200, 210), ...range(500, 508)]; // +8: each under 10, 24 in all
@@ -539,7 +541,7 @@ test("a block list added to the config but unreadable never opens the audience t
   assert.equal(settings.allowlist.has(d(35)), false, "the audience admits no one until the block lists are read");
   // Once it can be read, BAD is denied and the others are in.
   g.lists[OWN_LIST(9)] = [BAD];
-  assert.equal((await refreshApp(s.deps, APP, second, { accept: true, sleep: noSleep })).outcome, "ok");
+  assert.equal((await refreshApp(s.deps, APP, second, { accept: true, expectCount: 20, sleep: noSleep })).outcome, "ok");
   s.clock.advance(61);
   const after = withAudience({ allowlist: new Set() }, second, await loadAudience(s.db, s.clock, APP));
   assert.equal(after.allowlist.has(BAD), false);
@@ -557,7 +559,7 @@ test("a block list that suddenly reads much shorter is held, not stored (the App
   assert.equal(r.outcome, "held");
   assert.equal(r.reason, "audience_shrunk");
   assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).count, 20, "the longer denied set stays");
-  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep })).outcome, "ok");
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 5, unblock: true, sleep: noSleep })).outcome, "ok");
   assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).count, 10);
 });
 
@@ -577,11 +579,11 @@ test("an accept answers what was held: a list that grew a lot since is held agai
   assert.equal(held.outcome, "held");
   assert.equal(held.count, 60);
   g.lists[LIST(1)] = range(0, 400); // edited after he looked
-  const again = await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep });
+  const again = await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 60, sleep: noSleep });
   assert.equal(again.outcome, "held");
   assert.equal(await members(s.db), null);
   g.lists[LIST(1)] = range(0, 70); // within max_add of what he saw
-  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep })).outcome, "ok");
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 60, sleep: noSleep })).outcome, "ok");
 });
 
 test("reordering the sources in the config is not a change of sources and shrinks nothing", async (t) => {
@@ -605,7 +607,7 @@ test("an audience too big for a table item is held whatever the DIDs look like",
   const long = (n) => `did:web:${"a".repeat(240)}${n}.example`;
   const g = graph({ lists: { [LIST(1)]: Array.from({ length: 1500 }, (_, i) => long(i)) } });
   const s = setup(g);
-  const r = await refreshApp(s.deps, APP, spec({ max_add: 500 }), { accept: true, sleep: noSleep });
+  const r = await refreshApp(s.deps, APP, spec({ max_add: 500 }), { accept: true, expectCount: 1500, sleep: noSleep });
   assert.equal(r.reason, "audience_too_big");
   assert.equal(await members(s.db), null);
 });
@@ -622,4 +624,77 @@ test("several apps share one budget: an app that finds under 10 s of it left is 
   const out = await refreshAudiences(p.deps, { sleep: noSleep });
   assert.deepEqual(out[APP], { outcome: "failed", reason: "audience_failed", skipped: true });
   assert.ok(lines.some((l) => l.includes("audience_failed")));
+});
+
+test("a person who leaves the block list's read (say, by blocking the owner) stays denied; new names are added at once; only accept_unblock frees anyone", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const g = graph({ lists: { [LIST(1)]: range(0, 5), [OWN_LIST(1)]: [d(1), d(2), d(3)] } });
+  const s = setup(g);
+  const sp = parseAudience({ lists: [LIST(1)], block_lists: [OWN_LIST(1)], owner_did: OWNER });
+  await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).count, 3);
+  // d(1) vanishes from the read (3 entries, no 10 to shrink from), and d(4) is added.
+  g.lists[OWN_LIST(1)] = [d(2), d(3), d(4)];
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.outcome, "held");
+  assert.equal(r.reason, "audience_shrunk");
+  assert.equal(r.denied_would_free, 1);
+  assert.deepEqual((await s.db.get(audiencePk(APP), DENIED_SK)).dids, [d(1), d(2), d(3), d(4)].sort());
+  // A plain accept does not free them either.
+  const acc = await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 5, sleep: noSleep });
+  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).count, 4);
+  assert.equal(acc.outcome, "held");
+  // accept_unblock does.
+  await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 5, unblock: true, sleep: noSleep });
+  assert.deepEqual((await s.db.get(audiencePk(APP), DENIED_SK)).dids, [d(2), d(3), d(4)].sort());
+  // Removing a name from deny_dids in the config is the owner's own act and frees it at once (it was never stored).
+  const { withAudience } = await import("../src/audience.mjs");
+  const withDeny = parseAudience({ lists: [LIST(1)], block_lists: [OWN_LIST(1)], owner_did: OWNER, deny_dids: [d(7)] });
+  const without = parseAudience({ lists: [LIST(1)], block_lists: [OWN_LIST(1)], owner_did: OWNER });
+  await refreshApp(s.deps, APP, without, { sleep: noSleep });
+  const stored = await loadAudience(s.db, s.clock, APP);
+  stored.members.add(d(7));
+  assert.equal(withAudience({ allowlist: new Set() }, withDeny, stored).allowlist.has(d(7)), false);
+  assert.equal(withAudience({ allowlist: new Set() }, without, stored).allowlist.has(d(7)), true);
+});
+
+test("a block list of nine that reads as nothing is held, not stored", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const g = graph({ lists: { [LIST(1)]: range(0, 5), [OWN_LIST(1)]: range(100, 109) } });
+  const s = setup(g);
+  const sp = parseAudience({ lists: [LIST(1)], block_lists: [OWN_LIST(1)], owner_did: OWNER });
+  await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  g.lists[OWN_LIST(1)] = [];
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.outcome, "held");
+  assert.equal((await s.db.get(audiencePk(APP), DENIED_SK)).count, 9);
+});
+
+test("an accept needs the count the person saw: none, a stale one or a repeat does not open the door", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const g = graph({ lists: { [LIST(1)]: range(0, 100) } });
+  const s = setup(g);
+  const sp = parseAudience({ lists: [LIST(1)], max_add: 25 });
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).outcome, "held"); // saw 100
+  g.lists[LIST(1)] = range(0, 3000); // edited since, then an hourly run
+  assert.equal((await refreshApp(s.deps, APP, sp, { sleep: noSleep })).count, 3000);
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, sleep: noSleep })).outcome, "held", "no expect_count");
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 100, sleep: noSleep })).outcome, "held", "the person saw 100");
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 100, sleep: noSleep })).outcome, "held", "and again");
+  assert.equal(await members(s.db), null);
+  g.lists[LIST(1)] = range(0, 110);
+  assert.equal((await refreshApp(s.deps, APP, sp, { accept: true, expectCount: 100, sleep: noSleep })).outcome, "ok");
+  // An accept that comes after a failed run, with no held status, still needs its number.
+  const s2 = setup(graph({ lists: { [LIST(1)]: range(0, 4000) } }));
+  assert.equal((await refreshApp(s2.deps, APP, spec({ max_add: 500 }), { accept: true, sleep: noSleep })).outcome, "held");
+});
+
+test("an empty page with a cursor is not the end of a list", async () => {
+  const g = graph({ lists: { [LIST(1)]: range(0, 3) } });
+  let n = 0;
+  const get = g.get.bind(g);
+  g.get = async (nsid, params, o) => (nsid === "app.bsky.graph.getList" && n++ === 0 ? { items: [], cursor: "1" } : get(nsid, { ...params, cursor: undefined }, o));
+  const s = setup(g);
+  const r = await refreshApp(s.deps, APP, spec(), { sleep: noSleep });
+  assert.equal(r.count, 3);
 });
