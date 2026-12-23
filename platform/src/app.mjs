@@ -50,6 +50,12 @@ const sha256 = (s) => createHash("sha256").update(s).digest();
 /** The partition that holds everything one player has in one app. */
 export const playerPk = (app, did) => `app#${app}/player#${did}`;
 
+/**
+ * The partition of an app's shared per-moot images (ai.mjs, media.mjs). No
+ * player's partition can be it: theirs end in /player#<did>, this in /shared.
+ */
+export const sharedPk = (app) => `app#${app}/shared`;
+
 /** Where a session lives: keyed by a hash of the cookie, so the Db never holds the cookie itself. */
 export const sessionPk = (cookie) => `session#${sha256(cookie).toString("hex")}`;
 

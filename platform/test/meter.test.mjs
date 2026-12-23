@@ -11,6 +11,7 @@ import {
   loadPrices,
   remaining,
   reserve,
+  REFERENCE_IMAGE_INPUT_TOKENS,
   reserveUsd,
   settle,
   toMicro,
@@ -307,6 +308,16 @@ test("reserveUsd: image and text reserves", () => {
   assert.throws(() => reserveUsd("video", { promptChars: 1, prices: PRICES }), TypeError);
   assert.throws(() => reserveUsd("image", { promptChars: 1, quality: "auto", prices: PRICES }), TypeError);
   assert.throws(() => reserveUsd("text", { promptChars: 1, maxTokens: 1, prices: null }), TypeError);
+});
+
+test("reserveUsd: an image call's input image adds REFERENCE_IMAGE_INPUT_TOKENS at image_in", () => {
+  assert.equal(REFERENCE_IMAGE_INPUT_TOKENS, 8000);
+  // 245,000 as above, + 8000 tokens at $5.
+  assert.equal(toMicro(reserveUsd("image", { promptChars: 1000, quality: "medium", inputImages: 1, prices: PRICES })), 285_000);
+  assert.equal(toMicro(reserveUsd("image", { promptChars: 1000, quality: "medium", inputImages: 0, prices: PRICES })), 245_000);
+  for (const bad of [-1, 1.5, "1", null, NaN]) {
+    assert.throws(() => reserveUsd("image", { promptChars: 1, inputImages: bad, prices: PRICES }), TypeError, String(bad));
+  }
 });
 
 test("loadPrices and the UTC period strings", () => {

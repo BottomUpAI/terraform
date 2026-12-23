@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { validateManifest } from "../src/manifest.mjs";
 
@@ -202,6 +203,47 @@ test("a recipe named like an object prototype member is kept as data", () => {
   );
   assert.deepEqual(Object.keys(m.recipes), ["__proto__"]);
   assert.equal(Object.getPrototypeOf(m.recipes), Object.prototype);
+});
+
+test("reference and shared: on image recipes with input moot only", () => {
+  const portrait = { kind: "image", input: "moot", template: "A creature drawn from this picture, shaped by {{moot.motifs}}." };
+  const withPortrait = (r) => edit((m) => (m.recipes.portrait = { ...portrait, ...r }));
+  const problems = (r) => bad(withPortrait(r));
+  const REF = "recipe portrait: reference must be avatar, on an image recipe with input moot";
+  const SHARED = "recipe portrait: shared must be true, on an image recipe with input moot";
+  const CHOICES = "recipe portrait: a shared recipe can't have choices";
+  for (const [label, r, want] of [
+    ["reference other", { reference: "banner" }, REF],
+    ["reference true", { reference: true }, REF],
+    ["reference on text", { kind: "text", reference: "avatar" }, REF],
+    ["reference on posts", { input: "player.posts", template: "x {{posts.themes}}", reference: "avatar" }, REF],
+    ["reference on none", { input: "none", template: "x", reference: "avatar" }, REF],
+    ["shared false", { shared: false }, SHARED],
+    ["shared a string", { shared: "true" }, SHARED],
+    ["shared 1", { shared: 1 }, SHARED],
+    ["shared on text", { kind: "text", shared: true }, SHARED],
+    ["shared on posts", { input: "player.posts", template: "x {{posts.themes}}", shared: true }, SHARED],
+    ["shared on none", { input: "none", template: "x", shared: true }, SHARED],
+    ["shared with choices", { shared: true, choices: { mood: ["calm"] } }, CHOICES],
+    ["shared with choices, no slot", { shared: true, choices: { mood: ["calm"] }, template: "x {{params.mood}}" }, CHOICES],
+  ]) {
+    assert.ok(problems(r).includes(want), `${label}: ${problems(r).join("; ")}`);
+  }
+  // posts.themes stays impossible in a moot recipe, shared or not.
+  assert.ok(problems({ shared: true, template: "x {{posts.themes}}" }).includes("recipe portrait: template has a slot it may not use"));
+  // Accepted, and kept in the normalized recipe only when present.
+  const m = good(withPortrait({ reference: "avatar", shared: true }));
+  assert.equal(m.recipes.portrait.reference, "avatar");
+  assert.equal(m.recipes.portrait.shared, true);
+  assert.equal("reference" in m.recipes.creature, false);
+  assert.equal("shared" in m.recipes.creature, false);
+  good(withPortrait({ reference: "avatar" }));
+  good(withPortrait({ shared: true }));
+  // template_hash: unchanged without reference (so existing gens stay), changed with it; shared doesn't enter it.
+  const plain = good(withPortrait({})).recipes.portrait.template_hash;
+  assert.equal(plain, createHash("sha256").update(JSON.stringify([portrait.template, "image", "moot", "1024x1024", null])).digest("hex").slice(0, 16));
+  assert.equal(good(withPortrait({ shared: true })).recipes.portrait.template_hash, plain);
+  assert.notEqual(good(withPortrait({ reference: "avatar" })).recipes.portrait.template_hash, plain);
 });
 
 test("a missing or malformed byte length fails closed", () => {

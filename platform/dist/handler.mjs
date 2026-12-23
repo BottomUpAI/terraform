@@ -5609,7 +5609,7 @@ var require_formdata = __commonJS({
     var { File: NativeFile } = __require("node:buffer");
     var nodeUtil = __require("node:util");
     var File = globalThis.File ?? NativeFile;
-    var FormData = class _FormData {
+    var FormData2 = class _FormData {
       constructor(form) {
         webidl.util.markAsUncloneable(this);
         if (form !== void 0) {
@@ -5711,8 +5711,8 @@ var require_formdata = __commonJS({
         return `FormData ${output.slice(output.indexOf("]") + 2)}`;
       }
     };
-    iteratorMixin("FormData", FormData, kState, "name", "value");
-    Object.defineProperties(FormData.prototype, {
+    iteratorMixin("FormData", FormData2, kState, "name", "value");
+    Object.defineProperties(FormData2.prototype, {
       append: kEnumerableProperty,
       delete: kEnumerableProperty,
       get: kEnumerableProperty,
@@ -5740,7 +5740,7 @@ var require_formdata = __commonJS({
       }
       return { name, value };
     }
-    module.exports = { FormData, makeEntry };
+    module.exports = { FormData: FormData2, makeEntry };
   }
 });
 
@@ -6010,7 +6010,7 @@ var require_body = __commonJS({
       extractMimeType,
       utf8DecodeBytes
     } = require_util2();
-    var { FormData } = require_formdata();
+    var { FormData: FormData2 } = require_formdata();
     var { kState } = require_symbols2();
     var { webidl } = require_webidl();
     var { Blob: Blob2 } = __require("node:buffer");
@@ -6230,13 +6230,13 @@ Content-Type: ${value.type || "application/octet-stream"}\r
                   if (parsed === "failure") {
                     throw new TypeError("Failed to parse body as FormData.");
                   }
-                  const fd = new FormData();
+                  const fd = new FormData2();
                   fd[kState] = parsed;
                   return fd;
                 }
                 case "application/x-www-form-urlencoded": {
                   const entries = new URLSearchParams(value.toString());
-                  const fd = new FormData();
+                  const fd = new FormData2();
                   for (const [name, value2] of entries) {
                     fd.append(name, value2);
                   }
@@ -13007,7 +13007,7 @@ var require_response = __commonJS({
     } = require_constants3();
     var { kState, kHeaders } = require_symbols2();
     var { webidl } = require_webidl();
-    var { FormData } = require_formdata();
+    var { FormData: FormData2 } = require_formdata();
     var { URLSerializer } = require_data_url();
     var { kConstruct } = require_symbols();
     var assert2 = __require("node:assert");
@@ -13320,7 +13320,7 @@ var require_response = __commonJS({
       ReadableStream
     );
     webidl.converters.FormData = webidl.interfaceConverter(
-      FormData
+      FormData2
     );
     webidl.converters.URLSearchParams = webidl.interfaceConverter(
       URLSearchParams
@@ -19791,7 +19791,8 @@ import { createHash } from "node:crypto";
 var MAX_MANIFEST_BYTES = 32 * 1024;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
-var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices"]);
+var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
+var REFERENCES = ["avatar"];
 var RECIPE_NAME = /^[a-z0-9_-]{1,32}$/;
 var PARAM_NAME = /^[a-z0-9_]{1,32}$/;
 var IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536"];
@@ -19837,6 +19838,14 @@ function recipeProblems(name, r, uses5, out) {
   if (has("max_tokens") && (kind !== "text" || !isInt(r.max_tokens) || r.max_tokens < 1 || r.max_tokens > 1e3)) {
     problems.push(`recipe ${name}: max_tokens is for text only, 1-1000`);
   }
+  const forMootImage = kind === "image" && input === "moot";
+  if (has("reference") && (!forMootImage || !REFERENCES.includes(r.reference))) {
+    problems.push(`recipe ${name}: reference must be avatar, on an image recipe with input moot`);
+  }
+  if (has("shared")) {
+    if (r.shared !== true || !forMootImage) problems.push(`recipe ${name}: shared must be true, on an image recipe with input moot`);
+    if (has("choices")) problems.push(`recipe ${name}: a shared recipe can't have choices`);
+  }
   const params = /* @__PURE__ */ new Set();
   if (has("choices")) {
     const ch = r.choices;
@@ -19873,7 +19882,11 @@ function recipeProblems(name, r, uses5, out) {
     if (has("choices")) {
       done.choices = Object.fromEntries(Object.entries(r.choices).map(([p, o]) => [p, [...o]]));
     }
-    done.template_hash = createHash("sha256").update(JSON.stringify([r.template, kind, input, size, maxTokens])).digest("hex").slice(0, 16);
+    if (has("reference")) done.reference = r.reference;
+    if (has("shared")) done.shared = true;
+    const hashed = [r.template, kind, input, size, maxTokens];
+    if (has("reference")) hashed.push(r.reference);
+    done.template_hash = createHash("sha256").update(JSON.stringify(hashed)).digest("hex").slice(0, 16);
     out.push([name, done]);
   }
   return problems;
@@ -20346,7 +20359,7 @@ async function dropWhere(db, s3, app, did, bucket, dropRef, dropMotif) {
   }
   for (const it of await db.query(pk, { skPrefix: "media#" })) {
     if (typeof it.ref !== "string" || it.ref === "-" || !dropRef(it.ref)) continue;
-    if (typeof it.key === "string" && it.key.startsWith(mediaDir2) && !it.key.includes("..")) {
+    if (it.shared === void 0 && typeof it.key === "string" && it.key.startsWith(mediaDir2) && !it.key.includes("..")) {
       if (!bucket) throw new Error("no bucket");
       await s3.deleteObject(bucket, it.key);
     }
@@ -20523,6 +20536,10 @@ var REASONS = /* @__PURE__ */ new Set([
   // a table or bucket write failed
   "revoke_failed",
   // signing the token out failed (best effort)
+  "avatar_unavailable",
+  // a reference "avatar" job had no avatar the edit call takes (none, a GIF, or a failed read); it drew from the prompt alone
+  "refused",
+  // OpenAI refused a job's request on its content (a fixed error code); the job failed
   "internal"
 ]);
 function log(fields) {
@@ -20550,6 +20567,26 @@ var sha162 = (s) => createHash3("sha256").update(s).digest("hex").slice(0, 16);
 var mediaDir = (app, did) => `media/${app}/${sha162(did)}/`;
 var mediaKey = (app, did, id) => `${mediaDir(app, did)}${id}.png`;
 var mediaSk = (id) => `media#${id}`;
+var SHARED_SK_RE = /^shared#([a-z0-9_-]{1,32})#([0-9a-f]{16})#([0-9a-f]{16})#([a-z0-9]{8,128}|none)$/;
+var CID_RE = /^[a-z0-9]{8,128}$/;
+var CDN_PATH_RE = /^\/img\/[a-z_]{1,32}\/plain\/([^/]{1,256})\/([^/@]{1,256})@[a-z]{1,8}$/;
+function avatarCid(url, did) {
+  if (typeof url !== "string" || url === "") return "none";
+  const unread = `u${sha162(url)}`;
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return unread;
+  }
+  if (u.protocol !== "https:" || u.hostname !== AVATAR_HOST || u.port !== "" || u.search !== "") return unread;
+  const m = CDN_PATH_RE.exec(u.pathname);
+  if (!m || m[1] !== did || !CID_RE.test(m[2])) return unread;
+  return m[2];
+}
+var sharedSk = ({ recipe, recipeHash, did, cid }) => `shared#${recipe}#${recipeHash}#${sha162(did)}#${cid}`;
+var sharedDir = (app) => `media/${app}/shared/`;
+var sharedMediaKey = (app, sk) => `${sharedDir(app)}${createHash3("sha256").update(sk).digest("hex").slice(0, 32)}.png`;
 function cdnUrl(raw, base) {
   let u;
   try {
@@ -20604,29 +20641,59 @@ async function storeMedia({ db, s3, clock, env }, { app, did, pk, id, ref, recip
   await db.put({ pk, sk: mediaSk(id), ref, key, recipe, stored_at: now2, expires_at: now2 + MEDIA_RETAIN_SECONDS });
   return key;
 }
-async function refreshMedia({ db, s3, clock, env }, pk, id, until) {
-  const item = await db.get(pk, mediaSk(id));
-  if (!item || typeof item.key !== "string") return false;
+async function touchObject({ s3, clock, env }, item) {
   const now2 = clock.now();
-  let storedAt = Number.isFinite(item.stored_at) ? item.stored_at : 0;
-  if (now2 - storedAt > MEDIA_COPY_AFTER_SECONDS) {
-    if (!env.BUCKET) throw new Error("no bucket");
-    try {
-      await s3.copyObject(env.BUCKET, item.key);
-    } catch (err) {
-      if (err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404) return false;
-      throw err;
-    }
-    storedAt = now2;
+  const storedAt = Number.isFinite(item.stored_at) ? item.stored_at : 0;
+  if (now2 - storedAt <= MEDIA_COPY_AFTER_SECONDS) return storedAt;
+  if (!env.BUCKET) throw new Error("no bucket");
+  try {
+    await s3.copyObject(env.BUCKET, item.key);
+  } catch (err) {
+    if (err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404) return null;
+    throw err;
   }
-  await db.put({ ...item, stored_at: storedAt, expires_at: until });
+  return now2;
+}
+async function storeSharedMedia({ s3, env }, { app, sk, png }) {
+  if (!env.BUCKET) throw new Error("no bucket");
+  const key = sharedMediaKey(app, sk);
+  await s3.putObject(env.BUCKET, key, png, "image/png");
+  return key;
+}
+async function refreshMedia(deps, pk, id, until) {
+  const item = await deps.db.get(pk, mediaSk(id));
+  if (!item || typeof item.key !== "string") return false;
+  const storedAt = await touchObject(deps, item);
+  if (storedAt === null) return false;
+  await deps.db.put({ ...item, stored_at: storedAt, expires_at: until });
   return true;
+}
+async function refreshShared(deps, app, sk, until) {
+  const pk = sharedPk(app);
+  const item = await deps.db.get(pk, sk);
+  if (item?.status !== "done" || item.media_key !== sharedMediaKey(app, sk)) return null;
+  const storedAt = await touchObject(deps, { ...item, key: item.media_key });
+  if (storedAt === null) {
+    await deps.db.delete(pk, sk);
+    return null;
+  }
+  const out = { ...item, stored_at: storedAt, expires_at: until };
+  await deps.db.put(out);
+  return out;
 }
 async function getMedia(req, deps) {
   const id = req.params.id;
   if (!MEDIA_ID_RE.test(id)) return failure(404, "not found");
   const item = await deps.db.get(req.player.pk, mediaSk(id));
-  if (!item || item.key !== mediaKey(req.app, req.player.did, id)) return failure(404, "not found");
+  if (!item) return failure(404, "not found");
+  if (item.shared !== void 0) {
+    const m = typeof item.shared === "string" ? SHARED_SK_RE.exec(item.shared) : null;
+    if (!m || item.key !== sharedMediaKey(req.app, item.shared)) return failure(404, "not found");
+    const moot = await resolveRef(deps.db, req.player.pk, item.ref);
+    if (!moot || typeof moot.did !== "string" || sha162(moot.did) !== m[3]) return failure(404, "not found");
+  } else if (item.key !== mediaKey(req.app, req.player.did, id)) {
+    return failure(404, "not found");
+  }
   if (!deps.env.BUCKET) return failure(503, "platform unavailable");
   let png;
   try {
@@ -20645,6 +20712,7 @@ function registerMedia(platform) {
 import { randomUUID } from "node:crypto";
 var RESERVE_OUTPUT_TOKENS = Object.freeze({ low: 2e3, medium: 8e3, high: 25e3, xhigh: 5e4, max: 1e5 });
 var TEXT_IMAGE_INPUT_TOKENS = 1500;
+var REFERENCE_IMAGE_INPUT_TOKENS = 8e3;
 var NOMINAL = Object.freeze({
   image: Object.freeze({ promptChars: 1e3, quality: "medium" }),
   text: Object.freeze({ promptChars: 2e3, maxTokens: 600 })
@@ -20690,13 +20758,14 @@ function loadPrices(env = process.env) {
     return null;
   }
 }
-function reserveUsd(kind, { promptChars, maxTokens, quality = "medium", prices } = {}) {
+function reserveUsd(kind, { promptChars, maxTokens, quality = "medium", inputImages = 0, prices } = {}) {
   if (!checkPrices(prices)) throw new TypeError("reserveUsd: prices need text_in, text_out, image_in, image_out");
   if (!Number.isSafeInteger(promptChars) || promptChars < 0) throw new TypeError("reserveUsd: promptChars must be an integer >= 0");
   let micro;
   if (kind === "image") {
     if (!Object.hasOwn(RESERVE_OUTPUT_TOKENS, quality)) throw new TypeError(`reserveUsd: unknown quality ${quality}`);
-    micro = promptChars * Math.max(prices.image_in, prices.text_in) + RESERVE_OUTPUT_TOKENS[quality] * prices.image_out;
+    if (!Number.isSafeInteger(inputImages) || inputImages < 0) throw new TypeError("reserveUsd: inputImages must be an integer >= 0");
+    micro = promptChars * Math.max(prices.image_in, prices.text_in) + RESERVE_OUTPUT_TOKENS[quality] * prices.image_out + inputImages * REFERENCE_IMAGE_INPUT_TOKENS * prices.image_in;
   } else if (kind === "text") {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new TypeError("reserveUsd: maxTokens must be an integer >= 1");
     micro = (promptChars + TEXT_IMAGE_INPUT_TOKENS) * prices.text_in + maxTokens * prices.text_out;
@@ -20835,23 +20904,64 @@ async function remaining(db, { app, did, caps, day: day2, month, prices = loadPr
 var OPENAI_BASE = "https://api.openai.com/v1/";
 var CALLS = /* @__PURE__ */ new Map([
   ["responses", 6e4],
-  ["images/generations", 18e4]
+  ["images/generations", 18e4],
+  ["images/edits", 18e4]
+]);
+var REFUSAL_CODES = /* @__PURE__ */ new Set(["moderation_blocked", "content_policy_violation"]);
+var MAX_ERROR_BYTES = 64 * 1024;
+var EDIT_IMAGE_TYPES = /* @__PURE__ */ new Map([
+  ["image/png", "avatar.png"],
+  ["image/jpeg", "avatar.jpg"],
+  ["image/webp", "avatar.webp"]
 ]);
 var MAX_ANSWER_BYTES2 = 24 * 1024 * 1024;
+var editTakes = (type) => EDIT_IMAGE_TYPES.has(type);
+function editForm(body) {
+  const img = body?.image;
+  const filename = EDIT_IMAGE_TYPES.get(img?.type);
+  if (!filename || !(img.bytes instanceof Uint8Array) || img.bytes.length === 0) throw new Error("not an image the edit call takes");
+  const form = new FormData();
+  for (const k of ["model", "prompt", "size", "quality", "n"]) {
+    if (body[k] !== void 0) form.append(k, String(body[k]));
+  }
+  form.append("output_format", "png");
+  form.append("image[]", new Blob([img.bytes], { type: img.type }), filename);
+  return form;
+}
+async function refusalCode(res) {
+  try {
+    const raw = await readCapped(res, MAX_ERROR_BYTES);
+    const code = JSON.parse(raw.toString("utf8"))?.error?.code;
+    return typeof code === "string" && REFUSAL_CODES.has(code) ? code : null;
+  } catch {
+    return null;
+  }
+}
 function openaiApi({ fetch = globalThis.fetch, base = OPENAI_BASE, maxBytes = MAX_ANSWER_BYTES2 } = {}) {
   return {
     async post(path, body, key) {
       const timeoutMs = CALLS.get(path);
       if (!timeoutMs) throw new Error("not an allowed OpenAI call");
       if (typeof key !== "string" || key === "") throw new Error("no OpenAI key");
+      const headers = { authorization: `Bearer ${key}`, accept: "application/json" };
+      let payload;
+      if (path === "images/edits") {
+        payload = editForm(body);
+      } else {
+        headers["content-type"] = "application/json";
+        payload = JSON.stringify(body);
+      }
       const res = await fetch(new URL(path, base), {
         method: "POST",
-        headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify(body),
+        headers,
+        body: payload,
         redirect: "error",
         signal: AbortSignal.timeout(timeoutMs)
       });
       if (!res.ok) {
+        if (res.status === 400 && await refusalCode(res)) {
+          throw Object.assign(new Error("OpenAI refused the request"), { refused: true });
+        }
         await res.body?.cancel().catch(() => {
         });
         throw new Error(`OpenAI answered ${res.status}`);
@@ -20980,7 +21090,8 @@ var genSk = (recipe, templateHash, ref, params) => `gen#${recipe}#${templateHash
 function jobUsd(recipe, { moot, params }, { prices, quality }) {
   const late2 = [...recipe.template.matchAll(SLOT_RE)].filter((m) => LATE_SLOTS.has(m[1])).length;
   const promptChars = Buffer.byteLength(buildPrompt(recipe.template, { moot, params })) + late2 * SLOT_MAX["moot.motifs"] * 4;
-  let usd = recipe.kind === "image" ? reserveUsd("image", { promptChars, quality, prices }) : reserveUsd("text", { promptChars: promptChars + Buffer.byteLength(TEXT_INPUT), maxTokens: recipe.max_tokens, prices });
+  const inputImages = recipe.reference === "avatar" ? 1 : 0;
+  let usd = recipe.kind === "image" ? reserveUsd("image", { promptChars, quality, inputImages, prices }) : reserveUsd("text", { promptChars: promptChars + Buffer.byteLength(TEXT_INPUT), maxTokens: recipe.max_tokens, prices });
   if (needsMotifs(recipe) && moot?.avatar) {
     usd += reserveUsd("text", { promptChars: Buffer.byteLength(MOTIF_INSTRUCTION) + 2048, maxTokens: MOTIF_MAX_TOKENS, prices });
   } else if (needsThemes(recipe)) {
@@ -20993,17 +21104,74 @@ async function releaseLock(db, pk, id) {
   const lock = await db.get(pk, LOCK_SK);
   if (lock?.job === id) await db.delete(pk, LOCK_SK);
 }
-async function reuse(deps, pk, gen) {
+async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   const { db } = deps;
   const item = await db.get(pk, gen);
   if (!item || typeof item.job !== "string" || !MEDIA_ID_RE.test(item.job)) return null;
   const job = await db.get(pk, jobSk(item.job));
   if (!job || job.status !== "done") return null;
   const until = now(deps) + RETAIN_SECONDS;
-  if (job.media && !await refreshMedia(deps, pk, job.media, until)) return null;
+  if (shared) {
+    const media = typeof job.media === "string" ? await db.get(pk, mediaSk(job.media)) : null;
+    if (media?.shared !== shared) return null;
+    const hit = await refreshShared(deps, app, shared, until);
+    if (hit) await db.put({ ...media, stored_at: hit.stored_at ?? media.stored_at, expires_at: until });
+    else if (!await refreshMedia(deps, pk, job.media, until)) return null;
+  } else if (job.media && !await refreshMedia(deps, pk, job.media, until)) return null;
   await db.put({ ...job, expires_at: until });
   await db.put({ ...item, expires_at: until });
   return item.job;
+}
+var sharedRecipeHash = (recipe, env) => sha163(JSON.stringify([recipe.template, recipe.kind, recipe.size, env.IMAGE_QUALITY, env.IMAGE_MODEL, recipe.reference ?? null]));
+var sharedKeyFor = (name, recipe, moot, env) => sharedSk({ recipe: name, recipeHash: sharedRecipeHash(recipe, env), did: moot.did, cid: avatarCid(moot.avatar, moot.did) });
+async function attachShared(db, { pk, id, sk, shared, ref, recipe, gen, t }) {
+  await db.put({ pk, sk: mediaSk(id), ref, key: shared.media_key, shared: sk, recipe, stored_at: shared.stored_at ?? t, expires_at: t + MEDIA_RETAIN_SECONDS });
+  if (gen) await db.put({ pk, sk: gen, job: id, expires_at: t + RETAIN_SECONDS });
+}
+async function sharedHit(deps, { pk, sk, shared, name, recipe, ref, params, gen }) {
+  const id = newId(deps);
+  const t = now(deps);
+  await deps.db.put({
+    pk,
+    sk: jobSk(id),
+    status: "done",
+    recipe: name,
+    template_hash: recipe.template_hash,
+    kind: recipe.kind,
+    ref,
+    params,
+    gen,
+    shared: sk,
+    media: id,
+    created_at: t,
+    finished_at: t,
+    expires_at: t + RETAIN_SECONDS
+  });
+  await attachShared(deps.db, { pk, id, sk, shared, ref, recipe: name, gen, t });
+  return id;
+}
+async function sharedWait(deps, { pk, sk, name, recipe, ref, params, gen }) {
+  const id = newId(deps);
+  const t = now(deps);
+  await deps.db.put({
+    pk,
+    sk: jobSk(id),
+    status: "queued",
+    waiting: sk,
+    recipe: name,
+    template_hash: recipe.template_hash,
+    kind: recipe.kind,
+    ref,
+    params,
+    gen,
+    created_at: t,
+    expires_at: t + QUEUED_TTL_SECONDS
+  });
+  return { status: 202, body: { job: id } };
+}
+async function releaseShared(db, app, sk, id) {
+  const cur = await db.get(sharedPk(app), sk);
+  if (cur?.status === "pending" && cur.job === id) await db.delete(sharedPk(app), sk);
 }
 var REFUSED = {
   count: () => ({ status: 429, body: { error: "daily limit" } }),
@@ -21037,8 +21205,22 @@ async function runRecipe(req, deps) {
   }
   const ref = moot ? moot.ref : "-";
   const gen = genSk(name, recipe.template_hash, ref, params);
-  const reused = await reuse(deps, pk, gen);
+  let shared = null;
+  if (recipe.shared === true) {
+    if (!env.IMAGE_MODEL || !env.IMAGE_QUALITY) return failure(503, "AI is off");
+    shared = sharedKeyFor(name, recipe, moot, env);
+  }
+  const reused = await reuse(deps, pk, gen, { app: req.app, shared });
   if (reused) return { status: 200, body: { job: reused } };
+  if (shared) {
+    const hit = await refreshShared(deps, req.app, shared, now(deps) + RETAIN_SECONDS);
+    if (hit) return { status: 200, body: { job: await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen }) } };
+    const open = await db.get(sharedPk(req.app), shared);
+    if (open?.status === "pending") {
+      if ((await db.get(pk, LOCK_SK))?.job === open.job) return { status: 429, body: { job: open.job } };
+      return sharedWait(deps, { pk, sk: shared, name, recipe, ref, params, gen });
+    }
+  }
   if (!await openaiKey(ssm, env.OPENAI_KEY_PARAM)) return failure(503, "AI is off");
   const prices = loadPrices(env);
   if (!env.IMAGE_MODEL || !env.IMAGE_QUALITY || !env.TEXT_MODEL) return failure(503, "AI is off");
@@ -21060,6 +21242,20 @@ async function runRecipe(req, deps) {
     await releaseLock(db, pk, id);
     return (REFUSED[r.reason] ?? (() => failure(503, "AI is off")))();
   }
+  if (shared) {
+    let claimed = false;
+    try {
+      claimed = await db.put({ pk: sharedPk(req.app), sk: shared, status: "pending", job: id, created_at: t, expires_at: t + LOCK_SECONDS }, { ifAbsent: true });
+    } catch {
+      claimed = null;
+    }
+    if (!claimed) {
+      await settle(db, r.reservation, 0);
+      await releaseLock(db, pk, id);
+      if (claimed === null) return failure(503, "platform unavailable");
+      return sharedWait(deps, { pk, sk: shared, name, recipe, ref, params, gen });
+    }
+  }
   let written = false;
   try {
     await db.put({
@@ -21074,16 +21270,18 @@ async function runRecipe(req, deps) {
       gen,
       // Whether the reserve covers a vision call: the worker makes one only if it does.
       vision: needsMotifs(recipe) && Boolean(moot.avatar),
+      ...shared ? { shared } : {},
       reservation: r.reservation,
       created_at: t,
       expires_at: t + QUEUED_TTL_SECONDS
     });
     written = true;
     if (!deps.lambda) throw new Error("no self-invoke");
-    await deps.lambda.invokeSelf({ worker: "ai", app: req.app, did: req.player.did, job: id });
+    await deps.lambda.invokeSelf({ worker: "ai", app: req.app, did: req.player.did, job: id, ...shared ? { shared } : {} });
   } catch {
     try {
       if (written && !await claim(db, pk, id, "failed")) return { status: 202, body: { job: id } };
+      if (shared) await releaseShared(db, req.app, shared, id);
       await finish(deps, { pk, id, reservation: r.reservation, status: "failed", usd: 0, app: req.app, did: req.player.did, quiet: true });
     } catch {
     }
@@ -21096,7 +21294,7 @@ async function call(deps, path, body, key, cost, priceOf) {
   try {
     res = await deps.openai.post(path, body, key);
   } catch (err) {
-    cost.known = false;
+    if (err?.refused !== true) cost.known = false;
     throw err;
   }
   const usd = priceOf(res?.usage);
@@ -21121,7 +21319,7 @@ function keepMotifs(answer) {
   return { palette, shapes: words(answer.shapes, 40, 6), objects: words(answer.objects, 40, 6), texture: clean(answer.texture, 60) };
 }
 var validMotifs = (m) => isObject5(m) && ["palette", "shapes", "objects"].every((k) => Array.isArray(m[k]) && m[k].every((x) => typeof x === "string")) && typeof m.texture === "string";
-async function motifsFor(deps, { pk, moot, vision, key, prices, cost }) {
+async function motifsFor(deps, { pk, moot, vision, key, prices, cost, readAvatar }) {
   const { db, env } = deps;
   const sk = motifSk(moot.did);
   const until = now(deps) + RETAIN_SECONDS;
@@ -21131,8 +21329,7 @@ async function motifsFor(deps, { pk, moot, vision, key, prices, cost }) {
     return hit.motifs;
   }
   if (!moot.avatar || !vision) return null;
-  if (!deps.avatars) throw new Error("no avatar reader");
-  const img = await deps.avatars.get(moot.avatar);
+  const img = await readAvatar();
   const res = await call(deps, "responses", {
     model: env.TEXT_MODEL,
     store: false,
@@ -21171,6 +21368,25 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
   if (!isObject5(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
   return answer.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
 }
+function avatarOnce(deps, moot) {
+  let read3 = null;
+  return () => read3 ??= (async () => {
+    if (!moot.avatar) throw new Error("no avatar");
+    if (!deps.avatars) throw new Error("no avatar reader");
+    return deps.avatars.get(moot.avatar);
+  })();
+}
+async function referenceImage(moot, readAvatar) {
+  if (!moot.avatar) return { image: null, failed: false };
+  let img;
+  try {
+    img = await readAvatar();
+  } catch {
+    return { image: null, failed: true };
+  }
+  const ok = Buffer.isBuffer(img?.bytes) && img.bytes.length > 0 && editTakes(img.type);
+  return ok ? { image: { bytes: img.bytes, type: img.type }, failed: false } : { image: null, failed: false };
+}
 async function runJob(deps, { app, did, pk, id, job, cost }) {
   const { s3, clock, env } = deps;
   if (now(deps) - job.created_at > START_BY_SECONDS) throw new Error("job too old");
@@ -21182,28 +21398,34 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
   const recipe = manifest?.recipes?.[job.recipe];
   if (!uses2(manifest, "ai") || !recipe || recipe.template_hash !== job.template_hash) throw new Error("recipe changed");
   const values = { params: isObject5(job.params) ? job.params : {} };
+  let readAvatar = null;
   if (recipe.input === "moot") {
     const moot = await resolveRef(deps.db, pk, job.ref);
     if (!moot) throw new Error("moot gone");
     values.moot = moot;
-    if (needsMotifs(recipe)) values.motifs = motifWords(await motifsFor(deps, { pk, moot, vision: job.vision === true, key, prices, cost }));
+    if (job.shared !== void 0 && (recipe.shared !== true || sharedKeyFor(job.recipe, recipe, moot, env) !== job.shared)) throw new Error("shared key changed");
+    readAvatar = avatarOnce(deps, moot);
+    if (needsMotifs(recipe)) values.motifs = motifWords(await motifsFor(deps, { pk, moot, vision: job.vision === true, key, prices, cost, readAvatar }));
   } else if (needsThemes(recipe)) {
     values.themes = await themesFor(deps, { pk, did, key, prices, cost });
   }
   const prompt = buildPrompt(recipe.template, values);
   if (recipe.kind === "image") {
-    const res2 = await call(deps, "images/generations", {
-      model: env.IMAGE_MODEL,
-      prompt,
-      size: recipe.size,
-      quality: env.IMAGE_QUALITY,
-      n: 1,
-      moderation: "auto",
-      output_format: "png"
-    }, key, cost, imagePrice(prices));
+    const refImg = recipe.reference === "avatar" && readAvatar ? await referenceImage(values.moot, readAvatar) : { image: null, failed: false };
+    const image = refImg.image;
+    if (recipe.reference === "avatar" && !image) {
+      log({ at: new Date(now(deps) * 1e3).toISOString(), app, did, call: "worker ai", outcome: "no avatar input", reason: "avatar_unavailable" });
+    }
+    const ask = { model: env.IMAGE_MODEL, prompt, size: recipe.size, quality: env.IMAGE_QUALITY, n: 1 };
+    const res2 = image ? await call(deps, "images/edits", { ...ask, output_format: "png", image }, key, cost, imagePrice(prices)) : await call(deps, "images/generations", { ...ask, moderation: "auto", output_format: "png" }, key, cost, imagePrice(prices));
     const b64 = res2?.data?.[0]?.b64_json;
     const png = typeof b64 === "string" ? Buffer.from(b64, "base64") : null;
     if (!isPng(png)) throw new Error("no usable image");
+    if (typeof job.shared === "string" && !refImg.failed) {
+      await storeShared(deps, { app, pk, id, job, png });
+      return { media: id };
+    }
+    if (typeof job.shared === "string") await releaseShared(deps.db, app, job.shared, id);
     await storeMedia(deps, { app, did, pk, id, ref: job.ref, recipe: job.recipe, png });
     return { media: id };
   }
@@ -21218,7 +21440,18 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
   if (text3 === null) throw new Error("no text in the answer");
   return { text: cleanText(text3) };
 }
-async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, quiet = false }) {
+async function storeShared(deps, { app, pk, id, job, png }) {
+  const { db } = deps;
+  const key = await storeSharedMedia(deps, { app, sk: job.shared, png });
+  const t = now(deps);
+  const shared = { media_key: key, stored_at: t };
+  const cur = await db.get(sharedPk(app), job.shared);
+  if (cur?.status === "pending" && cur.job === id) {
+    await db.put({ pk: sharedPk(app), sk: job.shared, status: "done", job: id, media_key: key, created_at: cur.created_at, stored_at: t, expires_at: t + RETAIN_SECONDS });
+  }
+  await attachShared(db, { pk, id, sk: job.shared, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
+}
+async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, reason, quiet = false }) {
   const { db } = deps;
   const t = now(deps);
   const set = { status, finished_at: t, expires_at: t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS) };
@@ -21236,7 +21469,8 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
       did,
       call: "worker ai",
       outcome: s.ok ? status : `${status}, settle failed`,
-      cost_usd: s.ok ? s.charged_micro / 1e6 : void 0
+      cost_usd: s.ok ? s.charged_micro / 1e6 : void 0,
+      reason
     });
   }
   return { gone };
@@ -21248,22 +21482,34 @@ async function aiWorker(event, deps) {
   const { db } = deps;
   const pk = playerPk(app, did);
   const job = await db.get(pk, jobSk(id));
-  if (!job || job.status !== "queued" || !isObject5(job.reservation)) return;
+  if (!job) {
+    if (typeof event.shared === "string" && SHARED_SK_RE.test(event.shared)) await releaseShared(db, app, event.shared, id);
+    return;
+  }
+  if (job.status !== "queued" || !isObject5(job.reservation)) return;
   if (!await claim(db, pk, id, "running", job.expires_at)) return;
   const wrote = { sks: /* @__PURE__ */ new Set(), keys: /* @__PURE__ */ new Set() };
   const tracked = {
     ...deps,
     db: { ...db, put: (item, opts) => (item?.pk === pk && wrote.sks.add(item.sk), db.put(item, opts)) },
-    s3: { ...deps.s3, putObject: (bucket, key, ...rest) => (wrote.keys.add(key), deps.s3.putObject(bucket, key, ...rest)) }
+    s3: { ...deps.s3, putObject: (bucket, key, ...rest) => (!key.startsWith(sharedDir(app)) && wrote.keys.add(key), deps.s3.putObject(bucket, key, ...rest)) }
   };
   const cost = { usd: 0, known: true };
   let result = null;
+  let reason;
   try {
     result = await runJob(tracked, { app, did, pk, id, job, cost });
     const t = now(deps);
     await tracked.db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
-  } catch {
+  } catch (err) {
     result = null;
+    if (err?.refused === true) reason = "refused";
+  }
+  if (!result && typeof job.shared === "string") {
+    try {
+      await releaseShared(db, app, job.shared, id);
+    } catch {
+    }
   }
   const end = await finish(deps, {
     pk,
@@ -21273,7 +21519,8 @@ async function aiWorker(event, deps) {
     result: result ?? {},
     usd: cost.known ? cost.usd : null,
     app,
-    did
+    did,
+    reason
   });
   const hidden = !end.gone && isMootRef(job.ref) && Boolean(await db.get(pk, `${HIDDEN_PREFIX}${job.ref}`));
   if (end.gone || hidden) {
@@ -21287,11 +21534,48 @@ async function getJob(req, deps) {
   if (!MEDIA_ID_RE.test(id)) return failure(404, "not found");
   const job = await deps.db.get(req.player.pk, jobSk(id));
   if (!job) return failure(404, "not found");
+  if (job.status === "queued" && typeof job.waiting === "string") return waitingJob(req, deps, id, job);
   let status = job.status;
   if ((status === "queued" || status === "running") && now(deps) - job.created_at > LOCK_SECONDS) status = "failed";
   if (status === "done" && typeof job.text === "string") return { status: 200, body: { status, text: job.text } };
   if (status === "done" && typeof job.media === "string") return { status: 200, body: { status, media: `/_platform/v1/media/${job.media}` } };
   return { status: 200, body: { status } };
+}
+async function waitingJob(req, deps, id, job) {
+  const { db } = deps;
+  const pk = req.player.pk;
+  const sk = job.waiting;
+  const t = now(deps);
+  const shared = await db.get(sharedPk(req.app), sk);
+  if (shared?.status === "done" && shared.media_key === sharedMediaKey(req.app, sk)) {
+    const m = SHARED_SK_RE.exec(sk);
+    const moot = await resolveRef(db, pk, job.ref);
+    if (m && moot && sha163(moot.did) === m[3]) {
+      await attachShared(db, { pk, id, sk, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
+      const set = { status: "done", media: id, shared: sk, finished_at: t, expires_at: t + RETAIN_SECONDS };
+      if (!await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, exists: true }])) {
+        const cur = await db.get(pk, jobSk(id));
+        if (!cur) {
+          await db.delete(pk, mediaSk(id));
+          return failure(404, "not found");
+        }
+        if (cur.status !== "done") {
+          await db.delete(pk, mediaSk(id));
+          return { status: 200, body: { status: "failed" } };
+        }
+      }
+      if (typeof job.gen === "string") await db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
+      return { status: 200, body: { status: "done", media: `/_platform/v1/media/${id}` } };
+    }
+  } else if (shared?.status === "pending" && t - job.created_at <= LOCK_SECONDS) {
+    return { status: 200, body: { status: "queued" } };
+  }
+  if (!await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set: { status: "failed", finished_at: t }, exists: true }])) {
+    const cur = await db.get(pk, jobSk(id));
+    if (!cur) return failure(404, "not found");
+    if (cur.status === "done" && typeof cur.media === "string") return { status: 200, body: { status: "done", media: `/_platform/v1/media/${cur.media}` } };
+  }
+  return { status: 200, body: { status: "failed" } };
 }
 async function getBudget(req, deps) {
   if (!uses2(req.manifest, "ai")) return failure(403, "forbidden");
@@ -34942,6 +35226,7 @@ var SECRET_CACHE_SECONDS = 60;
 var SAFE_METHODS = /* @__PURE__ */ new Set(["GET", "HEAD"]);
 var sha256 = (s) => createHash8("sha256").update(s).digest();
 var playerPk = (app, did) => `app#${app}/player#${did}`;
+var sharedPk = (app) => `app#${app}/shared`;
 var sessionPk = (cookie) => `session#${sha256(cookie).toString("hex")}`;
 function sameSecret(given, secret) {
   if (typeof given !== "string" || given === "") return false;

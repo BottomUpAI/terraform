@@ -305,7 +305,8 @@ export function excludedMoots({ candidates, blockedDids = [], hiddenDids = [] },
  * a moot `ref` (not "-"), with their S3 objects. It works
  * from what is in the partition, not from the old list, so it holds even when
  * the old list has expired. Media objects are deleted only under the player's
- * own media/<app>/<sha256(did)[:16]>/ prefix.
+ * own media/<app>/<sha256(did)[:16]>/ prefix: a media item for a shared image
+ * (`shared`, see media.mjs) loses only the player's item, never the shared object.
  */
 export async function dropStale(db, s3, app, did, kept, bucket) {
   const keptRefs = new Set(kept.map((m) => m.ref));
@@ -342,7 +343,9 @@ async function dropWhere(db, s3, app, did, bucket, dropRef, dropMotif) {
   for (const it of await db.query(pk, { skPrefix: "media#" })) {
     if (typeof it.ref !== "string" || it.ref === "-" || !dropRef(it.ref)) continue;
     // The object first, so a failure leaves the item to find again next login.
-    if (typeof it.key === "string" && it.key.startsWith(mediaDir) && !it.key.includes("..")) {
+    // A shared image's object is every player's, and stays (its key is under
+    // media/<app>/shared/ anyway, never the player's own folder).
+    if (it.shared === undefined && typeof it.key === "string" && it.key.startsWith(mediaDir) && !it.key.includes("..")) {
       if (!bucket) throw new Error("no bucket");
       await s3.deleteObject(bucket, it.key);
     }

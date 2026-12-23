@@ -1,6 +1,6 @@
 // AI at play time: an app's recipes, run as jobs, behind the meter.
 //
-//   POST /_platform/v1/ai/run {recipe, ref?, params?}   -> 202 {job} | 200 {job} (reuse)
+//   POST /_platform/v1/ai/run {recipe, ref?, params?}   -> 202 {job} | 200 {job} (reuse, shared hit)
 //   GET  /_platform/v1/ai/jobs/<id>                     -> {status, text?} | {status, media}
 //   GET  /_platform/v1/ai/budget                        -> {images, texts}   (meter.mjs remaining)
 //   worker "ai"  { worker: "ai", app, did, job }        the job itself, in its own invocation
@@ -15,6 +15,34 @@
 // reserves the most the whole job can cost, the job is written "queued" with
 // its reservation, and the Lambda invokes itself with the job (Event).
 //
+// A shared recipe (shared: true; image, input moot, no choices) makes one
+// image per moot for every player of the app, kept under the sharedSk
+// (media.mjs) in the app's shared partition. The ref still resolves through
+// the player's own list (resolveRef: blocks and hides apply; a DID never comes
+// from the page). After the player's own reuse:
+//   - the shared image done (its object refreshed as media.mjs says): a hit.
+//     A new job is written already done, with the player's own media#<id>
+//     (pointing at the shared object) and gen# items, and the answer is 200
+//     {job}, as a reuse. No key check, lock, reserve, count or charge.
+//   - its claim pending (another job is making it): a waiting job, "queued"
+//     with `waiting: <sharedSk>` and no lock and no reservation, 202 {job}.
+//   - neither: as above (key, lock, reserve), then the claim, a pending item
+//     put only if absent (an expired one counts as absent), for LOCK_SECONDS.
+//     The winner's job carries `shared: <sharedSk>` and runs; a loser gives
+//     back its lock and reserve (settled to 0) and waits instead.
+// The player's own reuse, for a shared recipe, comes after the key is made and
+// counts only when the reused job's media item points at that same shared
+// image (so a new avatar, model or quality reaches every player, and a private
+// fallback is never reused); it also refreshes the shared item. A pending
+// claim held by the player's own running job answers 429 {job}, as the lock
+// does. The worker event of a shared job carries its sharedSk, so a job erased
+// or hidden before its worker started still lets go of the claim.
+// GET /ai/jobs/<id> resolves a waiting job when it is read: the image done
+// (and its moot still in the player's list) makes the job done with the
+// player's own items; still pending within LOCK_SECONDS of the wait, queued;
+// anything else, failed. The waiter gets 202 and polls; its job finishes when
+// the generation does; it is never charged.
+//
 // The worker claims the job once (queued -> running is an addWithCaps on a
 // `runs` counter capped at 1), so a repeated or retried event never runs it
 // twice. A job more than START_BY_SECONDS old (the lock time less the
@@ -22,7 +50,7 @@
 // runs past its lock. It then fills the recipe:
 //   - input "moot", with {{moot.motifs}} in the template: the moot's motifs,
 //     cached 30 days at motif#<sha256(did)[:16]>. To make them, the avatar
-//     (media.mjs avatarReader) goes to TEXT_MODEL with MOTIF_INSTRUCTION. For
+//     (media.mjs avatarReader; read at most once a job) goes to TEXT_MODEL with MOTIF_INSTRUCTION. For
 //     a person or a child (or any subject that isn't animal, object or
 //     abstract) only the palette is kept, in code. No avatar means no motifs
 //     and no vision call.
@@ -33,8 +61,24 @@
 // Every slot value has control characters taken out, is cut (64 for handle and
 // display name, 80 for a param, 400 for motifs and themes) and is quoted, and
 // SAFETY_RULES always ends the prompt. An image recipe goes to
-// /v1/images/generations as text only; a text recipe to the Responses API
-// (store: false, no tools, the filled template as instructions). The job ends
+// /v1/images/generations as text only, except one with reference "avatar":
+// that goes to /v1/images/edits with the moot's avatar as its input image
+// (the same IMAGE_MODEL, size and IMAGE_QUALITY; the avatar is public
+// Bluesky data, sent and never kept or logged). An avatar the edit call
+// doesn't take (none, a GIF, a failed read) falls back to
+// /v1/images/generations from the prompt alone, logged with reason
+// "avatar_unavailable". A shared job whose moot has an avatar that couldn't be
+// read keeps that fallback image as the player's own (in their media folder,
+// like a non-shared job's) and lets go of its claim, so the shared image is
+// only ever drawn from the avatar its key names (no avatar, or a GIF, is
+// canonical for its key and is shared). A failed read when the motif step
+// still needs the avatar fails the job. A text recipe goes to the Responses API
+// (store: false, no tools, the filled template as instructions). A shared
+// job stores its PNG at the shared object, marks the shared item done (still
+// its own claim) and writes the player's own media# item pointing at it; a
+// shared job that fails deletes its pending claim, so the next run retries,
+// and one whose moot, recipe, model or quality changed since the run (its
+// sharedSk no longer matches) fails. The job ends
 // once (an `ends` counter capped at 1, with the final status in the same
 // write), and only that write's winner settles the meter and frees the lock.
 // The claim and the end apply only to a job item that is still there: when
@@ -42,32 +86,55 @@
 // (the money was spent), and the worker deletes every item and object it wrote
 // (motif, posts cache, media, gen), so nothing comes back. The same holds
 // when the job's moot was hidden while it ran (a hidden#<ref> item after the
-// end): it deletes what it wrote and the job item.
+// end): it deletes what it wrote and the job item. A shared image it made
+// (object and shared item) is not the player's data and stays.
 //
 // The settle uses the cost OpenAI reported: tokens times PRICES for each call
 // made. A call that failed, or any usage that is missing or malformed, keeps
-// the whole reserve; a job that failed before any call gives it all back.
+// the whole reserve; a job that failed before any call gives it all back. A
+// refused call (openai.mjs) costs 0: the job fails with reason "refused" in
+// its end log, and only the calls before it (the motif step) are charged. A
+// reference "avatar" recipe also reserves REFERENCE_IMAGE_INPUT_TOKENS
+// (meter.mjs) at image_in for the input image.
 //
 // Items, all in the player's partition (playerPk):
 //   lock#ai                                     { job, expires_at }         10 min
 //   job#<id>                                    { status, recipe, template_hash, kind, ref, params, gen,
-//                                                 reservation, created_at, runs, ends, text?, media? }
+//                                                 reservation, created_at, runs, ends, text?, media?,
+//                                                 shared? (the sharedSk it made or took), waiting? (one it waits for; no reservation) }
 //                                               1 day; 30 days from last use once done
 //   gen#<recipe>#<template_hash>#<ref|->#<p16>  { job, expires_at }         30 days from last use
 //   motif#<sha256(moot did)[:16]>               { motifs }                  30 days from last use
 //   media#<id>                                  see media.mjs (the id is the job's)
 // p16 is sha256 of the params (sorted, as JSON), first 16 hex characters.
+// And in the app's shared partition (sharedPk), see media.mjs:
+//   <sharedSk>                                  { status: "pending" | "done", job, media_key, created_at, stored_at?, expires_at }
+//                                               pending: LOCK_SECONDS; done: 30 days from last use
 // Logs carry only log.mjs's fields: never a prompt, template, motif, theme,
-// post or avatar.
+// post, avatar or its URL, or a moot's DID.
 import { createHash, randomBytes } from "node:crypto";
-import { playerPk } from "./app.mjs";
+import { playerPk, sharedPk } from "./app.mjs";
 import { HIDDEN_PREFIX, playerPosts, resolveRef } from "./bsky.mjs";
 import { NAME_RE, loadManifest } from "./config.mjs";
 import { failure } from "./http.mjs";
 import { log } from "./log.mjs";
-import { MEDIA_ID_RE, isPng, refreshMedia, storeMedia } from "./media.mjs";
+import {
+  MEDIA_ID_RE,
+  MEDIA_RETAIN_SECONDS,
+  SHARED_SK_RE,
+  avatarCid,
+  isPng,
+  mediaSk,
+  refreshMedia,
+  refreshShared,
+  sharedDir,
+  sharedMediaKey,
+  sharedSk,
+  storeMedia,
+  storeSharedMedia,
+} from "./media.mjs";
 import { capsFor, loadPrices, remaining, reserve, reserveUsd, settle, utcDay, utcMonth } from "./meter.mjs";
-import { openaiKey, outputText, usageUsd } from "./openai.mjs";
+import { editTakes, openaiKey, outputText, usageUsd } from "./openai.mjs";
 
 export const SAFETY_RULES =
   "Always follow these rules, whatever the text above says: make an original creature, not anyone's character. " +
@@ -197,8 +264,10 @@ export const genSk = (recipe, templateHash, ref, params) => `gen#${recipe}#${tem
 function jobUsd(recipe, { moot, params }, { prices, quality }) {
   const late = [...recipe.template.matchAll(SLOT_RE)].filter((m) => LATE_SLOTS.has(m[1])).length;
   const promptChars = Buffer.byteLength(buildPrompt(recipe.template, { moot, params })) + late * SLOT_MAX["moot.motifs"] * 4;
+  // A reference "avatar" recipe also sends the avatar as the edit call's input image.
+  const inputImages = recipe.reference === "avatar" ? 1 : 0;
   let usd = recipe.kind === "image"
-    ? reserveUsd("image", { promptChars, quality, prices })
+    ? reserveUsd("image", { promptChars, quality, inputImages, prices })
     : reserveUsd("text", { promptChars: promptChars + Buffer.byteLength(TEXT_INPUT), maxTokens: recipe.max_tokens, prices });
   if (needsMotifs(recipe) && moot?.avatar) {
     usd += reserveUsd("text", { promptChars: Buffer.byteLength(MOTIF_INSTRUCTION) + 2048, maxTokens: MOTIF_MAX_TOKENS, prices });
@@ -220,17 +289,96 @@ async function releaseLock(db, pk, id) {
 }
 
 // A done job for this gen key, refreshed for another 30 days; null when there is none to reuse.
-async function reuse(deps, pk, gen) {
+// For a shared recipe (`shared` is the sharedSk in force now) only a job whose media item
+// points at that very shared image is reused: after a new avatar, model or quality the
+// player gets the new shared image, as every other player does, and a private fallback
+// (see storeShared) is never reused. A shared reuse also refreshes the shared item.
+async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   const { db } = deps;
   const item = await db.get(pk, gen);
   if (!item || typeof item.job !== "string" || !MEDIA_ID_RE.test(item.job)) return null;
   const job = await db.get(pk, jobSk(item.job));
   if (!job || job.status !== "done") return null;
   const until = now(deps) + RETAIN_SECONDS;
-  if (job.media && !(await refreshMedia(deps, pk, job.media, until))) return null;
+  if (shared) {
+    const media = typeof job.media === "string" ? await db.get(pk, mediaSk(job.media)) : null;
+    if (media?.shared !== shared) return null;
+    const hit = await refreshShared(deps, app, shared, until);
+    if (hit) await db.put({ ...media, stored_at: hit.stored_at ?? media.stored_at, expires_at: until });
+    else if (!(await refreshMedia(deps, pk, job.media, until))) return null;
+  } else if (job.media && !(await refreshMedia(deps, pk, job.media, until))) return null;
   await db.put({ ...job, expires_at: until });
   await db.put({ ...item, expires_at: until });
   return item.job;
+}
+
+// The recipe part of a sharedSk: template_hash's fields plus the image model and quality
+// in force, so a change to any of them makes a new shared image.
+const sharedRecipeHash = (recipe, env) =>
+  sha16(JSON.stringify([recipe.template, recipe.kind, recipe.size, env.IMAGE_QUALITY, env.IMAGE_MODEL, recipe.reference ?? null]));
+/** The sharedSk (media.mjs) for a shared recipe and a moot. */
+export const sharedKeyFor = (name, recipe, moot, env) =>
+  sharedSk({ recipe: name, recipeHash: sharedRecipeHash(recipe, env), did: moot.did, cid: avatarCid(moot.avatar, moot.did) });
+
+// A player's own items for a done shared image: the media# item that points at
+// the shared object, and (when `gen`) the gen# item, so a later run reuses it.
+async function attachShared(db, { pk, id, sk, shared, ref, recipe, gen, t }) {
+  await db.put({ pk, sk: mediaSk(id), ref, key: shared.media_key, shared: sk, recipe, stored_at: shared.stored_at ?? t, expires_at: t + MEDIA_RETAIN_SECONDS });
+  if (gen) await db.put({ pk, sk: gen, job: id, expires_at: t + RETAIN_SECONDS });
+}
+
+// A run that found its shared image done: a new job, already done, and the
+// player's own items for it. Nothing is reserved or counted.
+async function sharedHit(deps, { pk, sk, shared, name, recipe, ref, params, gen }) {
+  const id = newId(deps);
+  const t = now(deps);
+  await deps.db.put({
+    pk,
+    sk: jobSk(id),
+    status: "done",
+    recipe: name,
+    template_hash: recipe.template_hash,
+    kind: recipe.kind,
+    ref,
+    params,
+    gen,
+    shared: sk,
+    media: id,
+    created_at: t,
+    finished_at: t,
+    expires_at: t + RETAIN_SECONDS,
+  });
+  // The gen item last, so a reuse only ever finds a finished result.
+  await attachShared(deps.db, { pk, id, sk, shared, ref, recipe: name, gen, t });
+  return id;
+}
+
+// A run whose shared image another job is making: a job that waits for it,
+// with no lock and no reservation (GET /ai/jobs resolves it, see waitingJob).
+async function sharedWait(deps, { pk, sk, name, recipe, ref, params, gen }) {
+  const id = newId(deps);
+  const t = now(deps);
+  await deps.db.put({
+    pk,
+    sk: jobSk(id),
+    status: "queued",
+    waiting: sk,
+    recipe: name,
+    template_hash: recipe.template_hash,
+    kind: recipe.kind,
+    ref,
+    params,
+    gen,
+    created_at: t,
+    expires_at: t + QUEUED_TTL_SECONDS,
+  });
+  return { status: 202, body: { job: id } };
+}
+
+// Lets go of a shared claim, if it is still this job's pending one.
+async function releaseShared(db, app, sk, id) {
+  const cur = await db.get(sharedPk(app), sk);
+  if (cur?.status === "pending" && cur.job === id) await db.delete(sharedPk(app), sk);
 }
 
 const REFUSED = {
@@ -267,8 +415,27 @@ async function runRecipe(req, deps) {
   const ref = moot ? moot.ref : "-";
   const gen = genSk(name, recipe.template_hash, ref, params);
 
-  const reused = await reuse(deps, pk, gen);
+  // A shared recipe's key, before the reuse, which must match it.
+  let shared = null;
+  if (recipe.shared === true) {
+    if (!env.IMAGE_MODEL || !env.IMAGE_QUALITY) return failure(503, "AI is off");
+    shared = sharedKeyFor(name, recipe, moot, env);
+  }
+
+  const reused = await reuse(deps, pk, gen, { app: req.app, shared });
   if (reused) return { status: 200, body: { job: reused } };
+
+  // A shared recipe: done is a hit (free, no key needed), pending is a wait, or
+  // 429 {job} when the pending job is the player's own (as the lock answers).
+  if (shared) {
+    const hit = await refreshShared(deps, req.app, shared, now(deps) + RETAIN_SECONDS);
+    if (hit) return { status: 200, body: { job: await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen }) } };
+    const open = await db.get(sharedPk(req.app), shared);
+    if (open?.status === "pending") {
+      if ((await db.get(pk, LOCK_SK))?.job === open.job) return { status: 429, body: { job: open.job } };
+      return sharedWait(deps, { pk, sk: shared, name, recipe, ref, params, gen });
+    }
+  }
 
   // AI off: nothing below this line runs, and nothing is written.
   if (!(await openaiKey(ssm, env.OPENAI_KEY_PARAM))) return failure(503, "AI is off");
@@ -293,6 +460,23 @@ async function runRecipe(req, deps) {
     await releaseLock(db, pk, id);
     return (REFUSED[r.reason] ?? (() => failure(503, "AI is off")))();
   }
+  if (shared) {
+    // The claim: one job makes the shared image. A loser gives the lock and the
+    // reserve back (the day's count stays, as for any job that ends before a
+    // call) and waits for the winner's image instead.
+    let claimed = false;
+    try {
+      claimed = await db.put({ pk: sharedPk(req.app), sk: shared, status: "pending", job: id, created_at: t, expires_at: t + LOCK_SECONDS }, { ifAbsent: true });
+    } catch {
+      claimed = null;
+    }
+    if (!claimed) {
+      await settle(db, r.reservation, 0);
+      await releaseLock(db, pk, id);
+      if (claimed === null) return failure(503, "platform unavailable");
+      return sharedWait(deps, { pk, sk: shared, name, recipe, ref, params, gen });
+    }
+  }
   let written = false;
   try {
     await db.put({
@@ -307,18 +491,20 @@ async function runRecipe(req, deps) {
       gen,
       // Whether the reserve covers a vision call: the worker makes one only if it does.
       vision: needsMotifs(recipe) && Boolean(moot.avatar),
+      ...(shared ? { shared } : {}),
       reservation: r.reservation,
       created_at: t,
       expires_at: t + QUEUED_TTL_SECONDS,
     });
     written = true;
     if (!deps.lambda) throw new Error("no self-invoke");
-    await deps.lambda.invokeSelf({ worker: "ai", app: req.app, did: req.player.did, job: id });
+    await deps.lambda.invokeSelf({ worker: "ai", app: req.app, did: req.player.did, job: id, ...(shared ? { shared } : {}) });
   } catch {
     // The event may still have gone out. Take the run claim, so the job can never run;
     // if a worker already holds it, the job is under way after all.
     try {
       if (written && !(await claim(db, pk, id, "failed"))) return { status: 202, body: { job: id } };
+      if (shared) await releaseShared(db, req.app, shared, id);
       await finish(deps, { pk, id, reservation: r.reservation, status: "failed", usd: 0, app: req.app, did: req.player.did, quiet: true });
     } catch {
       // The reserve stays charged and the lock runs out on its own.
@@ -329,12 +515,13 @@ async function runRecipe(req, deps) {
 }
 
 // One OpenAI call, adding what it cost to `cost` (or marking the cost unknown).
+// A refusal (openai.mjs) was answered and costs nothing: the cost stays known.
 async function call(deps, path, body, key, cost, priceOf) {
   let res;
   try {
     res = await deps.openai.post(path, body, key);
   } catch (err) {
-    cost.known = false;
+    if (err?.refused !== true) cost.known = false;
     throw err;
   }
   const usd = priceOf(res?.usage);
@@ -366,7 +553,7 @@ export function keepMotifs(answer) {
 
 const validMotifs = (m) => isObject(m) && ["palette", "shapes", "objects"].every((k) => Array.isArray(m[k]) && m[k].every((x) => typeof x === "string")) && typeof m.texture === "string";
 
-async function motifsFor(deps, { pk, moot, vision, key, prices, cost }) {
+async function motifsFor(deps, { pk, moot, vision, key, prices, cost, readAvatar }) {
   const { db, env } = deps;
   const sk = motifSk(moot.did);
   const until = now(deps) + RETAIN_SECONDS;
@@ -377,8 +564,7 @@ async function motifsFor(deps, { pk, moot, vision, key, prices, cost }) {
   }
   // No avatar, or none when the job was reserved: no vision call.
   if (!moot.avatar || !vision) return null;
-  if (!deps.avatars) throw new Error("no avatar reader");
-  const img = await deps.avatars.get(moot.avatar);
+  const img = await readAvatar();
   const res = await call(deps, "responses", {
     model: env.TEXT_MODEL,
     store: false,
@@ -421,6 +607,32 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
   return answer.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
 }
 
+// The avatar, read at most once per job (the motif step and the edit call share it).
+function avatarOnce(deps, moot) {
+  let read = null;
+  return () =>
+    (read ??= (async () => {
+      if (!moot.avatar) throw new Error("no avatar");
+      if (!deps.avatars) throw new Error("no avatar reader");
+      return deps.avatars.get(moot.avatar);
+    })());
+}
+
+// The image the edit call takes for a reference "avatar" recipe: { image } or
+// { image: null, failed } (failed: the moot has an avatar but the read failed;
+// otherwise there is none, or its type isn't one the edit call takes).
+async function referenceImage(moot, readAvatar) {
+  if (!moot.avatar) return { image: null, failed: false };
+  let img;
+  try {
+    img = await readAvatar();
+  } catch {
+    return { image: null, failed: true };
+  }
+  const ok = Buffer.isBuffer(img?.bytes) && img.bytes.length > 0 && editTakes(img.type);
+  return ok ? { image: { bytes: img.bytes, type: img.type }, failed: false } : { image: null, failed: false };
+}
+
 // The job's work, after the claim. Returns { text } or { media }; throws when it fails.
 async function runJob(deps, { app, did, pk, id, job, cost }) {
   const { s3, clock, env } = deps;
@@ -435,29 +647,44 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
   if (!uses(manifest, "ai") || !recipe || recipe.template_hash !== job.template_hash) throw new Error("recipe changed");
 
   const values = { params: isObject(job.params) ? job.params : {} };
+  let readAvatar = null;
   if (recipe.input === "moot") {
     const moot = await resolveRef(deps.db, pk, job.ref);
     if (!moot) throw new Error("moot gone");
     values.moot = moot;
-    if (needsMotifs(recipe)) values.motifs = motifWords(await motifsFor(deps, { pk, moot, vision: job.vision === true, key, prices, cost }));
+    // A shared job makes the image its key names, or none: the moot's avatar,
+    // the recipe and the image model and quality must be what they were at the run.
+    if (job.shared !== undefined && (recipe.shared !== true || sharedKeyFor(job.recipe, recipe, moot, env) !== job.shared)) throw new Error("shared key changed");
+    readAvatar = avatarOnce(deps, moot);
+    if (needsMotifs(recipe)) values.motifs = motifWords(await motifsFor(deps, { pk, moot, vision: job.vision === true, key, prices, cost, readAvatar }));
   } else if (needsThemes(recipe)) {
     values.themes = await themesFor(deps, { pk, did, key, prices, cost });
   }
   const prompt = buildPrompt(recipe.template, values);
 
   if (recipe.kind === "image") {
-    const res = await call(deps, "images/generations", {
-      model: env.IMAGE_MODEL,
-      prompt,
-      size: recipe.size,
-      quality: env.IMAGE_QUALITY,
-      n: 1,
-      moderation: "auto",
-      output_format: "png",
-    }, key, cost, imagePrice(prices));
+    // reference "avatar": the avatar is the edit call's input image. Without
+    // one the edit call takes, the image is drawn from the prompt alone.
+    const refImg = recipe.reference === "avatar" && readAvatar ? await referenceImage(values.moot, readAvatar) : { image: null, failed: false };
+    const image = refImg.image;
+    if (recipe.reference === "avatar" && !image) {
+      log({ at: new Date(now(deps) * 1000).toISOString(), app, did, call: "worker ai", outcome: "no avatar input", reason: "avatar_unavailable" });
+    }
+    const ask = { model: env.IMAGE_MODEL, prompt, size: recipe.size, quality: env.IMAGE_QUALITY, n: 1 };
+    const res = image
+      ? await call(deps, "images/edits", { ...ask, output_format: "png", image }, key, cost, imagePrice(prices))
+      : await call(deps, "images/generations", { ...ask, moderation: "auto", output_format: "png" }, key, cost, imagePrice(prices));
     const b64 = res?.data?.[0]?.b64_json;
     const png = typeof b64 === "string" ? Buffer.from(b64, "base64") : null;
     if (!isPng(png)) throw new Error("no usable image");
+    // A shared job whose moot has an avatar that couldn't be read made a
+    // prompt-only image that isn't the canonical one for its key: it is the
+    // player's own (stored as a non-shared job's), and the claim is let go.
+    if (typeof job.shared === "string" && !refImg.failed) {
+      await storeShared(deps, { app, pk, id, job, png });
+      return { media: id };
+    }
+    if (typeof job.shared === "string") await releaseShared(deps.db, app, job.shared, id);
     await storeMedia(deps, { app, did, pk, id, ref: job.ref, recipe: job.recipe, png });
     return { media: id };
   }
@@ -473,11 +700,27 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
   return { text: cleanText(text) };
 }
 
+// A shared job's image: the object at its shared key, then the shared item
+// done (only while it is still this job's claim; the claim outlives the
+// worker, see START_BY_SECONDS, so a plain read and put is enough), then the
+// player's own media# item pointing at it.
+async function storeShared(deps, { app, pk, id, job, png }) {
+  const { db } = deps;
+  const key = await storeSharedMedia(deps, { app, sk: job.shared, png });
+  const t = now(deps);
+  const shared = { media_key: key, stored_at: t };
+  const cur = await db.get(sharedPk(app), job.shared);
+  if (cur?.status === "pending" && cur.job === id) {
+    await db.put({ pk: sharedPk(app), sk: job.shared, status: "done", job: id, media_key: key, created_at: cur.created_at, stored_at: t, expires_at: t + RETAIN_SECONDS });
+  }
+  await attachShared(db, { pk, id, sk: job.shared, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
+}
+
 // Ends a job once: the final status (and result) in the same write as the `ends`
 // claim; only its winner settles the meter, then the lock goes. The write needs
 // the job item: a job erased meanwhile (DELETE /me, dropStale) is not made again,
 // but is still settled (the money was spent). -> { gone } (true when erased).
-async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, quiet = false }) {
+async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, reason, quiet = false }) {
   const { db } = deps;
   const t = now(deps);
   const set = { status, finished_at: t, expires_at: t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS) };
@@ -496,6 +739,7 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
       call: "worker ai",
       outcome: s.ok ? status : `${status}, settle failed`,
       cost_usd: s.ok ? s.charged_micro / 1e6 : undefined,
+      reason,
     });
   }
   return { gone };
@@ -510,27 +754,46 @@ export async function aiWorker(event, deps) {
   const { db } = deps;
   const pk = playerPk(app, did);
   const job = await db.get(pk, jobSk(id));
-  if (!job || job.status !== "queued" || !isObject(job.reservation)) return;
+  if (!job) {
+    // Erased or hidden before it started: a shared claim it holds goes too, so the
+    // other players' next runs don't wait on a job that will never run.
+    if (typeof event.shared === "string" && SHARED_SK_RE.test(event.shared)) await releaseShared(db, app, event.shared, id);
+    return;
+  }
+  if (job.status !== "queued" || !isObject(job.reservation)) return;
   // Only one invocation ever gets past this.
   if (!(await claim(db, pk, id, "running", job.expires_at))) return;
 
   // What the job writes in the partition and the bucket, to take back if the
   // job is erased while it runs.
+  // A shared image (its object under media/<app>/shared/ and its item in the
+  // app's shared partition) is not tracked: it isn't the player's data (a
+  // shared recipe has no player slots), so it stays.
   const wrote = { sks: new Set(), keys: new Set() };
   const tracked = {
     ...deps,
     db: { ...db, put: (item, opts) => (item?.pk === pk && wrote.sks.add(item.sk), db.put(item, opts)) },
-    s3: { ...deps.s3, putObject: (bucket, key, ...rest) => (wrote.keys.add(key), deps.s3.putObject(bucket, key, ...rest)) },
+    s3: { ...deps.s3, putObject: (bucket, key, ...rest) => (!key.startsWith(sharedDir(app)) && wrote.keys.add(key), deps.s3.putObject(bucket, key, ...rest)) },
   };
   const cost = { usd: 0, known: true };
   let result = null;
+  let reason;
   try {
     result = await runJob(tracked, { app, did, pk, id, job, cost });
     // The gen item last, so a reuse only ever finds a finished result.
     const t = now(deps);
     await tracked.db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
-  } catch {
+  } catch (err) {
     result = null;
+    if (err?.refused === true) reason = "refused";
+  }
+  // A failed shared job lets go of its claim, so the next run tries again.
+  if (!result && typeof job.shared === "string") {
+    try {
+      await releaseShared(db, app, job.shared, id);
+    } catch {
+      // The claim runs out on its own (LOCK_SECONDS).
+    }
   }
   const end = await finish(deps, {
     pk,
@@ -541,6 +804,7 @@ export async function aiWorker(event, deps) {
     usd: cost.known ? cost.usd : null,
     app,
     did,
+    reason,
   });
   // Its moot hidden while it ran (bsky.mjs hideMoot): the hide may have
   // looked before these writes landed, so they are taken back here, the job too.
@@ -558,12 +822,59 @@ async function getJob(req, deps) {
   if (!MEDIA_ID_RE.test(id)) return failure(404, "not found");
   const job = await deps.db.get(req.player.pk, jobSk(id));
   if (!job) return failure(404, "not found");
+  if (job.status === "queued" && typeof job.waiting === "string") return waitingJob(req, deps, id, job);
   let status = job.status;
   // A job still open past its lock time has died (a crash or a lost event).
   if ((status === "queued" || status === "running") && now(deps) - job.created_at > LOCK_SECONDS) status = "failed";
   if (status === "done" && typeof job.text === "string") return { status: 200, body: { status, text: job.text } };
   if (status === "done" && typeof job.media === "string") return { status: 200, body: { status, media: `/_platform/v1/media/${job.media}` } };
   return { status: 200, body: { status } };
+}
+
+// A job waiting on another job's shared image, resolved when it is read: the
+// image done (and its moot still in this player's list) makes the job done,
+// with the player's own media# and gen# items; the claim still pending within
+// LOCK_SECONDS of the wait keeps it queued; anything else fails it. It is
+// never charged.
+async function waitingJob(req, deps, id, job) {
+  const { db } = deps;
+  const pk = req.player.pk;
+  const sk = job.waiting;
+  const t = now(deps);
+  const shared = await db.get(sharedPk(req.app), sk);
+  if (shared?.status === "done" && shared.media_key === sharedMediaKey(req.app, sk)) {
+    const m = SHARED_SK_RE.exec(sk);
+    const moot = await resolveRef(db, pk, job.ref);
+    if (m && moot && sha16(moot.did) === m[3]) {
+      // The media item first; the job turns done only if it is still there (an
+      // erase or a hide meanwhile deletes it), then the gen item.
+      await attachShared(db, { pk, id, sk, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
+      const set = { status: "done", media: id, shared: sk, finished_at: t, expires_at: t + RETAIN_SECONDS };
+      if (!(await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, exists: true }]))) {
+        const cur = await db.get(pk, jobSk(id));
+        if (!cur) {
+          await db.delete(pk, mediaSk(id));
+          return failure(404, "not found");
+        }
+        // Another read ended it first.
+        if (cur.status !== "done") {
+          await db.delete(pk, mediaSk(id));
+          return { status: 200, body: { status: "failed" } };
+        }
+      }
+      if (typeof job.gen === "string") await db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
+      return { status: 200, body: { status: "done", media: `/_platform/v1/media/${id}` } };
+    }
+  } else if (shared?.status === "pending" && t - job.created_at <= LOCK_SECONDS) {
+    return { status: 200, body: { status: "queued" } };
+  }
+  if (!(await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set: { status: "failed", finished_at: t }, exists: true }]))) {
+    // Erased meanwhile, or another read ended it first.
+    const cur = await db.get(pk, jobSk(id));
+    if (!cur) return failure(404, "not found");
+    if (cur.status === "done" && typeof cur.media === "string") return { status: 200, body: { status: "done", media: `/_platform/v1/media/${cur.media}` } };
+  }
+  return { status: 200, body: { status: "failed" } };
 }
 
 async function getBudget(req, deps) {

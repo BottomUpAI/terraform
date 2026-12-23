@@ -458,7 +458,7 @@ test("purge removes one app only", async (t) => {
   const lines = [];
   const counts = await purgeApp({ db: p.db, s3: p.s3, bucket: BUCKET, print: (s) => lines.push(s) }, APP);
   // Player A also has the session storePlatform signed in: 10 items and 3 sessions.
-  assert.deepEqual(counts, { partitions: 2, items: 10 + 9, sessions: 5, oauth: 2, objects: 3 });
+  assert.deepEqual(counts, { partitions: 2, items: 10 + 9, shared: 0, sessions: 5, oauth: 2, objects: 3 });
   assert.ok(lines.some((l) => l.includes("19 items")));
 
   for (const x of [a, b]) {
@@ -485,5 +485,5 @@ test("purge removes one app only", async (t) => {
     await assert.rejects(purgeApp({ db: p.db, s3: p.s3, bucket: BUCKET, print: () => {} }, bad), /name/);
   }
   // Run again: nothing left to do.
-  assert.deepEqual(await purgeApp({ db: p.db, s3: p.s3, bucket: BUCKET, print: () => {} }, APP), { partitions: 0, items: 0, sessions: 0, oauth: 0, objects: 0 });
+  assert.deepEqual(await purgeApp({ db: p.db, s3: p.s3, bucket: BUCKET, print: () => {} }, APP), { partitions: 0, items: 0, shared: 0, sessions: 0, oauth: 0, objects: 0 });
 });
