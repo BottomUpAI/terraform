@@ -26,9 +26,9 @@ const PLC = "https://plc.directory/";
 const TIMEOUT_MS = 8000;
 const MAX_BODY = 256 * 1024;
 // The atproto spec reserves these as never-resolving; refuse them before any request.
-const RESERVED_TLDS = new Set(["local", "arpa", "invalid", "localhost", "internal", "onion", "alt"]);
+const RESERVED_TLDS = new Set(["local", "arpa", "invalid", "localhost", "internal", "onion", "alt", "example", "test"]);
 // A did:web host must be a public-looking DNS name: no IP literal, no bare label, no reserved TLD.
-const publicHost = (h) => /\.[a-z]/.test(h) && !/^[0-9.]+$/.test(h) && !RESERVED_TLDS.has(h.split(".").pop());
+const publicHost = (h) => !h.endsWith(".") && /\.[a-z]/.test(h) && !/^[0-9.]+$/.test(h) && !RESERVED_TLDS.has(h.split(".").pop());
 
 /** Normalise handles: trim, strip one leading @, lowercase, drop blanks, dedupe (order kept). */
 export function normalise(list) {
@@ -53,8 +53,25 @@ async function getJson(fetchFn, url, timeoutMs) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  // Read at most MAX_BODY bytes; a longer answer is dropped, not buffered.
+  const chunks = [];
+  let size = 0;
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY) {
+        await reader.cancel();
+        throw new Error("answer too large");
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  }
   const text = await res.text();
-  if (text.length > MAX_BODY) throw new Error("answer too large");
+  if (Buffer.byteLength(text) > MAX_BODY) throw new Error("answer too large");
   return JSON.parse(text);
 }
 
