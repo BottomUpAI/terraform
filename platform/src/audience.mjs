@@ -188,6 +188,25 @@ async function mutualsOf(bsky, did, ctx) {
 const sourceMembers = (bsky, s, ctx) =>
   s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
 
+/**
+ * What a refresh would read, counts only and nothing stored: { per_source, union, denied, admitted }
+ * (admitted: the union minus the denied). For the attended session (scripts/audience.mjs).
+ */
+export async function previewAudience(bsky, spec, { sleep = defaultSleep } = {}) {
+  const ctx = { signal: AbortSignal.timeout(REFRESH_DEADLINE_MS), sleep };
+  const denied = new Set(spec.deny_dids);
+  for (const uri of spec.block_lists) for (const d of await listMembers(bsky, uri, ctx)) denied.add(d);
+  const per = [];
+  for (const s of spec.sources) per.push(await sourceMembers(bsky, s, ctx));
+  const union = new Set(per.flatMap((x) => [...x]));
+  return {
+    per_source: spec.sources.map((s, i) => ({ kind: s.kind, count: per[i].size })),
+    union: union.size,
+    denied: denied.size,
+    admitted: [...union].filter((d) => !denied.has(d)).length,
+  };
+}
+
 // --- Refresh ---------------------------------------------------------------------------
 
 const sorted = (set) => [...set].sort();
