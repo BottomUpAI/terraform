@@ -56,7 +56,7 @@ test("6: a lock that cannot be freed is logged once, with a fixed reason, and th
   assert.equal(r.ok, true);
   const freed = logs.filter((l) => l.outcome === "lock_not_freed");
   assert.equal(freed.length, 1);
-  assert.equal(freed[0].reason, "store_failed");
+  assert.equal(freed[0].reason, "lock_stuck");
   assert.equal(freed[0].source, "quakes");
   assert.ok(!JSON.stringify(logs).includes("AccessDenied"));
 });
@@ -67,11 +67,11 @@ test("6: the log module lets the lock_not_freed line through intact", async () =
   const o = console.log;
   console.log = (s) => out.push(JSON.parse(s));
   try {
-    log({ call: "data fetch", outcome: "lock_not_freed", reason: "store_failed", source: "quakes" });
+    log({ call: "data fetch", outcome: "lock_not_freed", reason: "lock_stuck", source: "quakes" });
   } finally {
     console.log = o;
   }
-  assert.deepEqual(out[0], { call: "data fetch", outcome: "lock_not_freed", reason: "store_failed", source: "quakes" });
+  assert.deepEqual(out[0], { call: "data fetch", outcome: "lock_not_freed", reason: "lock_stuck", source: "quakes" });
 });
 
 test("12a: a fetch that finishes after a newer row landed does not overwrite it", async () => {
@@ -115,4 +115,22 @@ test("12d: safeFetch honours a signal: an aborted one never connects, an abort m
   assert.equal(r.ok, false);
   assert.ok(Date.now() - t < 500, "settled by the abort, not by the 2 s connect timer");
   assert.ok(destroyed.includes("req"));
+});
+
+test("r3-1: the stuck-lock line has its own fixed reason, lock_stuck, which no attempts filter can match", async () => {
+  const c = mkClock();
+  const { db } = newDb(c);
+  const del = db.delete;
+  db.delete = async (pk, sk) => {
+    if (pk === lockPk) throw new Error("AccessDeniedException");
+    return del(pk, sk);
+  };
+  const logs = [];
+  const f = createFetcher({ catalog: mini(), db, clock: c, pick: fakePick, log: (x) => logs.push(x), safeFetch: async () => okJson({ events: [] }) });
+  await f.refresh({ source: "quakes", params: Q, member: false });
+  const line = logs.find((l) => l.outcome === "lock_not_freed");
+  assert.equal(line.reason, "lock_stuck");
+  assert.ok(!/fetched|failed/.test(JSON.stringify(line)), "the filter ?\"fetched\" ?\"failed\" cannot match it");
+  const { REASONS } = await import("../../src/log.mjs");
+  assert.ok(REASONS.has("lock_stuck"));
 });

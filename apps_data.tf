@@ -461,6 +461,36 @@ resource "aws_cloudwatch_metric_alarm" "apps_data_fetch_invocations" {
   alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
 }
 
+# A fetcher lock that could not be freed. The IAM LeadingKeys condition on DeleteItem is untested against real IAM
+# (platform/data/ATTENDED.md), and a failure there would be silent: the lock lapses by itself in 10 s. The only sign is
+# this line, outcome "lock_not_freed" with reason "lock_stuck"; neither contains "fetched" or "failed", so the
+# attempts filter above never counts it.
+resource "aws_cloudwatch_log_metric_filter" "apps_data_lock_stuck" {
+  name           = "apps-data-lock-stuck"
+  log_group_name = aws_cloudwatch_log_group.apps_data_fetcher.name
+  pattern        = "\"lock_not_freed\""
+
+  metric_transformation {
+    name      = "DataLockStuck"
+    namespace = "AppsData"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "apps_data_lock_stuck" {
+  alarm_name          = "apps-data-lock-stuck"
+  alarm_description   = "The live data fetcher could not free a lock it took (outcome lock_not_freed): after the first deploy this means its IAM DeleteItem condition on the lock rows is not working (platform/data/ATTENDED.md)."
+  namespace           = "AppsData"
+  metric_name         = "DataLockStuck"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
+}
+
 # Runaway refusals: Invocations counts every refresh the gate asked for, including the ones the fetcher
 # refused at once, so it is a looser signal than the alarm above. The gate's own limits keep it far below
 # this in normal use; 2,400 an hour is 40 a minute.

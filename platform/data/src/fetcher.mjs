@@ -75,6 +75,7 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
       return o;
     };
     const results = new Array(parts.length);
+    let optionalFailure = null; // the first optional part's fixed failure code, kept for the log
     const done = new Array(parts.length).fill(false);
     const overall = new Promise((resolve) => {
       const check = () => {
@@ -83,7 +84,10 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
       parts.forEach((part, i) => {
         fetchPart(src, part, values, macros, ac.signal, p).then((r) => {
           if (r.ok) results[i] = r.value;
-          else if (part.optional === true) results[i] = nulls(part);
+          else if (part.optional === true) {
+            results[i] = nulls(part);
+            optionalFailure ??= r.reason;
+          }
           else return resolve(r);
           done[i] = true;
           check();
@@ -96,6 +100,7 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
         if (done[i]) continue;
         if (parts[i].optional !== true) return { ok: false, reason: "timeout" };
         results[i] = nulls(parts[i]);
+        optionalFailure ??= "timeout";
       }
       return { ok: true, values: results };
     });
@@ -104,7 +109,7 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
       if (!r.ok) return r;
       const merged = r.values.length === 1 ? r.values[0] : p.mergeParts(r.values);
       if (!isPlainObject(merged)) return { ok: false, reason: "no_match" };
-      return { ok: true, data: merged };
+      return { ok: true, data: merged, optionalFailure };
     } finally {
       ac.abort(); // stop whatever is still running after a deadline or an early failure
     }
@@ -143,6 +148,7 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
 
       let reason = r.ok ? null : r.reason;
       if (r.ok) {
+        if (r.optionalFailure) state.optionalFailure = r.optionalFailure;
         // The write is not conditional, so look again first: a fetch that ran past its lock must not replace a row
         // that a newer fetch wrote meanwhile (its member_at is the newer one too).
         const latest = await readRow(db, id, canonical);
@@ -193,11 +199,12 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
     const fields = { at: new Date(clock.now() * 1000).toISOString(), call: "data fetch", outcome: result.ok ? "fetched" : state.tokenTaken ? "failed" : "refused" };
     if (state.source !== undefined) fields.source = state.source;
     if (!result.ok) fields.reason = result.reason;
+    else if (state.optionalFailure) fields.reason = state.optionalFailure; // fetched, but an optional part failed: leave the trace
     if (state.fetch_ms !== undefined) fields.fetch_ms = state.fetch_ms;
     try {
       log(fields);
       // Once per invocation, a fixed reason (never the error's text).
-      if (state.lockNotFreed) log({ at: fields.at, call: "data fetch", outcome: "lock_not_freed", reason: "store_failed", ...(state.source !== undefined ? { source: state.source } : {}) });
+      if (state.lockNotFreed) log({ at: fields.at, call: "data fetch", outcome: "lock_not_freed", reason: "lock_stuck", ...(state.source !== undefined ? { source: state.source } : {}) });
     } catch {
       // logging never changes the answer
     }

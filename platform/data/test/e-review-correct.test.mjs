@@ -268,7 +268,7 @@ test("13e: river-now asks the keyless Water Data API; every gauge builds a USGS-
     assert.equal(p.ok, true);
     assert.equal(
       buildUrl(s.parts[0], p.values, makeMacros(1_800_000_000)),
-      `https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-${g.id}&parameter_code=00060,00065&f=json`,
+      `https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-${g.id}&parameter_code=00060,00065&f=json&limit=10`,
     );
   }
   assert.ok(!JSON.stringify(s).includes("waterservices.usgs.gov"), "the legacy host is gone");
@@ -567,4 +567,25 @@ test("13b: river-now t is the first reading time found, flow or stage, whichever
   assert.equal(run({ features: [feat("00065", "2026-12-24T07:00:00+00:00"), feat("00060", "2026-12-24T06:00:00+00:00")] }).t, "2026-12-24T07:00:00Z");
   assert.equal(run({ features: [feat("00065", "2026-12-24T07:00:00+00:00")] }).t, "2026-12-24T07:00:00Z");
   assert.equal(run({ features: [{ properties: { parameter_code: "00060", value: "1" } }, feat("00065", "2026-12-24T07:00:00+00:00")] }).t, "2026-12-24T07:00:00Z", "a series with no time is skipped");
+});
+
+// ------------------------------------------------------------------ round 3: a failed optional part leaves a trace
+
+test("r3-4: a failed optional part puts its fixed failure code as reason on the fetched line", async () => {
+  const a = rig("space-wind");
+  a.state.docs = [WIND_OK[0], { fail: "status" }];
+  assert.equal((await a.refresh()).ok, true);
+  const line = a.logs.at(-1);
+  assert.equal(line.outcome, "fetched");
+  assert.equal(line.reason, "status");
+  const b = rig("space-wind");
+  b.state.docs = [WIND_OK[0], WIND_OK[1]];
+  await b.refresh();
+  assert.equal(b.logs.at(-1).outcome, "fetched");
+  assert.equal(Object.hasOwn(b.logs.at(-1), "reason"), false, "no reason when every part worked");
+  const quick = () => new Promise((res) => setImmediate(res));
+  const c = rig("space-wind", { sleep: quick });
+  c.state.docs = [WIND_OK[0], { hang: true }];
+  await c.refresh();
+  assert.equal(c.logs.at(-1).reason, "timeout", "an optional part still running at the deadline");
 });

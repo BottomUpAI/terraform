@@ -82,7 +82,7 @@ test("the exact upstream hosts and URL forms", () => {
   assert.equal(url("space-wind", 1), "https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json");
   assert.equal(url("quakes"), "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/{min}_{window}.geojson");
   assert.equal(url("weather-now"), "https://api.weather.gov/stations/{station}/observations/latest");
-  assert.equal(url("river-now"), "https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-{site}&parameter_code=00060,00065&f=json");
+  assert.equal(url("river-now"), "https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-{site}&parameter_code=00060,00065&f=json&limit=10");
   // the CO-OPS application name is a literal in the template, never a parameter
   for (const id of ["tides-now", "tides-next"]) assert.ok(!("application" in cat.sources.get(id).params));
   assert.equal(cat.sources.get("space-wind").parts.length, 2);

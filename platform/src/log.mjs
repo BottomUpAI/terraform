@@ -68,6 +68,7 @@ for (const code of [
   "data_limited", // the gate: a limiter or concurrency cap said busy
   "data_unavailable", // the gate: the cache or config could not be read
   "superseded", // the fetcher: a newer row for the same key landed while this fetch ran; this result was dropped
+  "lock_stuck", // the fetcher: its lock could not be freed (it lapses by itself in 10 s); a fixed reason apart from store_failed
   "registry_missing", // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
 // --- end live data additions ---

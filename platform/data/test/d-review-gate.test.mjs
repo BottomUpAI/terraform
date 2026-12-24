@@ -242,3 +242,28 @@ test("2: a config whose data_apps is malformed answers the data gate 503 platfor
     assert.equal(r.headers["cache-control"], "no-store");
   }
 });
+
+test("r3-1: a fetcher lock older than 4 s does not count as a fetch in flight (a loser stops polling)", async () => {
+  const w = world();
+  await w.db.put({ pk: lockPk, sk: GATE_LOCK, expires_at: w.clock.now() + 10, done: true });
+  // taken 5 s ago: expires_at = take time + 10
+  await w.db.put({ pk: lockPk, sk: `quakes#${QUAKES}`, expires_at: w.clock.now() + 5 });
+  const t0 = w.vt.ms;
+  const r = await w.gate.handle(req());
+  assert.equal(bodyOf(r).ok, false);
+  assert.ok(w.vt.ms - t0 <= 500, `waited ${w.vt.ms - t0} ms for a stale lock`);
+});
+
+test("r3-2: a raw query with an empty segment or a segment that is not name=value is 400 bad params, before any db read", async () => {
+  for (const q of ["&", "&&", "window=day&&min=2.5", "&window=day", "window=day&", "x", "=v", "a=", "window=day&x", "window=day&=1", "window=day&min="]) {
+    const w = world();
+    await w.setRow({ age: 5 });
+    const gets = countGets(w);
+    const r = await w.gate.handle({ ...req({ query: "window=day" }), rawQuery: q });
+    assert.equal(r.status, 400, q);
+    assert.deepEqual(bodyOf(r), { error: "bad params" });
+    assert.equal(r.headers["cache-control"], "no-store");
+    assert.equal(gets.n, 0, `no db read for ${q}`);
+    assert.equal(w.invokes.length, 0);
+  }
+});

@@ -42,6 +42,9 @@ const MEMBER_WINDOW_S = 3600; // a row read by a member app this recently still 
 const NEGATIVE_MS = 60_000; // a missing registry entry is remembered this long
 // Nothing from the request is allowed to make more than one edge key per row: no %-escapes, no +, nothing but printable ASCII.
 const RAW_QUERY_REFUSED = /[%+]|[^\x20-\x7e]/;
+// A non-empty raw query is segments joined by "&", every one name=value with a non-empty name (no "=") and a non-empty value:
+// no "&&", no leading or trailing "&", no bare "x", "=v" or "a=". Each such spelling would be one more edge key for one row.
+const RAW_QUERY_SHAPE = /^[^=&]+=[^&]+(&[^=&]+=[^&]+)*$/;
 
 const sha256 = (s) => createHash("sha256").update(s).digest();
 const sameSecret = (given, secret) => typeof given === "string" && given !== "" && timingSafeEqual(sha256(given), sha256(secret));
@@ -132,7 +135,10 @@ export function createGate(deps) {
   async function inFlight(source, canonical) {
     const gl = await db.get(lockPk, gateLockSk(source, canonical));
     if (gl && gl.done !== true) return true;
-    return (await db.get(lockPk, lockSk(source, canonical))) !== null;
+    // The fetcher's lock item has expires_at = take time + LOCK_SECONDS, so its age is known: a lock older than the gate's
+    // own deadline is a fetch that has already been given up on (or a lock that could not be freed), not one in flight.
+    const fl = await db.get(lockPk, lockSk(source, canonical));
+    return fl !== null && clock.now() - (fl.expires_at - LOCK_SECONDS) <= DEADLINE_MS / 1000;
   }
 
   // Poll for a row newer than `baseline` (the one the caller saw), only while a fetch is in flight and the row shows no
@@ -246,7 +252,7 @@ export function createGate(deps) {
 
     // The edge keys on the raw query, so only one spelling of a value may reach the cache: no %-escapes, no +, no non-ASCII
     // (a stranger could otherwise mint endless edge keys for one row). The handler always sets rawQuery.
-    const rawBad = typeof req.rawQuery === "string" && RAW_QUERY_REFUSED.test(req.rawQuery);
+    const rawBad = typeof req.rawQuery === "string" && (RAW_QUERY_REFUSED.test(req.rawQuery) || (req.rawQuery !== "" && !RAW_QUERY_SHAPE.test(req.rawQuery)));
 
     if (list) {
       if (rawBad || (req.queryPairs ?? Object.keys(req.query ?? {})).length > 0) return fail(400, "bad params", entry, "data_bad_params");

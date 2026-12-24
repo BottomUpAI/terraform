@@ -1648,6 +1648,18 @@ run "apps_data" {
       aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].name == "DataFetchAttempts" &&
       aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].namespace == "AppsData" &&
       aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].value == "1" &&
+      aws_cloudwatch_log_metric_filter.apps_data_lock_stuck.log_group_name == "/aws/lambda/apps-data-fetcher" &&
+      aws_cloudwatch_log_metric_filter.apps_data_lock_stuck.pattern == "\"lock_not_freed\"" &&
+      aws_cloudwatch_log_metric_filter.apps_data_lock_stuck.metric_transformation[0].name == "DataLockStuck" &&
+      aws_cloudwatch_log_metric_filter.apps_data_lock_stuck.metric_transformation[0].namespace == "AppsData" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.alarm_name == "apps-data-lock-stuck" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.namespace == "AppsData" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.metric_name == "DataLockStuck" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.period == 300 &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.threshold == 1 &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.treat_missing_data == "notBreaching" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.alarm_name == "apps-data-fetch-throttles" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.metric_name == "Throttles" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.threshold == 1 &&
@@ -1664,7 +1676,7 @@ run "apps_data" {
       aws_cloudwatch_metric_alarm.apps_data_gate_5xx.threshold == 5 &&
       aws_cloudwatch_metric_alarm.apps_data_gate_5xx.comparison_operator == "GreaterThanOrEqualToThreshold"
     )
-    error_message = "the six data alarms, the fetch-attempts metric filter, and their thresholds"
+    error_message = "the seven data alarms, the two metric filters, and their thresholds"
   }
 
   assert {
@@ -1676,6 +1688,7 @@ run "apps_data" {
         aws_cloudwatch_metric_alarm.apps_data_fetch_throttles,
         aws_cloudwatch_metric_alarm.apps_data_gate_errors,
         aws_cloudwatch_metric_alarm.apps_data_gate_5xx,
+        aws_cloudwatch_metric_alarm.apps_data_lock_stuck,
       ] : a.treat_missing_data == "notBreaching" && length(a.alarm_actions) == 0
     ])
     error_message = "the data alarms treat missing data as fine and notify no one without a topic"
@@ -1698,6 +1711,7 @@ run "apps_data_alarm_actions_use_the_topic" {
         aws_cloudwatch_metric_alarm.apps_data_fetch_throttles,
         aws_cloudwatch_metric_alarm.apps_data_gate_errors,
         aws_cloudwatch_metric_alarm.apps_data_gate_5xx,
+        aws_cloudwatch_metric_alarm.apps_data_lock_stuck,
       ] : a.alarm_actions == toset(["arn:aws:sns:us-east-1:123456789012:alarms"])
     ])
     error_message = "the data alarms notify the topic"
