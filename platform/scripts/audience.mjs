@@ -66,6 +66,7 @@ try {
   console.log(`block list and deny_dids: ${r.denied}`);
   console.log(`admitted by the audience (not counting allowlist_dids): ${r.admitted}`);
   console.log(`max_add per source per refresh: ${spec.max_add}; a first refresh above that needs accept`);
+  if (r.per_source.some((x) => x.kind === "file" && x.outcome === "not_checked")) console.log("note: the file was not read (no --files-dir): its people are not in these numbers");
   const badFile = r.per_source.some((x) => x.kind === "file" && x.outcome !== undefined && !["ok", "not_checked"].includes(x.outcome));
   if (badFile) {
     console.error("audience: a file would be refused by the refresh (the last good list would stay)");
