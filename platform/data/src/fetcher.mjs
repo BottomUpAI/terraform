@@ -100,6 +100,7 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
     // The event must carry exactly the canonical form; the row key is built from the re-parsed one.
     if (!parsed || !parsed.ok || parsed.canonical !== params) return { ok: false, reason: "bad_params" };
     const { canonical, values } = parsed;
+    state.canonical = canonical;
 
     if (!(await takeLock(db, clock, id, canonical))) return { ok: false, reason: "lock_held" };
     try {
@@ -121,11 +122,15 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
 
       let reason = r.ok ? null : r.reason;
       if (r.ok) {
+        // The write is not conditional, so look again first: a fetch that ran past its lock must not replace a row
+        // that a newer fetch wrote meanwhile (its member_at is the newer one too).
+        const latest = await readRow(db, id, canonical);
+        if (latest && Number.isFinite(latest.fetched_at) && latest.fetched_at > fetchedAt) return { ok: false, reason: "superseded" };
         const wrote = await writeRow(db, id, canonical, {
           data: r.data,
           fetched_at: fetchedAt,
           expires_at: rowExpiry(fetchedAt, src.cache.max_stale_s),
-          member_at: row?.member_at,
+          member_at: latest?.member_at ?? row?.member_at,
         });
         if (wrote) return { ok: true, fetched_at: fetchedAt };
         reason = "too_large"; // a trimmed answer that will not fit a row is a failure, not a truncation
@@ -140,7 +145,8 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
       try {
         await freeLock(db, id, canonical);
       } catch {
-        // The lock expires by itself in 10 s.
+        // The lock expires by itself in 10 s. But say so: a role that cannot free its lock would otherwise be silent.
+        state.lockFreeFailed = true;
       }
     }
   }
@@ -151,7 +157,7 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
     const fails = (Number.isSafeInteger(row?.fails) ? row.fails : 0) + 1;
     const wait = Math.max(src.limits.min_interval_s, Math.round(src.cache.ttl_s * Math.min(MAX_BACKOFF_FACTOR, 2 ** (fails - 1))));
     const next_try_at = now + wait;
-    await writeFailure(db, id, canonical, { fails, next_try_at, expires_at: next_try_at + 3600 });
+    await writeFailure(db, id, canonical, { fails, next_try_at, expires_at: Math.max(Number.isFinite(row?.expires_at) ? row.expires_at : 0, next_try_at + 3600) });
   }
 
   /** refresh({source, params, member}) -> {ok:true, fetched_at} | {ok:false, reason} (a fixed code). */
@@ -169,6 +175,8 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
     if (state.fetch_ms !== undefined) fields.fetch_ms = state.fetch_ms;
     try {
       log(fields);
+      // Once per invocation, a fixed reason (never the error's text).
+      if (state.lockFreeFailed) log({ at: fields.at, call: "data fetch", outcome: "lock_free_failed", reason: "store_failed", ...(state.source !== undefined ? { source: state.source } : {}) });
     } catch {
       // logging never changes the answer
     }

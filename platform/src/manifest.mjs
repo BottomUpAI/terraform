@@ -14,11 +14,14 @@
 // Each is in the normalized recipe only when present, and `reference` joins
 // template_hash only when present, so a recipe without them hashes as before.
 import { createHash } from "node:crypto";
-import { DATA_IDS } from "../data/src/data-ids.mjs";
 
 export const MAX_MANIFEST_BYTES = 32 * 1024;
 // `data.<id>` in uses names a live-data source (plans/live-data.md); at most this many per app.
 export const MAX_DATA_USES = 4;
+// Any well-formed id is accepted here, known or not: a source removed from the catalog later must not make the
+// manifests that name it fail (login, store and "Delete my data" would 404 for that app). Only the gate (its
+// catalog) and the builder (sources.json) refuse an unknown id.
+const DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 const MANIFEST_KEYS = new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 const USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
@@ -140,7 +143,7 @@ function recipeProblems(name, r, uses, out) {
 }
 
 /** Check a parsed app.json. `rawBytesLength` is the byte length of the file it came from. */
-export function validateManifest(data, rawBytesLength, { dataIds = DATA_IDS } = {}) {
+export function validateManifest(data, rawBytesLength) {
   const problems = [];
   if (!Number.isInteger(rawBytesLength) || rawBytesLength < 0 || rawBytesLength > MAX_MANIFEST_BYTES) problems.push("it is over 32 KB");
   if (!isObject(data)) return { ok: false, problems: [...problems, "it isn't a JSON object"] };
@@ -151,7 +154,7 @@ export function validateManifest(data, rawBytesLength, { dataIds = DATA_IDS } = 
   if (!isText(data.title, 1, 80)) problems.push("title must be a string of 1-80 characters");
   const rawUses = data.uses;
   let uses = new Set();
-  const isDataUse = (u) => u.startsWith("data.") && dataIds.includes(u.slice(5));
+  const isDataUse = (u) => u.startsWith("data.") && DATA_ID.test(u.slice(5));
   if (
     !Array.isArray(rawUses) ||
     rawUses.length === 0 ||

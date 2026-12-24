@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { validateManifest } from "../src/manifest.mjs";
 import { loadManifest } from "../src/config.mjs";
-import { BUCKET, APP, fakeS3, fixedClock, request, testPlatform } from "./fakes.mjs";
+import { BUCKET, APP, fakeS3, fixedClock, request, testConfig, testPlatform } from "./fakes.mjs";
 
 const valid = JSON.parse(readFileSync(new URL("./fixtures/manifests/case-1-valid.json", import.meta.url), "utf8"));
 const base = (uses, extra = {}) => ({ platform: 1, title: "Live", uses, ...extra });
@@ -34,8 +34,12 @@ test("at most 4 distinct data sources; duplicates refused", () => {
   bad(base(["data.quakes", "data.space-kp", "data.tides-now", "data.river-now", "data.weather-now"]));
   bad(base(["data.quakes", "data.quakes"]));
 });
-test("an id not in the list is refused (including prototype-ish and malformed ids)", () => {
-  for (const id of ["data.nonesuch", "data.", "data", "data.__proto__", "data.constructor", "data.Quakes", "data.quakes ", "data.quakes/x", "data.*", "data.quakes.x", "Data.quakes"]) bad(base([id]));
+test("any well-formed data.<id> is accepted (the catalog is the gate's business, not the manifest's); malformed ids are refused", () => {
+  ok(base(["data.nonesuch"]));
+  ok(base(["data.a"]));
+  ok(base(["data.a-b-9"]));
+  ok(base(["data." + "a".repeat(31)]));
+  for (const id of ["data.", "data", "data.__proto__", "data.constructor ", "data.Quakes", "data.quakes ", "data.quakes/x", "data.*", "data.quakes.x", "Data.quakes", "data.-a", "data." + "a".repeat(32), "data.q\u00fcakes", "data.a_b"]) bad(base([id]));
   bad(base([1]));
   bad(base([null]));
   bad(base([["data.quakes"]]));
@@ -56,10 +60,6 @@ test("empty, missing and non-array uses are still refused", () => {
   bad({ platform: 1, title: "x" });
   bad(base("data.quakes"));
 });
-test("an injected id list is used (the default is the committed DATA_IDS)", () => {
-  ok(base(["data.zzz"]), { dataIds: ["zzz"] });
-  bad(base(["data.quakes"]), { dataIds: ["zzz"] });
-});
 test("existing manifests are unchanged by the new rules", () => {
   const m = ok(valid);
   assert.deepEqual(m.uses, valid.uses);
@@ -74,7 +74,23 @@ test("loadManifest (the main Lambda's path) accepts a data-only manifest and a m
   const clock = fixedClock();
   assert.deepEqual((await loadManifest(s3, "only-data", clock, BUCKET)).uses, ["data.quakes"]);
   assert.deepEqual((await loadManifest(s3, "mixed", clock, BUCKET)).uses, ["auth", "data.quakes"]);
-  assert.equal(await loadManifest(s3, "wrong", clock, BUCKET), null);
+  assert.deepEqual((await loadManifest(s3, "wrong", clock, BUCKET)).uses, ["data.nonesuch"], "a source removed later does not break the registered manifest");
+});
+
+test("a config with data_apps:[12] does not take the main platform down: other apps still get /me, login and store", async () => {
+  const config = testConfig({ data_apps: [12] });
+  const { platform } = testPlatform({ config });
+  const res = await platform.handle(request({ path: "/_platform/v1/me" }));
+  assert.equal(res.status, 401, "a normal 'not signed in', not 503 platform unavailable");
+  assert.deepEqual(JSON.parse(res.body), { error: "not signed in" });
+  const baseline = testPlatform({ config: testConfig() }).platform;
+  for (const path of ["/_platform/v1/auth/login", "/_platform/v1/store", "/_platform/v1/ai/budget"]) {
+    const a = await platform.handle(request({ path }));
+    const b = await baseline.handle(request({ path }));
+    assert.equal(a.status, b.status, `${path}: the same answer as a config without data_apps`);
+  }
+  const data = await platform.handle(request({ path: "/_platform/v1/data/quakes" }));
+  assert.ok(data.status >= 400 && data.status < 500, `data on the main Lambda is refused (${data.status})`);
 });
 
 test("the main Lambda on a data-only app: every platform route fails closed, none crashes", async () => {

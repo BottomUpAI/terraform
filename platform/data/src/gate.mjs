@@ -12,10 +12,11 @@
 //      the app in data_apps (403)   -- so a stranger cannot tell an unknown source from a known one
 //   7. the source (or list) is in the catalog                 else 404
 //   8. the registry manifest has data.<id> (any data.* for a list)   else 403
-//   9. the params are valid (unknown, duplicate or bad value)  else 400
+//   9. the raw query has no %, + or non-ASCII, and the params are valid (unknown, duplicate or bad value)  else 400
 //  10. the cache row: fresh -> serve; stale -> serve now and refresh in the background;
 //      none, or past max_stale -> take the lock, invoke the fetcher and wait up to 4 s, then answer
-//      from what the row holds, or ok:false.
+//      from what the row holds, or ok:false. A row in back-off (next_try_at ahead) is never invoked for; a loser
+//      polls only while a fetch is in flight, and only one poller per row per container.
 //
 // The gate ignores cookies entirely and never sets one. Nothing from the request is echoed in any answer, and
 // nothing from upstream reaches an answer except the row's trimmed `data`.
@@ -23,7 +24,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { NAME_RE, cachedRead, dataStatus, loadConfig, loadManifest } from "../../src/config.mjs";
 import { failure, respond } from "../../src/http.mjs";
 import { log } from "../../src/log.mjs";
-import { LOCK_SECONDS, ageOf, lockPk, markMember, readRow, rowData } from "./cachedb.mjs";
+import { LOCK_SECONDS, ageOf, lockPk, lockSk, markMember, readRow, rowData } from "./cachedb.mjs";
 import { createLimiter } from "./limiter.mjs";
 import { canonicalParams } from "./params.mjs";
 
@@ -35,7 +36,11 @@ export const DEADLINE_MS = 4000;
 export const POLL_MS = 250;
 const MAX_CACHE_S = 300; // an off switch or a cost trip reaches every edge cache within 5 minutes
 const STALE_CACHE_S = 15;
-const LIST_CACHE_S = 3600;
+const LIST_CACHE_S = 300; // a list change or an off switch reaches every edge within 5 minutes too
+const SHORT_LOCK_S = 2; // the gate lock after its own fetch returned: no new invoke for the same row for a moment
+const NEGATIVE_MS = 60_000; // a missing registry entry is remembered this long
+// Nothing from the request is allowed to make more than one edge key per row: no %-escapes, no +, nothing but printable ASCII.
+const RAW_QUERY_REFUSED = /[%+]|[^\x20-\x7e]/;
 
 const sha256 = (s) => createHash("sha256").update(s).digest();
 const sameSecret = (given, secret) => typeof given === "string" && given !== "" && timingSafeEqual(sha256(given), sha256(secret));
@@ -69,7 +74,17 @@ export function createGate(deps) {
   // The gate's own single-flight lock: one caller per row per 10 s sends an invoke. It is NOT cachedb's
   // takeLock: the fetcher takes that one itself, so the gate holding it would make every fetch answer
   // lock_held. Same partition (lock items), its own sort-key prefix, so the two never collide.
-  const takeGateLock = (source, canonical) => db.put({ pk: lockPk, sk: `gate#${source}#${canonical}`, expires_at: clock.now() + LOCK_SECONDS }, { ifAbsent: true });
+  const gateLockSk = (source, canonical) => `gate#${source}#${canonical}`;
+  const takeGateLock = (source, canonical) => db.put({ pk: lockPk, sk: gateLockSk(source, canonical), expires_at: clock.now() + LOCK_SECONDS }, { ifAbsent: true });
+  // The winner's own fetch has returned: mark the lock done and let it lapse in a moment (a landed fetch lets it lapse
+  // at once). Losers poll only while a lock is not done. A plain put: the gate role has no DeleteItem and needs none.
+  const endGateLock = (source, canonical, landed) => db.put({ pk: lockPk, sk: gateLockSk(source, canonical), expires_at: clock.now() + (landed ? 0 : SHORT_LOCK_S), done: true }).catch(() => {});
+
+  // At most one poller per row in this container: the others answer at once, so strangers cycling edge keys for one
+  // row cannot hold more than one gate slot for the poll.
+  const pollers = new Set();
+  // Registry entries known to be missing (or refused by S3 with 403, which is what a role without ListBucket sees).
+  const missing = new Map(); // app -> { until, logged }
 
   // The row, parsed: { row, data, age } with data a plain object, or null when there is no usable value.
   async function readUsable(source, canonical) {
@@ -80,7 +95,9 @@ export function createGate(deps) {
     return { row, usable: { data, age, fetchedAt: row.fetched_at } };
   }
 
-  // Ask the fetcher to refresh; never throws. wait:true resolves with the race result or null at the deadline.
+  // Ask the fetcher to refresh; never throws. The invoke is always awaited (a Lambda is frozen once its handler returns,
+  // so an un-awaited Event invoke may never be sent), but never past `remainingMs`. Resolves with the fetcher's answer;
+  // entry.settled says whether the invoke itself ended (answered or failed) before the deadline.
   async function invoke(source, canonical, member, wait, remainingMs, entry) {
     const payload = { data_fetch: { source: source.id, params: canonical, member, wait } };
     let p;
@@ -88,16 +105,16 @@ export function createGate(deps) {
       p = Promise.resolve(lambda.invokeFetcher(payload, { wait }));
     } catch {
       entry.reason = "data_unavailable";
-      return null;
-    }
-    p.catch(() => {});
-    if (!wait) {
-      p.catch(() => (entry.reason = "data_unavailable"));
+      entry.settled = true;
       return null;
     }
     const started = nowMs();
     const result = await Promise.race([
-      p.then((r) => r, () => {
+      p.then((r) => {
+        entry.settled = true;
+        return wait ? r : null;
+      }, () => {
+        entry.settled = true;
         entry.reason = "data_unavailable";
         return null;
       }),
@@ -106,19 +123,37 @@ export function createGate(deps) {
         return null;
       }),
     ]);
-    entry.fetch_ms = Math.round(nowMs() - started);
+    if (wait) entry.fetch_ms = Math.round(nowMs() - started);
     return result;
   }
 
-  // Poll for a row newer than `baseline` (the one the caller saw) until the deadline.
+  // Is a fetch for this row still on its way: the winner's gate lock not yet marked done, or the fetcher's own lock held?
+  async function inFlight(source, canonical) {
+    const gl = await db.get(lockPk, gateLockSk(source, canonical));
+    if (gl && gl.done !== true) return true;
+    return (await db.get(lockPk, lockSk(source, canonical))) !== null;
+  }
+
+  // Poll for a row newer than `baseline` (the one the caller saw), only while a fetch is in flight and the row shows no
+  // newer failed attempt, and not past the deadline. Lock first, then row: if the lock is gone, the row read after it
+  // already includes whatever that fetch wrote.
   async function pollForNewer(source, canonical, baseline, t0) {
-    for (;;) {
-      const left = DEADLINE_MS - (nowMs() - t0);
-      if (left <= 0) return null;
-      await sleep(Math.min(POLL_MS, left));
-      const { usable } = await readUsable(source.id, canonical);
-      if (usable && usable.fetchedAt > baseline) return usable;
-      if (DEADLINE_MS - (nowMs() - t0) <= 0) return null;
+    const key = `${source.id}\u0000${canonical}`;
+    if (pollers.has(key)) return null;
+    pollers.add(key);
+    try {
+      for (;;) {
+        const flying = await inFlight(source.id, canonical);
+        const { row, usable } = await readUsable(source.id, canonical);
+        if (usable && usable.fetchedAt > baseline) return usable;
+        if (row && Number.isFinite(row.next_try_at) && row.next_try_at > clock.now()) return null; // a newer attempt failed
+        if (!flying) return null;
+        const left = DEADLINE_MS - (nowMs() - t0);
+        if (left <= 0) return null;
+        await sleep(Math.min(POLL_MS, left));
+      }
+    } finally {
+      pollers.delete(key);
     }
   }
 
@@ -139,9 +174,9 @@ export function createGate(deps) {
     if (age <= ttl) {
       // next_check_s: seconds until this row is next due, at least 1 and at most 300 (the edge's ceiling too).
       const next = Math.max(1, Math.min(MAX_CACHE_S, ttl - age));
-      return json(200, { ...base, ok: true, stale: false, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: next, ...tail, data: usable.data }, `public, max-age=${next}, stale-if-error=600`);
+      return json(200, { ...base, ok: true, stale: false, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: next, ...tail, data: usable.data }, `public, max-age=${next}`);
     }
-    return json(200, { ...base, ok: true, stale: true, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: STALE_CACHE_S, ...tail, data: usable.data }, `public, max-age=${STALE_CACHE_S}, stale-if-error=600`);
+    return json(200, { ...base, ok: true, stale: true, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: STALE_CACHE_S, ...tail, data: usable.data }, `public, max-age=${STALE_CACHE_S}`);
   }
 
   const json = (status, body, cacheControl) => ({ status, body, headers: { "cache-control": cacheControl, "content-type": "application/json" } });
@@ -171,31 +206,54 @@ export function createGate(deps) {
     const status = dataStatus(config, app);
     if (status === "platform_disabled") return fail(503, "closed", entry, "data_closed");
     if (status === "app_disabled") return fail(410, "closed", entry, "data_closed");
+    if (status === "data_config_bad") return fail(503, "platform unavailable", entry, "data_unavailable");
     if (status === "not_listed") return fail(403, "data not enabled", entry, "data_not_enabled");
 
     const source = catalog.sources.get(id);
     const list = source ? undefined : catalog.lists.get(id);
     if (!source && !list) return fail(404, "unknown source", entry);
 
+    // A registry entry that is missing, or that S3 refuses with 403 (the gate's role cannot list the bucket, so S3 says
+    // 403 for a key that is not there), is "no data": remembered 60 s, so a data_apps entry with no registry entry costs
+    // one S3 read a minute, not one per request. Any other failure is 503 and is never remembered.
+    const gone = missing.get(app);
+    if (gone && nowMs() < gone.until) return fail(403, "data not enabled", entry, "data_not_enabled");
     let manifest;
     try {
       manifest = await loadManifest(s3, app, clock, env.BUCKET);
-    } catch {
-      return fail(503, "platform unavailable", entry, "data_unavailable");
+    } catch (err) {
+      if (err?.name !== "AccessDenied" && err?.$metadata?.httpStatusCode !== 403) return fail(503, "platform unavailable", entry, "data_unavailable");
+      manifest = null;
     }
+    if (manifest === null || manifest === undefined) {
+      const logged = gone?.logged ?? -Infinity;
+      if (nowMs() - logged >= NEGATIVE_MS) {
+        log({ at: new Date(clock.now() * 1000).toISOString(), app, call: "data registry", outcome: "failed", reason: "registry_missing" });
+        missing.set(app, { until: nowMs() + NEGATIVE_MS, logged: nowMs() });
+      } else {
+        missing.set(app, { until: nowMs() + NEGATIVE_MS, logged });
+      }
+      return fail(403, "data not enabled", entry, "data_not_enabled");
+    }
+    missing.delete(app);
     const uses = Array.isArray(manifest?.uses) ? manifest.uses : [];
     const allowed = source ? uses.includes(`data.${id}`) : uses.some((u) => u.startsWith("data."));
     if (!allowed) return fail(403, "data not enabled", entry, "data_not_enabled");
     const member = uses.includes("auth");
 
+    // The edge keys on the raw query, so only one spelling of a value may reach the cache: no %-escapes, no +, no non-ASCII
+    // (a stranger could otherwise mint endless edge keys for one row). The handler always sets rawQuery.
+    const rawBad = typeof req.rawQuery === "string" && RAW_QUERY_REFUSED.test(req.rawQuery);
+
     if (list) {
-      if ((req.queryPairs ?? Object.keys(req.query ?? {})).length > 0) return fail(400, "bad params", entry, "data_bad_params");
+      if (rawBad || (req.queryPairs ?? Object.keys(req.query ?? {})).length > 0) return fail(400, "bad params", entry, "data_bad_params");
       entry.source = id;
       const items = (list.items ?? []).map((i) => ({ id: i.id, name: i.name, lat: Number.isFinite(i.lat) ? i.lat : null, lon: Number.isFinite(i.lon) ? i.lon : null }));
       return json(200, { list: id, title: list.title, items }, `public, max-age=${LIST_CACHE_S}`);
     }
 
     // req.queryPairs (the handler adds it) keeps duplicates, which req.query drops.
+    if (rawBad) return fail(400, "bad params", entry, "data_bad_params");
     const params = canonicalParams(source, catalog, req.queryPairs ?? req.query);
     if (!params.ok) return fail(400, "bad params", entry, "data_bad_params");
     const canonical = params.canonical;
@@ -209,9 +267,16 @@ export function createGate(deps) {
       if (member && row && usable) await markMember(db, clock, id, canonical, row).catch(() => {});
 
       if (fresh) return answer(source, usable, entry);
+      // A row in back-off (its last attempt failed and next_try_at is ahead): nothing to ask for, no lock, no invoke.
+      const backoff = row && Number.isFinite(row.next_try_at) && row.next_try_at > clock.now();
       if (servable) {
-        // Stale: answer now; the one caller that wins the lock asks for a refresh and does not wait for it.
-        if (await takeGateLock(id, canonical)) await invoke(source, canonical, member, false, 0, entry);
+        // Stale: answer now; the one caller that wins the lock asks for a refresh (the invoke is sent before the answer
+        // returns, but its result is not waited for).
+        if (!backoff && (await takeGateLock(id, canonical))) await invoke(source, canonical, member, false, DEADLINE_MS - (nowMs() - t0), entry);
+        return answer(source, usable, entry);
+      }
+      if (backoff) {
+        entry.reason = "data_unavailable";
         return answer(source, usable, entry);
       }
 
@@ -222,6 +287,8 @@ export function createGate(deps) {
         await invoke(source, canonical, member, true, DEADLINE_MS - (nowMs() - t0), entry);
         const again = await readUsable(id, canonical);
         if (again.usable && again.usable.fetchedAt > baseline) after = again.usable;
+        // Its own fetch returned: free the lock (landed) or shorten it (refused or failed), so losers stop polling.
+        if (entry.settled) await endGateLock(id, canonical, after !== null);
       } else {
         after = await pollForNewer(source, canonical, baseline, t0);
       }

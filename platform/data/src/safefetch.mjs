@@ -3,7 +3,8 @@
 // nothing about the network.
 //
 //   const safeFetch = createSafeFetch({ lookup, addressAllowed, port, tlsOptions, request });
-//   const r = await safeFetch({ url, hosts, accept, maxBytes, timeoutMs, connectMs, userAgent });
+//   const r = await safeFetch({ url, hosts, accept, maxBytes, timeoutMs, connectMs, userAgent, signal? });
+//   (an aborted `signal` ends the fetch at once as `timeout` and destroys the socket)
 //   r = { ok: true, json, bytes, contentType } | { ok: false, reason }
 //
 // Reasons (the contract's list, nothing else; never the url, an address, an
@@ -148,6 +149,9 @@ export function createSafeFetch({ lookup = defaultLookup, addressAllowed = defau
     if (!q) return Promise.resolve({ ok: false, reason: "internal" });
     const { hostname, target, accept, maxBytes } = q;
 
+    const signal = req.signal;
+    if (signal?.aborted) return Promise.resolve({ ok: false, reason: "timeout" }); // the caller already gave up: no lookup, no socket
+
     return new Promise((resolve) => {
       let done = false;
       let cur = null; // { creq, sock } of the attempt in progress
@@ -163,9 +167,13 @@ export function createSafeFetch({ lookup = defaultLookup, addressAllowed = defau
         done = true;
         clearTimeout(tAll);
         clearTimeout(tConn);
+        signal?.removeEventListener?.("abort", onAbort);
         kill();
         resolve(r);
       };
+      // An abort (the fetcher gave up on this part: a sibling failed or the deadline passed) destroys the socket at once.
+      const onAbort = () => finish({ ok: false, reason: "timeout" });
+      signal?.addEventListener?.("abort", onAbort, { once: true });
       const fail = (reason) => finish({ ok: false, reason });
       const tAll = setTimeout(() => fail("timeout"), q.timeoutMs);
       const tConn = setTimeout(() => fail("timeout"), q.connectMs);

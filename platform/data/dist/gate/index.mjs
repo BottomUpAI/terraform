@@ -385,7 +385,7 @@ function paramProblems(name, rule, lists, problems) {
   } else {
     const bad3 = patternProblem(rule.pattern);
     if (bad3) problems.push(`${w}: ${bad3}`);
-    if (!isInt2(rule.max_len) || rule.max_len < 1 || rule.max_len > 64) problems.push(`${w}: a pattern needs max_len 1-64`);
+    if (!isInt2(rule.max_len) || rule.max_len < 1 || rule.max_len > 32) problems.push(`${w}: a pattern needs max_len 1-32 (a parameter value is at most 32 characters)`);
     if (!bad3 && has(rule, "default")) {
       const d = rule.default;
       const fits = typeof d === "string" && isInt2(rule.max_len) && d.length <= rule.max_len && new RegExp(rule.pattern).test(d) && !isDots(d);
@@ -768,8 +768,12 @@ for (const code of [
   // the gate: the request's parameters were refused
   "data_limited",
   // the gate: a limiter or concurrency cap said busy
-  "data_unavailable"
+  "data_unavailable",
   // the gate: the cache or config could not be read
+  "superseded",
+  // the fetcher: a newer row for the same key landed while this fetch ran; this result was dropped
+  "registry_missing"
+  // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
 function log(fields) {
   const out = {};
@@ -1112,13 +1116,9 @@ function parseAudience(raw) {
 
 // src/manifest.mjs
 import { createHash } from "node:crypto";
-
-// data/src/data-ids.mjs
-var DATA_IDS = Object.freeze(["quakes", "river-now", "space-kp", "space-wind", "tides-next", "tides-now", "weather-now"]);
-
-// src/manifest.mjs
 var MAX_MANIFEST_BYTES = 32 * 1024;
 var MAX_DATA_USES = 4;
+var DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
 var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
@@ -1221,7 +1221,7 @@ function recipeProblems(name, r, uses, out) {
   }
   return problems;
 }
-function validateManifest(data, rawBytesLength, { dataIds = DATA_IDS } = {}) {
+function validateManifest(data, rawBytesLength) {
   const problems = [];
   if (!Number.isInteger(rawBytesLength) || rawBytesLength < 0 || rawBytesLength > MAX_MANIFEST_BYTES) problems.push("it is over 32 KB");
   if (!isObject3(data)) return { ok: false, problems: [...problems, "it isn't a JSON object"] };
@@ -1232,7 +1232,7 @@ function validateManifest(data, rawBytesLength, { dataIds = DATA_IDS } = {}) {
   if (!isText2(data.title, 1, 80)) problems.push("title must be a string of 1-80 characters");
   const rawUses = data.uses;
   let uses = /* @__PURE__ */ new Set();
-  const isDataUse = (u) => u.startsWith("data.") && dataIds.includes(u.slice(5));
+  const isDataUse = (u) => u.startsWith("data.") && DATA_ID.test(u.slice(5));
   if (!Array.isArray(rawUses) || rawUses.length === 0 || !rawUses.every((u) => typeof u === "string" && (USES.includes(u) || isDataUse(u))) || new Set(rawUses).size !== rawUses.length) {
     problems.push(`uses must list some of ${USES.join(", ")}, or data.<source>, each once`);
   } else {
@@ -1348,17 +1348,22 @@ function checkConfig(c) {
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...a.caps ?? {} }, ...audience ? { audience } : {}, ...a.ai_slots !== void 0 ? { ai_slots: a.ai_slots } : {} };
   }
   let dataApps = [];
+  let dataAppsOk = true;
   if (c.data_apps !== void 0) {
     const d = c.data_apps;
-    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) return null;
-    dataApps = d;
+    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) {
+      dataAppsOk = false;
+    } else {
+      dataApps = d;
+    }
   }
-  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]) };
+  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]), data_apps_ok: dataAppsOk };
 }
 var MAX_DATA_APPS = 64;
 function dataStatus(config, name) {
   if (config?.platform_enabled !== true) return "platform_disabled";
   if (Object.hasOwn(config.apps ?? {}, name) && config.apps[name].enabled === false) return "app_disabled";
+  if (config.data_apps_ok === false) return "data_config_bad";
   if (!Array.isArray(config.data_apps) || !config.data_apps.includes(name)) return "not_listed";
   return "ok";
 }
@@ -1400,6 +1405,7 @@ var MEMBER_MARK_SECONDS = 60;
 var rowPk = (source) => `data#${source}`;
 var rowSk = (canonical) => `row#${canonical}`;
 var lockPk = "data#lock";
+var lockSk = (source, canonical) => `${source}#${canonical}`;
 async function readRow(db, source, canonical) {
   return db.get(rowPk(source), rowSk(canonical));
 }
@@ -1566,7 +1572,10 @@ var DEADLINE_MS = 4e3;
 var POLL_MS = 250;
 var MAX_CACHE_S = 300;
 var STALE_CACHE_S = 15;
-var LIST_CACHE_S = 3600;
+var LIST_CACHE_S = 300;
+var SHORT_LOCK_S = 2;
+var NEGATIVE_MS = 6e4;
+var RAW_QUERY_REFUSED = /[%+]|[^\x20-\x7e]/;
 var sha256 = (s) => createHash2("sha256").update(s).digest();
 var sameSecret = (given, secret) => typeof given === "string" && given !== "" && timingSafeEqual(sha256(given), sha256(secret));
 var defaultSleep = (ms) => new Promise((res) => setTimeout(res, ms).unref?.());
@@ -1588,7 +1597,12 @@ function createGate(deps) {
       return null;
     }
   }
-  const takeGateLock = (source, canonical) => db.put({ pk: lockPk, sk: `gate#${source}#${canonical}`, expires_at: clock.now() + LOCK_SECONDS }, { ifAbsent: true });
+  const gateLockSk = (source, canonical) => `gate#${source}#${canonical}`;
+  const takeGateLock = (source, canonical) => db.put({ pk: lockPk, sk: gateLockSk(source, canonical), expires_at: clock.now() + LOCK_SECONDS }, { ifAbsent: true });
+  const endGateLock = (source, canonical, landed) => db.put({ pk: lockPk, sk: gateLockSk(source, canonical), expires_at: clock.now() + (landed ? 0 : SHORT_LOCK_S), done: true }).catch(() => {
+  });
+  const pollers = /* @__PURE__ */ new Set();
+  const missing = /* @__PURE__ */ new Map();
   async function readUsable(source, canonical) {
     const row = await readRow(db, source, canonical);
     const data = rowData(row);
@@ -1603,17 +1617,16 @@ function createGate(deps) {
       p = Promise.resolve(lambda.invokeFetcher(payload, { wait }));
     } catch {
       entry.reason = "data_unavailable";
-      return null;
-    }
-    p.catch(() => {
-    });
-    if (!wait) {
-      p.catch(() => entry.reason = "data_unavailable");
+      entry.settled = true;
       return null;
     }
     const started = nowMs();
     const result = await Promise.race([
-      p.then((r) => r, () => {
+      p.then((r) => {
+        entry.settled = true;
+        return wait ? r : null;
+      }, () => {
+        entry.settled = true;
         entry.reason = "data_unavailable";
         return null;
       }),
@@ -1622,17 +1635,31 @@ function createGate(deps) {
         return null;
       })
     ]);
-    entry.fetch_ms = Math.round(nowMs() - started);
+    if (wait) entry.fetch_ms = Math.round(nowMs() - started);
     return result;
   }
+  async function inFlight(source, canonical) {
+    const gl = await db.get(lockPk, gateLockSk(source, canonical));
+    if (gl && gl.done !== true) return true;
+    return await db.get(lockPk, lockSk(source, canonical)) !== null;
+  }
   async function pollForNewer(source, canonical, baseline, t0) {
-    for (; ; ) {
-      const left = DEADLINE_MS - (nowMs() - t0);
-      if (left <= 0) return null;
-      await sleep(Math.min(POLL_MS, left));
-      const { usable } = await readUsable(source.id, canonical);
-      if (usable && usable.fetchedAt > baseline) return usable;
-      if (DEADLINE_MS - (nowMs() - t0) <= 0) return null;
+    const key = `${source.id}\0${canonical}`;
+    if (pollers.has(key)) return null;
+    pollers.add(key);
+    try {
+      for (; ; ) {
+        const flying = await inFlight(source.id, canonical);
+        const { row, usable } = await readUsable(source.id, canonical);
+        if (usable && usable.fetchedAt > baseline) return usable;
+        if (row && Number.isFinite(row.next_try_at) && row.next_try_at > clock.now()) return null;
+        if (!flying) return null;
+        const left = DEADLINE_MS - (nowMs() - t0);
+        if (left <= 0) return null;
+        await sleep(Math.min(POLL_MS, left));
+      }
+    } finally {
+      pollers.delete(key);
     }
   }
   function answer(source, usable, entry, fromRefresh) {
@@ -1651,9 +1678,9 @@ function createGate(deps) {
     }
     if (age <= ttl) {
       const next = Math.max(1, Math.min(MAX_CACHE_S, ttl - age));
-      return json(200, { ...base, ok: true, stale: false, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: next, ...tail, data: usable.data }, `public, max-age=${next}, stale-if-error=600`);
+      return json(200, { ...base, ok: true, stale: false, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: next, ...tail, data: usable.data }, `public, max-age=${next}`);
     }
-    return json(200, { ...base, ok: true, stale: true, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: STALE_CACHE_S, ...tail, data: usable.data }, `public, max-age=${STALE_CACHE_S}, stale-if-error=600`);
+    return json(200, { ...base, ok: true, stale: true, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: STALE_CACHE_S, ...tail, data: usable.data }, `public, max-age=${STALE_CACHE_S}`);
   }
   const json = (status, body, cacheControl) => ({ status, body, headers: { "cache-control": cacheControl, "content-type": "application/json" } });
   const fail = (status, error, entry, reason, headers) => {
@@ -1677,26 +1704,43 @@ function createGate(deps) {
     const status = dataStatus(config, app);
     if (status === "platform_disabled") return fail(503, "closed", entry, "data_closed");
     if (status === "app_disabled") return fail(410, "closed", entry, "data_closed");
+    if (status === "data_config_bad") return fail(503, "platform unavailable", entry, "data_unavailable");
     if (status === "not_listed") return fail(403, "data not enabled", entry, "data_not_enabled");
     const source = catalog.sources.get(id);
     const list = source ? void 0 : catalog.lists.get(id);
     if (!source && !list) return fail(404, "unknown source", entry);
+    const gone = missing.get(app);
+    if (gone && nowMs() < gone.until) return fail(403, "data not enabled", entry, "data_not_enabled");
     let manifest;
     try {
       manifest = await loadManifest(s3, app, clock, env.BUCKET);
-    } catch {
-      return fail(503, "platform unavailable", entry, "data_unavailable");
+    } catch (err) {
+      if (err?.name !== "AccessDenied" && err?.$metadata?.httpStatusCode !== 403) return fail(503, "platform unavailable", entry, "data_unavailable");
+      manifest = null;
     }
+    if (manifest === null || manifest === void 0) {
+      const logged = gone?.logged ?? -Infinity;
+      if (nowMs() - logged >= NEGATIVE_MS) {
+        log({ at: new Date(clock.now() * 1e3).toISOString(), app, call: "data registry", outcome: "failed", reason: "registry_missing" });
+        missing.set(app, { until: nowMs() + NEGATIVE_MS, logged: nowMs() });
+      } else {
+        missing.set(app, { until: nowMs() + NEGATIVE_MS, logged });
+      }
+      return fail(403, "data not enabled", entry, "data_not_enabled");
+    }
+    missing.delete(app);
     const uses = Array.isArray(manifest?.uses) ? manifest.uses : [];
     const allowed = source ? uses.includes(`data.${id}`) : uses.some((u) => u.startsWith("data."));
     if (!allowed) return fail(403, "data not enabled", entry, "data_not_enabled");
     const member = uses.includes("auth");
+    const rawBad = typeof req.rawQuery === "string" && RAW_QUERY_REFUSED.test(req.rawQuery);
     if (list) {
-      if ((req.queryPairs ?? Object.keys(req.query ?? {})).length > 0) return fail(400, "bad params", entry, "data_bad_params");
+      if (rawBad || (req.queryPairs ?? Object.keys(req.query ?? {})).length > 0) return fail(400, "bad params", entry, "data_bad_params");
       entry.source = id;
       const items = (list.items ?? []).map((i) => ({ id: i.id, name: i.name, lat: Number.isFinite(i.lat) ? i.lat : null, lon: Number.isFinite(i.lon) ? i.lon : null }));
       return json(200, { list: id, title: list.title, items }, `public, max-age=${LIST_CACHE_S}`);
     }
+    if (rawBad) return fail(400, "bad params", entry, "data_bad_params");
     const params = canonicalParams(source, catalog, req.queryPairs ?? req.query);
     if (!params.ok) return fail(400, "bad params", entry, "data_bad_params");
     const canonical = params.canonical;
@@ -1709,8 +1753,13 @@ function createGate(deps) {
       if (member && row && usable) await markMember(db, clock, id, canonical, row).catch(() => {
       });
       if (fresh) return answer(source, usable, entry);
+      const backoff = row && Number.isFinite(row.next_try_at) && row.next_try_at > clock.now();
       if (servable) {
-        if (await takeGateLock(id, canonical)) await invoke(source, canonical, member, false, 0, entry);
+        if (!backoff && await takeGateLock(id, canonical)) await invoke(source, canonical, member, false, DEADLINE_MS - (nowMs() - t0), entry);
+        return answer(source, usable, entry);
+      }
+      if (backoff) {
+        entry.reason = "data_unavailable";
         return answer(source, usable, entry);
       }
       const baseline = row && Number.isFinite(row.fetched_at) ? row.fetched_at : -1;
@@ -1719,6 +1768,7 @@ function createGate(deps) {
         await invoke(source, canonical, member, true, DEADLINE_MS - (nowMs() - t0), entry);
         const again = await readUsable(id, canonical);
         if (again.usable && again.usable.fetchedAt > baseline) after = again.usable;
+        if (entry.settled) await endGateLock(id, canonical, after !== null);
       } else {
         after = await pollForNewer(source, canonical, baseline, t0);
       }
@@ -1778,6 +1828,20 @@ function fetcherInvoker({ client, functionName, timeoutMs = INVOKE_TIMEOUT_MS })
     }
   };
 }
+function registryReader(client) {
+  return {
+    async getObject(bucket, key) {
+      let r;
+      try {
+        r = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      } catch (err) {
+        if (err?.name === "AccessDenied" || err?.$metadata?.httpStatusCode === 403) throw Object.assign(new Error("no such key"), { name: "NoSuchKey" });
+        throw err;
+      }
+      return Buffer.from(await r.Body.transformToByteArray());
+    }
+  };
+}
 function awsDeps(env) {
   const ssmClient = new SSMClient({});
   const s3Client = new S3Client({});
@@ -1792,12 +1856,7 @@ function awsDeps(env) {
       }
     },
     // Reads the registry only.
-    s3: {
-      async getObject(bucket, key) {
-        const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-        return Buffer.from(await r.Body.transformToByteArray());
-      }
-    },
+    s3: registryReader(s3Client),
     lambda: fetcherInvoker({ client: new LambdaClient({}), functionName: env.FETCHER_FUNCTION }),
     clock: systemClock2,
     env
@@ -1805,7 +1864,8 @@ function awsDeps(env) {
 }
 function toGateRequest(event) {
   const req = fromUrlEvent(event);
-  req.queryPairs = [...new URLSearchParams(String(event.rawQueryString ?? ""))];
+  req.rawQuery = String(event.rawQueryString ?? "");
+  req.queryPairs = [...new URLSearchParams(req.rawQuery)];
   return req;
 }
 function createGateHandler(makeGate) {

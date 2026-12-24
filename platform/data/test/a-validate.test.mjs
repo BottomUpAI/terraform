@@ -172,6 +172,9 @@ test("pattern params: anchored, safe subset, never matching . or ..", () => {
   }
   bad(withPattern("^[a-z]{1,8}$", { max_len: undefined }), /max_len/);
   bad((s) => (s.params.window = { pattern: "^[a-z]{1,8}$", max_len: 65 }), /max_len/);
+  // review 12b: params.mjs caps every value at 32, so a longer max_len promises more than the gate accepts
+  bad((s) => (s.params.window = { pattern: "^[a-z]{1,8}$", max_len: 33 }), /max_len 1-32/);
+  assert.equal(run((s) => (s.params.window = { pattern: "^[a-z]{1,8}$", max_len: 32 })).ok, true);
   bad(withPattern("^[a-z]{1,8}$", { default: "ABC" }), /default must match/);
   bad(withPattern("^[a-z]{1,8}$", { default: "abcdefghijk" }), /default must match/);
   bad(withPattern("^[a-z]{1,8}$", { enum: ["a"] }), /exactly one/);

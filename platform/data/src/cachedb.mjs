@@ -58,11 +58,14 @@ export async function writeRow(db, source, canonical, { data, fetched_at, expire
 }
 
 /**
- * Record a failed attempt without touching the last good data: sets fails and next_try_at on the row if it is
- * there, else stores a marker row (no data) so the back-off holds even before the first success.
+ * Record a failed attempt without touching the last good data: sets fails, next_try_at and expires_at on the row if it
+ * is stored, else stores a marker row (no data) so the back-off holds even before the first success. expires_at is
+ * always written: a row that is stored but already past its expires_at (TTL deletes lazily, and every read hides it)
+ * must become visible again with its back-off, or the failure would be recorded on a row nobody can see. The caller
+ * passes max(the row's own expires_at, next_try_at + 1 h), so a live row's expiry is never shortened.
  */
 export async function writeFailure(db, source, canonical, { fails, next_try_at, expires_at }) {
-  const done = await db.addWithCaps([{ pk: rowPk(source), sk: rowSk(canonical), exists: true, set: { fails, next_try_at } }]);
+  const done = await db.addWithCaps([{ pk: rowPk(source), sk: rowSk(canonical), exists: true, set: { fails, next_try_at, expires_at } }]);
   if (done) return;
   await db.put({ pk: rowPk(source), sk: rowSk(canonical), fails, next_try_at, expires_at }, { ifAbsent: true });
 }

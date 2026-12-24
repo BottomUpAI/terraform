@@ -1,7 +1,6 @@
+// The gate against the real catalog on disk (this was the second test of c-data-ids.test.mjs, which went with data-ids.mjs: review 5).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { DATA_IDS } from "../src/data-ids.mjs";
 import { loadCatalogFromDisk } from "../src/catalog-disk.mjs";
 import { createGate } from "../src/gate.mjs";
 import { APP, ENV, ORIGIN_SECRET, bodyOf, manifestOf, req, world } from "./c-helpers.mjs";
@@ -10,13 +9,6 @@ import { rowPk, rowSk } from "../src/cachedb.mjs";
 import { canonicalParams } from "../src/params.mjs";
 
 const dir = new URL("..", import.meta.url).pathname;
-
-test("DATA_IDS (the manifest validator's list) equals the catalog's ids: add both in the same change", () => {
-  assert.ok(existsSync(`${dir}sources`));
-  const catalog = loadCatalogFromDisk(dir);
-  assert.deepEqual([...DATA_IDS].sort(), [...catalog.ids].sort());
-  assert.ok(Object.isFrozen(DATA_IDS));
-});
 
 test("the gate against the real catalog: every source serves a default-params row and every list is served", async () => {
   const catalog = loadCatalogFromDisk(dir);

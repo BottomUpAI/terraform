@@ -38,7 +38,7 @@ test("writeFailure keeps data on an existing row, else leaves a marker", async (
   assert.equal(row.data, undefined);
   assert.equal(row.fails, 1);
   await C.writeRow(db, "s", "a=1", { data: { ok: 1 }, fetched_at: t, expires_at: t + 900 });
-  await C.writeFailure(db, "s", "a=1", { fails: 2, next_try_at: t + 9, expires_at: t + 50 });
+  await C.writeFailure(db, "s", "a=1", { fails: 2, next_try_at: t + 9, expires_at: t + 900 }); // the caller passes max(row.expires_at, next_try_at + 1 h): review 4
   row = await C.readRow(db, "s", "a=1");
   assert.deepEqual(C.rowData(row), { ok: 1 });
   assert.equal(row.fails, 2);

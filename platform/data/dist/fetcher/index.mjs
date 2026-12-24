@@ -617,7 +617,7 @@ function paramProblems(name, rule, lists, problems) {
   } else {
     const bad3 = patternProblem(rule.pattern);
     if (bad3) problems.push(`${w}: ${bad3}`);
-    if (!isInt2(rule.max_len) || rule.max_len < 1 || rule.max_len > 64) problems.push(`${w}: a pattern needs max_len 1-64`);
+    if (!isInt2(rule.max_len) || rule.max_len < 1 || rule.max_len > 32) problems.push(`${w}: a pattern needs max_len 1-32 (a parameter value is at most 32 characters)`);
     if (!bad3 && has(rule, "default")) {
       const d = rule.default;
       const fits = typeof d === "string" && isInt2(rule.max_len) && d.length <= rule.max_len && new RegExp(rule.pattern).test(d) && !isDots(d);
@@ -993,8 +993,12 @@ for (const code of [
   // the gate: the request's parameters were refused
   "data_limited",
   // the gate: a limiter or concurrency cap said busy
-  "data_unavailable"
+  "data_unavailable",
   // the gate: the cache or config could not be read
+  "superseded",
+  // the fetcher: a newer row for the same key landed while this fetch ran; this result was dropped
+  "registry_missing"
+  // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
 function log(fields) {
   const out = {};
@@ -1401,7 +1405,7 @@ async function writeRow(db, source, canonical, { data, fetched_at, expires_at, m
   return true;
 }
 async function writeFailure(db, source, canonical, { fails, next_try_at, expires_at }) {
-  const done = await db.addWithCaps([{ pk: rowPk(source), sk: rowSk(canonical), exists: true, set: { fails, next_try_at } }]);
+  const done = await db.addWithCaps([{ pk: rowPk(source), sk: rowSk(canonical), exists: true, set: { fails, next_try_at, expires_at } }]);
   if (done) return;
   await db.put({ pk: rowPk(source), sk: rowSk(canonical), fails, next_try_at, expires_at }, { ifAbsent: true });
 }
@@ -1501,6 +1505,7 @@ function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = defaultSle
     const parsed = pairs === null ? null : canonicalParams(src, catalog, pairs);
     if (!parsed || !parsed.ok || parsed.canonical !== params) return { ok: false, reason: "bad_params" };
     const { canonical, values } = parsed;
+    state.canonical = canonical;
     if (!await takeLock(db, clock, id, canonical)) return { ok: false, reason: "lock_held" };
     try {
       if (!await variantRoom(db, id, canonical, src.limits.max_variants)) return { ok: false, reason: "no_variant_room" };
@@ -1519,11 +1524,13 @@ function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = defaultSle
       state.fetch_ms = Math.max(0, nowMs() - startedMs);
       let reason = r.ok ? null : r.reason;
       if (r.ok) {
+        const latest = await readRow(db, id, canonical);
+        if (latest && Number.isFinite(latest.fetched_at) && latest.fetched_at > fetchedAt) return { ok: false, reason: "superseded" };
         const wrote = await writeRow(db, id, canonical, {
           data: r.data,
           fetched_at: fetchedAt,
           expires_at: rowExpiry(fetchedAt, src.cache.max_stale_s),
-          member_at: row?.member_at
+          member_at: latest?.member_at ?? row?.member_at
         });
         if (wrote) return { ok: true, fetched_at: fetchedAt };
         reason = "too_large";
@@ -1537,6 +1544,7 @@ function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = defaultSle
       try {
         await freeLock(db, id, canonical);
       } catch {
+        state.lockFreeFailed = true;
       }
     }
   }
@@ -1545,7 +1553,7 @@ function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = defaultSle
     const fails = (Number.isSafeInteger(row?.fails) ? row.fails : 0) + 1;
     const wait = Math.max(src.limits.min_interval_s, Math.round(src.cache.ttl_s * Math.min(MAX_BACKOFF_FACTOR, 2 ** (fails - 1))));
     const next_try_at = now + wait;
-    await writeFailure(db, id, canonical, { fails, next_try_at, expires_at: next_try_at + 3600 });
+    await writeFailure(db, id, canonical, { fails, next_try_at, expires_at: Math.max(Number.isFinite(row?.expires_at) ? row.expires_at : 0, next_try_at + 3600) });
   }
   async function refresh(req) {
     const state = {};
@@ -1561,6 +1569,7 @@ function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = defaultSle
     if (state.fetch_ms !== void 0) fields.fetch_ms = state.fetch_ms;
     try {
       log2(fields);
+      if (state.lockFreeFailed) log2({ at: fields.at, call: "data fetch", outcome: "lock_free_failed", reason: "store_failed", ...state.source !== void 0 ? { source: state.source } : {} });
     } catch {
     }
     return result;
@@ -1818,6 +1827,8 @@ function createSafeFetch({ lookup = defaultLookup, addressAllowed: addressAllowe
     const q = checkRequest(req);
     if (!q) return Promise.resolve({ ok: false, reason: "internal" });
     const { hostname, target, accept, maxBytes } = q;
+    const signal = req.signal;
+    if (signal?.aborted) return Promise.resolve({ ok: false, reason: "timeout" });
     return new Promise((resolve2) => {
       let done = false;
       let cur = null;
@@ -1839,9 +1850,12 @@ function createSafeFetch({ lookup = defaultLookup, addressAllowed: addressAllowe
         done = true;
         clearTimeout(tAll);
         clearTimeout(tConn);
+        signal?.removeEventListener?.("abort", onAbort);
         kill();
         resolve2(r);
       };
+      const onAbort = () => finish({ ok: false, reason: "timeout" });
+      signal?.addEventListener?.("abort", onAbort, { once: true });
       const fail = (reason) => finish({ ok: false, reason });
       const tAll = setTimeout(() => fail("timeout"), q.timeoutMs);
       const tConn = setTimeout(() => fail("timeout"), q.connectMs);

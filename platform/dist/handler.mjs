@@ -19904,8 +19904,12 @@ for (const code of [
   // the gate: the request's parameters were refused
   "data_limited",
   // the gate: a limiter or concurrency cap said busy
-  "data_unavailable"
+  "data_unavailable",
   // the gate: the cache or config could not be read
+  "superseded",
+  // the fetcher: a newer row for the same key landed while this fetch ran; this result was dropped
+  "registry_missing"
+  // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
 function log(fields) {
   const out = {};
@@ -20167,13 +20171,9 @@ function withAudience(settings, spec, stored) {
 
 // src/manifest.mjs
 import { createHash as createHash2 } from "node:crypto";
-
-// data/src/data-ids.mjs
-var DATA_IDS = Object.freeze(["quakes", "river-now", "space-kp", "space-wind", "tides-next", "tides-now", "weather-now"]);
-
-// src/manifest.mjs
 var MAX_MANIFEST_BYTES = 32 * 1024;
 var MAX_DATA_USES = 4;
+var DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
 var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
@@ -20276,7 +20276,7 @@ function recipeProblems(name, r, uses5, out) {
   }
   return problems;
 }
-function validateManifest(data, rawBytesLength, { dataIds = DATA_IDS } = {}) {
+function validateManifest(data, rawBytesLength) {
   const problems = [];
   if (!Number.isInteger(rawBytesLength) || rawBytesLength < 0 || rawBytesLength > MAX_MANIFEST_BYTES) problems.push("it is over 32 KB");
   if (!isObject2(data)) return { ok: false, problems: [...problems, "it isn't a JSON object"] };
@@ -20287,7 +20287,7 @@ function validateManifest(data, rawBytesLength, { dataIds = DATA_IDS } = {}) {
   if (!isText(data.title, 1, 80)) problems.push("title must be a string of 1-80 characters");
   const rawUses = data.uses;
   let uses5 = /* @__PURE__ */ new Set();
-  const isDataUse = (u) => u.startsWith("data.") && dataIds.includes(u.slice(5));
+  const isDataUse = (u) => u.startsWith("data.") && DATA_ID.test(u.slice(5));
   if (!Array.isArray(rawUses) || rawUses.length === 0 || !rawUses.every((u) => typeof u === "string" && (USES.includes(u) || isDataUse(u))) || new Set(rawUses).size !== rawUses.length) {
     problems.push(`uses must list some of ${USES.join(", ")}, or data.<source>, each once`);
   } else {
@@ -20404,12 +20404,16 @@ function checkConfig(c) {
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...a.caps ?? {} }, ...audience ? { audience } : {}, ...a.ai_slots !== void 0 ? { ai_slots: a.ai_slots } : {} };
   }
   let dataApps = [];
+  let dataAppsOk = true;
   if (c.data_apps !== void 0) {
     const d = c.data_apps;
-    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) return null;
-    dataApps = d;
+    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) {
+      dataAppsOk = false;
+    } else {
+      dataApps = d;
+    }
   }
-  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]) };
+  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]), data_apps_ok: dataAppsOk };
 }
 var MAX_DATA_APPS = 64;
 async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {

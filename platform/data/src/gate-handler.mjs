@@ -32,6 +32,25 @@ export function fetcherInvoker({ client, functionName, timeoutMs = INVOKE_TIMEOU
   };
 }
 
+/**
+ * The registry reader over an S3 client. The gate's role cannot list the bucket, so S3 answers 403 (AccessDenied) for a key
+ * that is not there; that is "no such entry" here (the gate then answers 403 `data not enabled`), not an outage.
+ */
+export function registryReader(client) {
+  return {
+    async getObject(bucket, key) {
+      let r;
+      try {
+        r = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      } catch (err) {
+        if (err?.name === "AccessDenied" || err?.$metadata?.httpStatusCode === 403) throw Object.assign(new Error("no such key"), { name: "NoSuchKey" });
+        throw err;
+      }
+      return Buffer.from(await r.Body.transformToByteArray());
+    },
+  };
+}
+
 function awsDeps(env) {
   const ssmClient = new SSMClient({});
   const s3Client = new S3Client({});
@@ -46,12 +65,7 @@ function awsDeps(env) {
       },
     },
     // Reads the registry only.
-    s3: {
-      async getObject(bucket, key) {
-        const r = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-        return Buffer.from(await r.Body.transformToByteArray());
-      },
-    },
+    s3: registryReader(s3Client),
     lambda: fetcherInvoker({ client: new LambdaClient({}), functionName: env.FETCHER_FUNCTION }),
     clock: systemClock,
     env,
@@ -61,7 +75,8 @@ function awsDeps(env) {
 /** The request as the gate wants it: the platform's shape plus every query pair in order (duplicates kept). */
 export function toGateRequest(event) {
   const req = fromUrlEvent(event);
-  req.queryPairs = [...new URLSearchParams(String(event.rawQueryString ?? ""))];
+  req.rawQuery = String(event.rawQueryString ?? ""); // what the edge keyed on: the gate refuses %, + and non-ASCII in it
+  req.queryPairs = [...new URLSearchParams(req.rawQuery)];
   return req;
 }
 

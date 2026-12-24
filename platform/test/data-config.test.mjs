@@ -17,15 +17,30 @@ test("data_apps parsed: valid distinct names, frozen", async () => {
   assert.deepEqual(c.data_apps, ["aurora-desk", "rattle-shelf"]);
   assert.ok(Object.isFrozen(c.data_apps));
 });
-test("64 are allowed, 65 fail the whole config closed", async () => {
+test("64 are allowed, 65 switch data off (the config itself stays)", async () => {
   const names = (n) => Array.from({ length: n }, (_, i) => `app-${String(i).padStart(3, "0")}`);
-  assert.equal((await load(cfg({ data_apps: names(64) }))).data_apps.length, 64);
-  assert.equal(await load(cfg({ data_apps: names(65) })), null);
+  const ok = await load(cfg({ data_apps: names(64) }));
+  assert.equal(ok.data_apps.length, 64);
+  assert.equal(ok.data_apps_ok, true);
+  const big = await load(cfg({ data_apps: names(65) }));
+  assert.notEqual(big, null);
+  assert.deepEqual(big.data_apps, []);
+  assert.equal(big.data_apps_ok, false);
 });
-test("any malformed data_apps makes the config null", async () => {
-  for (const bad of ["aurora-desk", null, {}, 5, true, [1], [null], ["Aurora"], ["a"], ["-ab"], ["ab-"], ["a/b"], ["aurora-desk", "aurora-desk"], [["x1"]], [""], ["__proto__"], ["x".repeat(40)]]) {
-    assert.equal(await load(cfg({ data_apps: bad })), null, JSON.stringify(bad));
+test("a malformed data_apps only switches data off: the config is kept, data_apps is [] and data_apps_ok is false (review 2)", async () => {
+  for (const bad of ["aurora-desk", null, {}, 5, true, [1], [12], [true], [null], ["Aurora"], ["a"], ["-ab"], ["ab-"], ["a/b"], ["aurora-desk", "aurora-desk"], [["x1"]], [""], ["__proto__"], ["x".repeat(40)]]) {
+    const c = await load(cfg({ apps: { "my-app": app() }, data_apps: bad }));
+    assert.notEqual(c, null, JSON.stringify(bad));
+    assert.deepEqual(c.data_apps, [], JSON.stringify(bad));
+    assert.ok(Object.isFrozen(c.data_apps));
+    assert.equal(c.data_apps_ok, false, JSON.stringify(bad));
+    assert.deepEqual(Object.keys(c.apps), ["my-app"]);
+    assert.equal(dataStatus(c, "my-app"), "data_config_bad");
   }
+  assert.equal((await load(cfg())).data_apps_ok, true, "absent is fine");
+});
+test("a config whose data_apps is bad but whose other parts are bad too is still null", async () => {
+  assert.equal(await load(cfg({ apps: { "my-app": { enabled: "yes", allowlist_dids: [] } }, data_apps: [12] })), null);
 });
 test("the rest of the config is unchanged", async () => {
   const c = await load(cfg({ apps: { "my-app": app() }, data_apps: [] }));
@@ -43,6 +58,9 @@ test("dataStatus gives the reason in the gate's order", () => {
   assert.equal(dataStatus(c({ apps: { a1: app({ enabled: false }) } }), "a1"), "app_disabled");
   assert.equal(dataStatus(c({ apps: { a1: app({ enabled: false }), }, data_apps: [] }), "a1"), "app_disabled");
   assert.equal(dataStatus(c({ apps: { a1: app() } }), "a1"), "ok");
+  assert.equal(dataStatus(c({ data_apps_ok: false }), "a1"), "data_config_bad");
+  assert.equal(dataStatus(c({ data_apps_ok: false, platform_enabled: false }), "a1"), "platform_disabled");
+  assert.equal(dataStatus(c({ data_apps_ok: false, apps: { a1: app({ enabled: false }) } }), "a1"), "app_disabled");
   assert.equal(dataStatus(c(), "__proto__"), "not_listed");
   assert.equal(dataStatus(c(), "constructor"), "not_listed");
   assert.equal(dataStatus({ platform_enabled: true, apps: {} }, "a1"), "not_listed", "a config without data_apps");

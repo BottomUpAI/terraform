@@ -261,7 +261,7 @@ function paramProblems(name, rule, lists, problems) {
   } else {
     const bad = patternProblem(rule.pattern);
     if (bad) problems.push(`${w}: ${bad}`);
-    if (!isInt(rule.max_len) || rule.max_len < 1 || rule.max_len > 64) problems.push(`${w}: a pattern needs max_len 1-64`);
+    if (!isInt(rule.max_len) || rule.max_len < 1 || rule.max_len > 32) problems.push(`${w}: a pattern needs max_len 1-32 (a parameter value is at most 32 characters)`);
     if (!bad && has(rule, "default")) {
       const d = rule.default;
       const fits = typeof d === "string" && isInt(rule.max_len) && d.length <= rule.max_len && new RegExp(rule.pattern).test(d) && !isDots(d);
