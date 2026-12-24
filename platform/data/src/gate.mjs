@@ -42,11 +42,15 @@ const STALE_CACHE_S = 15;
 const LIST_CACHE_S = 300; // a list change or an off switch reaches every edge within 5 minutes too
 const SHORT_LOCK_S = 2; // the gate lock after its own fetch returned: no new invoke for the same row for a moment
 const MEMBER_WINDOW_S = 3600; // a row read by a member app this recently still gets the member reserve
-const NEGATIVE_MS = 60_000; // a missing registry entry is remembered this long
+const NEGATIVE_MS = 60_000; // a missing registry entry of an app named in data_apps is remembered this long
+// With data_registry on, a name that is not in the registry is the ordinary stranger's host name, and a page the builder has
+// just published may not have its registry entry yet (the builder's own check retries): remember that one only briefly.
+const NEGATIVE_REGISTRY_MS = 15_000;
 const MAX_MISSING = 512; // how many missing names a container remembers: made-up host names cannot grow its memory
 // Registry reads that miss the 60 s cache (a name never seen, or seen more than a minute ago) cost an S3 request and are
 // the one thing a stranger's made-up host name can cause once data_registry is on, so they are a small budget of their own,
 // per container: at most 10 containers (reserved concurrency), so at most 50 a second, about $0.07 an hour, at most.
+// An app named in data_apps (at most 64) is not made-up and spends no token.
 export const LOOKUP_PER_SECOND = 5;
 export const LOOKUP_BURST = 20;
 // Nothing from the request is allowed to make more than one edge key per row: no %-escapes, no +, nothing but printable ASCII.
@@ -67,6 +71,7 @@ const iso = (s) => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
  */
 export function createGate(deps) {
   const { catalog, db, ssm, s3, lambda, clock, env } = deps;
+  const maxMissing = deps.maxMissing ?? MAX_MISSING;
   const nowMs = deps.nowMs ?? (() => Date.now());
   const sleep = deps.sleep ?? defaultSleep;
   const limiter = deps.limiter ?? createLimiter({ nowMs });
@@ -108,25 +113,28 @@ export function createGate(deps) {
     return true;
   };
   const lookupBusy = Object.assign(new Error("lookup budget"), { name: "LookupBusy" });
-  // Concurrent reads of one key share one S3 request and one token (a cold container gets a burst of first requests).
+  // Concurrent reads of one key share one S3 request (and one token). Two adapters, made once each so config.mjs's per-client
+  // cache keeps working: `registryFree` for an app named in data_apps, `registry` (budgeted) for a name found only by the switch.
   const inflightReads = new Map();
-  const registry = {
+  const reader = (spend) => ({
     getObject(bucket, key) {
       const id = `${bucket}/${key}`;
       const pending = inflightReads.get(id);
       if (pending) return pending;
-      if (!lookupToken()) return Promise.reject(lookupBusy);
+      if (spend && !lookupToken()) return Promise.reject(lookupBusy);
       const p = Promise.resolve()
         .then(() => s3.getObject(bucket, key))
         .finally(() => inflightReads.delete(id));
       inflightReads.set(id, p);
       return p;
     },
-  };
+  });
+  const registry = reader(true);
+  const registryFree = reader(false);
   const remember = (app, value) => {
-    if (!missing.has(app) && missing.size >= MAX_MISSING) {
+    if (!missing.has(app) && missing.size >= maxMissing) {
       for (const [k, v] of missing) if (nowMs() >= v.until) missing.delete(k);
-      if (missing.size >= MAX_MISSING) missing.delete(missing.keys().next().value);
+      if (missing.size >= maxMissing) missing.delete(missing.keys().next().value);
     }
     missing.set(app, value);
   };
@@ -274,7 +282,7 @@ export function createGate(deps) {
     if (gone && nowMs() < gone.until) return fail(403, "data not enabled", entry, "data_not_enabled");
     let manifest;
     try {
-      manifest = await loadManifest(registry, app, clock, env.BUCKET);
+      manifest = await loadManifest(status === "ok" ? registryFree : registry, app, clock, env.BUCKET);
     } catch (err) {
       if (err === lookupBusy) return fail(429, "busy", entry, "data_limited", { "retry-after": "2" });
       if (err?.name !== "AccessDenied" && err?.$metadata?.httpStatusCode !== 403) return fail(503, "platform unavailable", entry, "data_unavailable");
@@ -284,11 +292,12 @@ export function createGate(deps) {
       // A listed app with no entry is worth a line (a typo in data_apps, a build not yet deployed); with data_registry on,
       // an app with no entry is the ordinary stranger's host name, and its 403 line is all there is.
       const logged = gone?.logged ?? -Infinity;
+      const hold = status === "ok" ? NEGATIVE_MS : NEGATIVE_REGISTRY_MS;
       if (status === "ok" && nowMs() - logged >= NEGATIVE_MS) {
         log({ at: new Date(clock.now() * 1000).toISOString(), app, call: "data registry", outcome: "failed", reason: "registry_missing" });
-        remember(app, { until: nowMs() + NEGATIVE_MS, logged: nowMs() });
+        remember(app, { until: nowMs() + hold, logged: nowMs() });
       } else {
-        remember(app, { until: nowMs() + NEGATIVE_MS, logged });
+        remember(app, { until: nowMs() + hold, logged });
       }
       return fail(403, "data not enabled", entry, "data_not_enabled");
     }
@@ -364,6 +373,8 @@ export function createGate(deps) {
   }
 
   return {
+    // For tests: how many missing names the container remembers.
+    stats: () => ({ missing: missing.size }),
     async handle(req) {
       const t0 = nowMs();
       const entry = {};

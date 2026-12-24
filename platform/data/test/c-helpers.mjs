@@ -12,7 +12,7 @@ export const ENV_GATE = { ...ENV, FETCHER_FUNCTION: "fetcher" };
 
 export const manifestOf = (uses) => Buffer.from(JSON.stringify({ platform: 1, title: "Test", uses }));
 
-export function world({ config, manifests, lambda, limiter = { take: () => true }, catalog = buildCatalogForTests() } = {}) {
+export function world({ config, manifests, lambda, limiter = { take: () => true }, catalog = buildCatalogForTests(), gateOpts = {} } = {}) {
   const vt = { ms: T0_MS };
   const clock = { now: () => Math.floor(vt.ms / 1000) };
   const nowMs = () => vt.ms;
@@ -46,7 +46,7 @@ export function world({ config, manifests, lambda, limiter = { take: () => true 
   const lam = {
     invokeFetcher: lambda ? (p, o) => (invokes.push({ ...p.data_fetch, wait: o.wait }), lambda(p.data_fetch, o)) : async (p, o) => void invokes.push({ ...p.data_fetch, wait: o.wait }),
   };
-  const gate = createGate({ catalog, db, ssm, s3, lambda: lam, clock, env: ENV_GATE, limiter, sleep, nowMs });
+  const gate = createGate({ catalog, db, ssm, s3, lambda: lam, clock, env: ENV_GATE, limiter, sleep, nowMs, ...gateOpts });
   const w = { vt, sleeps, clock, db, ssm, s3, invokes, writes, reads, gate, catalog, ssmConfig: (c) => (ssm.params[ENV.CONFIG_PARAM] = JSON.stringify(c)) };
   w.setRow = (r) => setRow(w, r);
   return w;

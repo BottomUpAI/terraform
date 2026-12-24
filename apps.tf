@@ -157,6 +157,15 @@ variable "apps_config" {
     error_message = "data_registry, when apps_config has it, must be the JSON value true or false."
   }
 
+  # A top-level key that looks like a data switch but is not one (data_denny, Data_registry, data_app) is a typo in an off or
+  # on switch: the plan refuses it (the Lambda reads it as "data off for everyone").
+  validation {
+    condition = try(alltrue([
+      for k in keys(jsondecode(var.apps_config)) : !can(regex("(?i)^data(_|$)", k)) || contains(["data_apps", "data_registry", "data_deny"], k)
+    ]), false)
+    error_message = "apps_config has a top-level key that starts with data_ but is not data_apps, data_registry or data_deny (a typo?)."
+  }
+
   # AI jobs one player may run at once in an app (platform/src/ai.mjs); absent means 3. The Lambda reads anything
   # else as 1, so a typo would quietly turn parallel jobs off: refuse it at plan time instead.
   validation {

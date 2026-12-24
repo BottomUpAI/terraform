@@ -2081,3 +2081,42 @@ run "apps_alarm_topic_arn_a_queue" {
 
   expect_failures = [var.apps_alarm_topic_arn]
 }
+
+# A mistyped data switch is refused at plan time (the Lambda would read it as data off for everyone).
+run "apps_config_data_key_typo_deny" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_denny = ["aurora-desk"] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_key_typo_case" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, Data_registry = true })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_key_typo_bare" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data = [] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_other_top_level_keys_still_fine" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, database_note = "x" })
+  }
+}

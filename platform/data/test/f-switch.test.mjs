@@ -137,7 +137,7 @@ test("an unregistered name with the registry on logs no registry_missing line (a
   assert.equal(missing[0].app, "typo-app");
 });
 
-test("made-up host names: S3 reads are capped by the lookup budget, the rest are 429, and a name is remembered missing for 60 s", async () => {
+test("made-up host names: S3 reads are capped by the lookup budget, the rest are 429, and a name is remembered missing for 15 s", async () => {
   const w = world({ config: cfg(), manifests: manifests() });
   const results = [];
   for (let i = 0; i < 200; i++) results.push((await w.gate.handle(asApp(`made-up-${i}`))).status);
@@ -207,4 +207,52 @@ test("the app still comes only from the verified header and the origin secret is
   refused(await w.gate.handle(asApp("Bad_Name")), 403, "data not enabled");
   assert.equal(ORIGIN_SECRET.length > 0, true);
   assert.equal(w.s3.calls, 0);
+});
+
+test("a registry-only name that is missing is remembered 15 s (a page just published gets a second look soon); a listed one 60 s", async () => {
+  const w = world({ config: cfg({ data_apps: ["typo-app"] }), manifests: manifests() });
+  await w.gate.handle(asApp("later-page"));
+  await w.gate.handle(asApp("typo-app"));
+  assert.equal(w.s3.calls, 2);
+  w.vt.ms += 16_000;
+  await w.gate.handle(asApp("later-page"));
+  await w.gate.handle(asApp("typo-app"));
+  assert.equal(w.s3.calls, 3, "the registry-only name was looked up again, the listed one was not");
+  // the page appears in the registry: a lookup after 15 s finds it
+  w.s3.objects[`${ENV.BUCKET}/registry/later-page.json`] = manifestOf(["data.quakes"]);
+  await w.setRow({ age: 10 });
+  w.vt.ms += 16_000;
+  assert.equal((await w.gate.handle(asApp("later-page"))).status, 200);
+  w.vt.ms += 45_000;
+  await w.gate.handle(asApp("typo-app"));
+  assert.equal(w.s3.calls, 5);
+});
+
+test("an app named in data_apps spends no lookup token: strangers using the budget up cannot make it 429", async () => {
+  const w = world({ config: cfg({ data_apps: [APP] }), manifests: manifests({ [APP]: ["data.quakes"] }) });
+  await w.setRow({ age: 10 });
+  for (let i = 0; i < 100; i++) await w.gate.handle(asApp(`made-up-${i}`));
+  assert.equal((await w.gate.handle(asApp(APP))).status, 200, "its manifest is read without a token");
+  w.vt.ms += 61_000;
+  await w.setRow({ age: 10 });
+  for (let i = 100; i < 200; i++) await w.gate.handle(asApp(`made-up-${i}`));
+  assert.equal((await w.gate.handle(asApp(APP))).status, 200, "also after its cached manifest lapsed");
+});
+
+test("the container remembers at most maxMissing missing names, dropping lapsed ones first and then the oldest", async () => {
+  const w = world({ config: cfg(), manifests: manifests(), gateOpts: { maxMissing: 4 } });
+  for (let i = 0; i < 4; i++) await w.gate.handle(asApp(`made-up-${i}`));
+  assert.equal(w.gate.stats().missing, 4);
+  await w.gate.handle(asApp("made-up-4"));
+  assert.equal(w.gate.stats().missing, 4, "the oldest went, not the newest");
+  const calls = w.s3.calls;
+  await w.gate.handle(asApp("made-up-4"));
+  assert.equal(w.s3.calls, calls, "the newest is still remembered");
+  await w.gate.handle(asApp("made-up-0"));
+  assert.equal(w.s3.calls, calls + 1, "the oldest was forgotten");
+  w.vt.ms += 16_000;
+  await w.gate.handle(asApp("made-up-9"));
+  assert.ok(w.gate.stats().missing <= 4);
+  for (let i = 10; i < 20; i++) await w.gate.handle(asApp(`made-up-${i}`));
+  assert.ok(w.gate.stats().missing <= 4);
 });

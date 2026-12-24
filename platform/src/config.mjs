@@ -83,8 +83,8 @@ function checkConfig(c) {
   //   data_apps     the apps data is switched on for by name (absent: none)
   //   data_registry true: also every app whose registry manifest names the source (absent or false: only data_apps)
   //   data_deny     apps data is refused for, whatever else says (absent: none); beats data_apps and data_registry
-  // A data_apps or data_deny that is not an array of distinct valid app names (at most 64 each), or a data_registry that is
-  // not a boolean, switches live data OFF for every app (data_apps_ok false: the data gate answers 503) and keeps the rest
+  // A data_apps or data_deny that is not an array of distinct valid app names (at most 64 each), a data_registry that is
+  // not a boolean, or any other top-level key starting with "data" (a typo), switches live data OFF for every app (data_apps_ok false: the data gate answers 503) and keeps the rest
   // of the config. A malformed value is never read as "on".
   let dataApps = [];
   let dataDeny = [];
@@ -94,6 +94,9 @@ function checkConfig(c) {
   if (c.data_apps !== undefined) (nameList(c.data_apps) ? (dataApps = c.data_apps) : (dataAppsOk = false));
   if (c.data_deny !== undefined) (nameList(c.data_deny) ? (dataDeny = c.data_deny) : (dataAppsOk = false));
   if (c.data_registry !== undefined) (typeof c.data_registry === "boolean" ? (dataRegistry = c.data_registry) : (dataAppsOk = false));
+  // A top-level key that looks like a data switch but is not one (data_denny, Data_registry, data_app) is a typo in an off
+  // switch or an on switch: read as neither, data is off for everyone until it is fixed.
+  for (const k of Object.keys(c)) if (/^data(_|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
   return {
     platform_enabled: c.platform_enabled,
     apps,
@@ -105,6 +108,7 @@ function checkConfig(c) {
 }
 
 const MAX_DATA_APPS = 64;
+const DATA_KEYS = new Set(["data_apps", "data_registry", "data_deny"]);
 
 /**
  * Why live data is or is not on for an app, as one of: "platform_disabled" (platform_enabled false),

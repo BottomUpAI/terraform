@@ -68,7 +68,7 @@ A public data-only app (no `auth`, no other platform feature) need not appear in
 
 ## 5b. The registry switch: pages the builder registers work at once (the `data-switch` change)
 
-**Merging this change applies.** First, on the pull request (section 1's checks 2 and 3 apply again): the plan must show **0 to add, 0 to destroy, and 3 changes in place**: `aws_lambda_function.apps_platform`, `aws_lambda_function.apps_data_gate` and `aws_lambda_function.apps_data_fetcher`, each only in its code (hash and version fields: the main Lambda and the fetcher carry `config.mjs` and `log.mjs`). No new resource, no IAM change, no distribution change, no alarm change (unless `APPS_ALARM_TOPIC_ARN` is already set, see section 8: then the ten alarms' `alarm_actions` too). Anything else: do not merge. After the apply nothing is on (no new key is in the config yet): run section 4's checks again.
+**Merging this change applies.** First, on the pull request (section 1's checks 2 and 3 apply again): the plan must show **0 to add, 0 to destroy, and 4 changes in place**: `aws_lambda_function.apps_platform`, `aws_lambda_function.apps_data_gate` and `aws_lambda_function.apps_data_fetcher`, each only in its code (hash and version fields: the main Lambda and the fetcher carry `config.mjs` and `log.mjs`), and `aws_cloudwatch_metric_alarm.apps_data_gate_invocations`, only its `alarm_description` (it now names `data_deny` and `data_registry`). No new resource, no IAM change, no distribution change, no other alarm change (unless `APPS_ALARM_TOPIC_ARN` is already set, see section 8: then the ten alarms' `alarm_actions` too). Anything else: do not merge. After the apply nothing is on (no new key is in the config yet): run section 4's checks again.
 
 **Do section 8's "Where the alarms tell someone" before the next step.** Then, once:
 
@@ -145,7 +145,7 @@ Nothing is cached longer than 300 s at the edge (every `200` carries `stale-if-e
 | Emergency: stop all upstream fetching now | fetcher reserved concurrency to 0 (below) | no fetch is made; cached answers keep being served until they are stale, then `ok:false`; the throttle alarm rises (on purpose). The fetcher's async invoke config keeps no queue: an invoke the gate sent while it was stopped is dropped after 60 s and never retried, so lifting the stop does not replay old refreshes (requests ask again). |
 | Emergency: stop the gate | gate reserved concurrency to 0 (below) | every data call is `5xx`/`429` at once; the platform's other paths are untouched |
 
-**Fastest, with no pipeline (stop-gap, untested):** write the config straight to SSM, then bring the secret in line the same day (the next apply writes the secret's value over it):
+**Fastest, with no pipeline (stop-gap, untested):** write the config straight to SSM and, **in the same sitting**, put the same change in both secrets: Terraform applies every hour (`scheduled-terraform-apply.yaml`) and writes the secret's value over the parameter at the next one:
 
 ```sh
 aws ssm get-parameter --region us-east-1 --name /apps/config --with-decryption --query Parameter.Value --output text \
@@ -153,7 +153,7 @@ aws ssm get-parameter --region us-east-1 --name /apps/config --with-decryption -
 aws ssm put-parameter --region us-east-1 --name /apps/config --type SecureString --overwrite --value "file://$cfg"
 ```
 
-The gate has it within 60 s and the edge within 5 more minutes. The concurrency command below is faster still for the gate (it answers at once) and needs no config at all.
+Then `gh secret set APPS_CONFIG` (both copies, section 5b) with the same change. The gate has it within 60 s and the edge within 5 more minutes. The concurrency command below is faster still for the gate (it answers at once) and needs no config at all.
 
 Emergency stop and restore, console or CLI (no Terraform, no apply):
 
@@ -164,7 +164,7 @@ aws lambda put-function-concurrency --region us-east-1 --function-name apps-data
 aws lambda get-function-concurrency --region us-east-1 --function-name apps-data-fetcher    # check: 3
 ```
 
-For the gate the function name is `apps-data-gate` and the restored value is `10`. The same holds for the gate: while it is at 0, callers get `5xx`/`429` and nothing is queued. Any later Terraform apply restores both to 3 and 10, so a stop that must outlast an apply needs `data_apps` emptied as well.
+For the gate the function name is `apps-data-gate` and the restored value is `10`. The same holds for the gate: while it is at 0, callers get `5xx`/`429` and nothing is queued. Any later Terraform apply (they run every hour, `scheduled-terraform-apply.yaml`) restores both to 3 and 10, so a stop that must outlast the hour needs the switches off in the secret as well: `data_registry` false and `data_apps` emptied (or the page in `data_deny`).
 
 ## 8. Reading the alarms, watching the cost
 
@@ -172,7 +172,7 @@ For the gate the function name is `apps-data-gate` and the restored value is `10
 
 | Alarm | Means | What to do |
 |---|---|---|
-| `apps-data-gate-invocations` | 50,000 or more gate calls in an hour (about 8x a generous peak; roughly $0.07 an hour of Lambda at that rate, more with DynamoDB and CloudFront) | read the gate log for the app name (`x-akmon-app`), remove the app from `data_apps`, or set the gate's concurrency to 0 |
+| `apps-data-gate-invocations` | 50,000 or more gate calls in an hour (about 8x a generous peak; roughly $0.07 an hour of Lambda at that rate, more with DynamoDB and CloudFront) | read the gate log for the app name (the `app` field; `via` says whether it is on by name or by the registry), put the app in `data_deny` (and remove it from `data_apps`), or set `data_registry` to false, or set the gate's concurrency to 0 |
 | `apps-data-fetch-invocations` (custom metric `AppsData/DataFetchAttempts`) | more than 360 lines in an hour in the fetcher's log with outcome `fetched` or `failed` (filter `?"fetched" ?"failed"`): both spent a token, so this counts upstream attempts; the budget (6 a minute) is not holding. A `refused` outcome (before any token) does not count. | set the fetcher's concurrency to 0, read its log (`source`, `reason`), find which source |
 | `apps-data-fetch-calls` (`AWS/Lambda` `Invocations`) | more than 2,400 fetcher invocations in an hour (40 a minute), whatever their outcome: refusals in a loop, a gate asking too often | read both logs; the fetch alarm above can stay quiet while this fires |
 | `apps-data-fetch-throttles` | the fetcher's 3 slots were full, or you set it to 0 | normally a burst: look if it repeats; expected after an emergency stop |
@@ -207,7 +207,7 @@ One pull request to this repo, adding `platform/data/sources/<id>.json` (and any
 
 In this order; each step is safe to stop after.
 
-1. Remove every app from `data_apps` (section 5 in reverse; or delete the key) and apply. All data calls answer `403 {"error":"data not enabled"}`. Nothing else changes.
+1. Set `data_registry` to `false` (or delete it) **and** remove every app from `data_apps` (section 5 in reverse; or delete the key), then apply. All data calls answer `403 {"error":"data not enabled"}`. Nothing else changes.
 2. For an emergency before that, section 7's concurrency 0.
 3. To remove the service: in a pull request delete `apps_data.tf` **and its `run` blocks from `tests/root.tftest.hcl`** (the `apps_data_*` runs reference its resources; leaving them fails `terraform test` and so the pull request), the `apps-data` origin and the `/_platform/v1/data/*` behavior from `build.tf` (in the same revert: the behavior references the policies and the origin the Lambda URL), and the `data_apps` validation if wanted. Apply. Terraform removes the behavior and origin first (an in-place distribution update), then the policies, alarms, URL, Lambdas, roles, log groups and table. If CloudFront refuses to delete a policy still in use, apply once more after the distribution has finished updating. `/_platform/*` is not touched.
 4. Destroying the table loses nothing that is not fetched again: it holds only cached upstream answers, locks and counters (each row expires on its own). The registry, the apps' tables and the config are separate.
@@ -217,6 +217,10 @@ In this order; each step is safe to stop after.
 Each is a decision taken on purpose, with its cost if it was the wrong one.
 
 - Ruling (registry switch): `data_registry` absent means off, and new keys (`data_registry`, `data_deny`) rather than a changed `data_apps`. Why: merging must turn nothing on while no alarm tells anyone, and `data_apps` must keep its meaning. Cost if wrong: one attended edit to turn it on; two lists to read.
+- **Trust boundary (registry switch):** with `data_registry` on, **write access to `BottomUpAI/builds` main is what switches an app's data on** (the deploy role copies each build's `app.json` to `registry/<name>.json` and trusts any push to that branch). Before, switching on also needed the `APPS_CONFIG` secret. The reach is bounded: only reviewed public sources, only for the name pushed, under the global limits, off with `data_deny`; and a manifest that does not validate is refused by the gate. Who has write access there is not in this repo (the organization's settings); the builder's deploy key is one. **Proposed, not done:** a branch ruleset on `builds` main that blocks direct pushes except for the builder's deploy key, and review for `.github/workflows` there. Cost if wrong: someone with write access to `builds` can put a page on live data (cents an hour at the limits) without the secret.
+- Ruling (registry switch): an `apps_alarm_topic_arn` may name a topic in any account (the variable is checked for shape and region only; pinning the account would need the validation to read the caller's identity). Why: whoever can set an Actions variable can already change the workflow. Cost if wrong: alarm text (an alarm's name and state) goes to another account's topic, or the alarms are silenced.
+- Ruling (registry switch): a missing registry name is remembered 60 s for an app named in `data_apps` and only 15 s with the switch, and a name in `data_apps` spends no lookup token. Why: the builder checks a page just after it is live and the registry copy may land a few seconds after the site; a flood of made-up names should not starve the pages named in `data_apps`. Cost if wrong: strangers' names are looked up four times as often (still inside the budget), and above about 6 made-up names a second per container a cold registry-only page sees 1 to 8 % of its requests answered `429` right after its manifest lapses (simulated by the reviewer; the builder's kit keeps the last good value).
+- Ruling (registry switch): a mistyped data key (`data_denny`, `Data_registry`: any top-level key that starts with `data_` or is `data`, other than the three) is refused by the plan and, if it reaches the config some other way, turns data off for every app. Why: a typo in the off switch must not leave a page on, nor a typo in an on switch half-on. Cost if wrong: one typo takes data off everywhere until fixed.
 - Ruling (registry switch): a malformed data key turns data off for every app, listed ones too, and deny beats allow. Why: a list that cannot be read cannot be trusted; the deny list is the emergency switch. Cost if wrong: one typo takes data off everywhere until fixed (the plan refuses most typos first).
 - Ruling (registry switch): registry reads that miss the 60 s cache spend a per-container budget (5 a second, burst 20) and concurrent reads of one name share one read; the missing-name memory holds at most 512 names. Why: with the switch on a stranger's host name costs an S3 read; this bounds that to about $0.07 an hour. Cost if wrong: a cold real page can see one `429` during a flood of made-up names.
 
