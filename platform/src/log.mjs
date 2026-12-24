@@ -1,6 +1,6 @@
 // One JSON line per event, with only these fields. Nothing a player wrote, no
 // prompts, posts, handles or IPs, ever reaches the logs.
-const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "members", "added", "removed"];
+const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "rate_retries", "members", "added", "removed"];
 
 // Why something failed: a code from this fixed table, never an error's own
 // text (a library's message can carry handles, DIDs and URLs). Anything else
@@ -25,6 +25,7 @@ export const REASONS = new Set([
   "revoke_failed", // signing the token out failed (best effort)
   "avatar_unavailable", // a reference "avatar" job had no avatar the edit call takes (none, a GIF, or a failed read); it drew from the prompt alone
   "refused", // OpenAI refused a job's request on its content (a fixed error code); the job failed
+  "ai_busy", // a run was turned away: as many AI jobs were running everywhere as the platform allows at once
   "text_truncated", // a text call's answer was cut at max_output_tokens (reasoning and answer used the limit), so it had no text
   "text_incomplete", // a text call's answer was incomplete for another reason
   "text_failed", // a text call's answer was failed or cancelled

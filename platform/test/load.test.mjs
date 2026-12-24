@@ -45,6 +45,7 @@ const MANIFEST = {
   uses: ["auth", "bsky.moots", "bsky.posts", "ai", "store"],
   recipes: {
     creature: { kind: "image", input: "moot", size: "1024x1024", template: "A night-vision camera still of a creature shaped by {{moot.motifs}}.", shared: true },
+    lore: { kind: "text", input: "moot", max_tokens: 200, template: "Write two lines about the creature of {{moot.display_name}}." },
     room: { kind: "image", input: "player.posts", size: "1536x1024", template: "An observation room built from these themes: {{posts.themes}}." },
   },
   store_version: 1,
@@ -159,10 +160,20 @@ async function playPlayer(env, p, startAt, rec) {
     rec.finishedAt = sim.t;
     return;
   }
-  const picks = r.shuffle(moots.json).slice(0, CREATURES_EACH).map((m) => ({ recipe: "creature", ref: m.ref }));
-  const todo = [...picks, { recipe: "room" }];
+  const picks = r.shuffle(moots.json).slice(0, CREATURES_EACH);
+  const photo = (m) => ({ recipe: "creature", ref: m.ref });
+  const lore = (m) => ({ recipe: "lore", ref: m.ref });
+  // The page of the original load test: one job at a time, creatures then a room image. `pagePar` and `order`
+  // (set by the scenarios of the parallel-slots study below) change that: `old` asks lore then photo for each
+  // creature, one at a time (Booth Six v9); `new` asks every photo first, then every lore, `pagePar` at once.
+  const par = env.cfg.pagePar ?? 1;
+  const todo = env.cfg.order === "old" ? picks.flatMap((m) => [lore(m), photo(m)])
+    : env.cfg.order === "new" ? [...picks.map(photo), ...picks.map(lore)]
+    : [...picks.map(photo), ...(env.cfg.rooms === false ? [] : [{ recipe: "room" }])];
+  rec.runStart = sim.t;
+  rec.events = [];
 
-  for (const want of todo) {
+  async function doWant(want) {
     let done = false;
     for (let attempt = 1; attempt <= JOB_ATTEMPTS && !done; attempt++) {
       const jobStart = sim.t;
@@ -180,6 +191,13 @@ async function playPlayer(env, p, startAt, rec) {
         rec.busy = (rec.busy ?? 0) + 1;
         attempt--; // the page waits and asks again; that is not a failed attempt
         await sim.sleep(r.between(5, 12));
+        continue;
+      }
+      if (par > 1 && run.status === 429 && run.json?.job) {
+        // All of this player's slots are taken: wait for one to free (the page does not poll a job that isn't its own).
+        rec.slotsFull = (rec.slotsFull ?? 0) + 1;
+        attempt--;
+        await sim.sleep(r.between(2, 4));
         continue;
       }
       const jobId = run.json?.job;
@@ -212,43 +230,55 @@ async function playPlayer(env, p, startAt, rec) {
       }
       if (status === "done") {
         // The page loads the image.
-        for (let k = 0; k < 20; k++) {
-          const m = await call("media", "GET", `/_platform/v1/media/${jobId}`, { cookies: jar });
-          if (!m.throttled) break;
-          await sim.sleep(r.between(2, 6));
+        if (want.recipe !== "lore") {
+          for (let k = 0; k < 20; k++) {
+            const m = await call("media", "GET", `/_platform/v1/media/${jobId}`, { cookies: jar });
+            if (!m.throttled) break;
+            await sim.sleep(r.between(2, 6));
+          }
         }
         rec.jobsDone = (rec.jobsDone ?? 0) + 1;
         rec.jobS = [...(rec.jobS ?? []), sim.t - jobStart];
+        rec.events.push({ recipe: want.recipe, ref: want.ref, t: sim.t - rec.runStart });
         done = true;
       } else {
         rec.jobFailures = (rec.jobFailures ?? 0) + 1;
         await sim.sleep(r.between(3, 8));
       }
     }
-    if (!done) {
-      rec.stuck = `job-${want.recipe}`;
-      break;
-    }
-    await sim.sleep(r.between(1, 3));
+    return done;
   }
+
+  let next = 0;
+  async function lane() {
+    while (next < todo.length && !rec.stuck) {
+      const want = todo[next++];
+      if (!(await doWant(want))) {
+        rec.stuck = `job-${want.recipe}`;
+        return;
+      }
+      await sim.sleep(r.between(1, 3));
+    }
+  }
+  await Promise.all(Array.from({ length: par }, lane));
   rec.finishedAt = sim.t;
 }
 
 // --- one scenario -------------------------------------------------------------------------
 
 async function runScenario(cfg) {
-  const { name, pool = 400, limit = 10, arrivalS = 600, seed = 7, appviewLimit = 3000, appCapUsd = APP_MONTH_CAP_USD, sharedIp = null, workerCap, retryS, admitCap } = cfg;
+  const { name, pool = 400, limit = 10, arrivalS = 600, seed = 7, players = PLAYERS, imageS, textS, slots, appviewLimit = 3000, appCapUsd = APP_MONTH_CAP_USD, sharedIp = null, workerCap, retryS, admitCap } = cfg;
   const sim = new Sim();
-  const world = buildWorld({ players: PLAYERS, pool, mutuals: MOOTS_EACH, seed });
+  const world = buildWorld({ players, pool, mutuals: MOOTS_EACH, seed });
   const prices = JSON.parse(ENV.PRICES);
   const appview = new FakeAppView({ sim, rng: rng(seed + 1), world, limit: appviewLimit });
   const repos = fakeRepos({ sim, rng: rng(seed + 2) });
   const oa = fakeOAuth({ sim, rng: rng(seed + 3), world });
-  const openai = fakeOpenAI({ sim, rng: rng(seed + 4), prices });
+  const openai = fakeOpenAI({ sim, rng: rng(seed + 4), prices, ...(imageS ? { imageS } : {}), ...(textS ? { textS } : {}), ...(cfg.failRate !== undefined ? { failRate: cfg.failRate } : {}) });
   const avatars = fakeAvatars({ sim, rng: rng(seed + 5) });
 
   const config = testConfig();
-  config.apps[APP] = { enabled: true, allowlist_dids: world.players.map((p) => p.did), caps: { ai_usd_per_app_month: appCapUsd, ai_usd_per_player_day: PLAYER_DAY_CAP_USD } };
+  config.apps[APP] = { enabled: true, allowlist_dids: world.players.map((p) => p.did), caps: { ai_usd_per_app_month: appCapUsd, ai_usd_per_player_day: PLAYER_DAY_CAP_USD }, ...(slots !== undefined ? { ai_slots: slots } : {}) };
   let lambda;
   const p = testPlatform({
     config,
@@ -297,7 +327,7 @@ async function runScenario(cfg) {
   };
   const stats = newStats();
   const runKinds = {};
-  const env = { sim, lambda, stats, r: rng(seed + 7), sharedIp, p, runKinds };
+  const env = { sim, lambda, stats, r: rng(seed + 7), sharedIp, p, runKinds, cfg };
   const arrivals = rng(seed + 8);
   const recs = world.players.map((pl) => ({ i: pl.i }));
   let finished = 0;
@@ -312,7 +342,7 @@ async function runScenario(cfg) {
         recs[i].crashed = String(err?.stack ?? err);
       }).finally(() => finished++);
     });
-    await sim.run(() => finished === PLAYERS);
+    await sim.run(() => finished === players);
   } finally {
     console.log = realLog;
   }
@@ -324,7 +354,8 @@ async function runScenario(cfg) {
   const meter = await p.db.scan({ pkPrefix: "meter#" });
   const jobs = items.filter((it) => it.sk.startsWith("job#"));
   const sharedPending = items.filter((it) => it.pk.endsWith("/shared") && it.status === "pending");
-  const locks = items.filter((it) => it.sk === "lock#ai");
+  const locks = items.filter((it) => it.sk.startsWith("lock#ai") || it.sk.startsWith("inflight#"));
+  const globalHeld = (await p.db.query("ai#global")).length;
   const dayItems = items.filter((it) => it.sk.startsWith("meter#day#"));
   const monthApp = meter.find((it) => it.sk === `app#${APP}`);
   const monthAll = meter.find((it) => it.sk === "all");
@@ -361,6 +392,7 @@ async function runScenario(cfg) {
     jobs,
     sharedPending,
     locks,
+    globalHeld,
     dayItems,
     monthApp,
     monthAll,
@@ -420,7 +452,8 @@ function invariants(key, { expectStuck = 0 } = {}) {
     // One OpenAI worker run per event, never more.
     assert.equal(r.jobs.filter((j) => j.reservation !== undefined && (j.runs ?? 0) === 1).length, r.lambda.workers.started);
     assert.deepEqual(r.sharedPending.map((x) => x.sk), [], "a shared claim is still pending");
-    assert.deepEqual(r.locks.map((x) => x.pk), [], "a player's AI lock is still held");
+    assert.deepEqual(r.locks.map((x) => x.pk), [], "a player's AI slot or in-flight mark is still held");
+    assert.equal(r.globalHeld, 0, "a platform-wide AI slot is still held");
     assert.equal(r.tripped, undefined, "the meter tripped");
   });
 
@@ -564,6 +597,125 @@ test("g: with the AppView limit exhausted, logins fail closed (no session, nothi
   const sessions = r.p.db.scan ? (await r.p.db.scan({ pkPrefix: "session#" })).filter((x) => x.sk === "session").length : null;
   assert.equal(sessions, r.loginsOk, "a session exists for a login that was refused");
   assert.ok(r.logs["GET /_platform/v1/auth/callback 503  appview_failed"] > 0);
+});
+
+// --- parallel slots: how long until the first, third and eighth creature ---------------------------------
+//
+// A player (after sign-in) makes 8 creatures: a photo (shared image recipe) and a lore (text), for 8
+// moots. `old` is Booth Six v9's way: lore, photo, lore, photo, one job at a time (slots 1).
+// `new` asks the 8 photos first and the 8 lores after, `pagePar` at once (slots = pagePar).
+// OpenAI latency is set to what the game's author measured and a typical text call: a photo takes 9-13 s
+// (the default of the older scenarios above is 20-60 s), a lore 2.5-4 s. Image failures are off so the
+// numbers are the plain path (the older scenarios keep their 2%). Lambda limit 25 (apps.tf).
+
+const STUDY = { pool: 400, limit: 25, imageS: [9, 13], textS: [2.5, 4], failRate: 0, rooms: false };
+const SLOTS_SCENARIOS = {
+  soloOld: { ...STUDY, name: "solo, one at a time, lore then photo (v9)", players: 1, arrivalS: 1, slots: 1, pagePar: 1, order: "old" },
+  soloNew1: { ...STUDY, name: "solo, one at a time, photos first", players: 1, arrivalS: 1, slots: 1, pagePar: 1, order: "new" },
+  soloNew3: { ...STUDY, name: "solo, 3 at once, photos first", players: 1, arrivalS: 1, slots: 3, pagePar: 3, order: "new" },
+  soloNew4: { ...STUDY, name: "solo, 4 at once, photos first", players: 1, arrivalS: 1, slots: 4, pagePar: 4, order: "new" },
+  burstOld: { ...STUDY, name: "12 at once (10 s), one at a time, lore then photo (v9)", players: 12, arrivalS: 10, slots: 1, pagePar: 1, order: "old" },
+  burstNew3: { ...STUDY, name: "12 at once (10 s), 3 at once, photos first", players: 12, arrivalS: 10, slots: 3, pagePar: 3, order: "new" },
+  burstNew4: { ...STUDY, name: "12 at once (10 s), 4 at once, photos first", players: 12, arrivalS: 10, slots: 4, pagePar: 4, order: "new" },
+  slotsFull: { ...STUDY, name: "12 at once (10 s), page tries 4 at once but the app allows 2", players: 12, arrivalS: 10, slots: 2, pagePar: 4, order: "new" },
+  burst30New4: { ...STUDY, name: "30 at once (10 s), 4 at once, photos first", players: 30, arrivalS: 10, slots: 4, pagePar: 4, order: "new" },
+};
+
+// Seconds from the player's first run until the k-th photo / the last lore, per player.
+const nth = (rec, recipe, k) => rec.events.filter((e) => e.recipe === recipe).map((e) => e.t).sort((a, b) => a - b)[k - 1];
+function study(r) {
+  const col = (recipe, k) => r.recs.map((x) => nth(x, recipe, k)).filter((v) => v !== undefined);
+  const med = (a) => percentile(a, 50);
+  return {
+    first: [med(col("creature", 1)), Math.max(...col("creature", 1))],
+    third: [med(col("creature", 3)), Math.max(...col("creature", 3))],
+    eighth: [med(col("creature", 8)), Math.max(...col("creature", 8))],
+    allLore: [med(col("lore", 8)), Math.max(...col("lore", 8))],
+    photos: col("creature", 8).length,
+  };
+}
+for (const [key, cfg] of Object.entries(SLOTS_SCENARIOS)) {
+  invariants_for(cfg);
+  void key;
+}
+function invariants_for(cfg) {
+  test(`${cfg.name}: everyone gets all 8 photos and 8 lores, nothing dangles, caps hold`, async () => {
+    const r = await runStudy(cfg);
+    assert.deepEqual(r.recs.filter((x) => x.crashed).map((x) => x.crashed), []);
+    assert.deepEqual(r.stuck.map((x) => x.stuck), []);
+    for (const x of r.recs) assert.equal(x.events.length, 16);
+    assert.deepEqual(r.locks.map((x) => x.pk), []);
+    assert.equal(r.globalHeld, 0);
+    assert.equal(r.tripped, undefined);
+    for (const j of r.jobs) assert.ok((j.runs ?? 0) <= 1 && (j.ends ?? 0) <= 1);
+    assert.deepEqual(r.sharedPending.map((x) => x.sk), [], "a shared claim is still pending");
+    assert.equal(r.jobs.filter((j) => j.reservation !== undefined && (j.runs ?? 0) === 1).length, r.lambda.workers.started);
+    for (const [job, n] of r.lambda.workers.deliveries) assert.equal(n, 1, `job ${job} delivered ${n} times`);
+    for (const d of r.dayItems) assert.ok(d.spent_micro <= PLAYER_DAY_CAP_USD * 1e6);
+    assert.ok(r.totalSpentMicro <= APP_MONTH_CAP_USD * 1e6);
+    assert.ok(r.totalSpentMicro >= Math.floor(r.openai.usd * 1e6));
+  });
+}
+const studyMemo = new Map();
+const runStudy = (cfg) => {
+  if (!studyMemo.has(cfg.name)) studyMemo.set(cfg.name, runScenario(cfg));
+  return studyMemo.get(cfg.name);
+};
+
+test("slots study: a lone player's 8th photo arrives several times sooner with 3 or 4 at once", async () => {
+  const old = study(await runStudy(SLOTS_SCENARIOS.soloOld));
+  const n3 = study(await runStudy(SLOTS_SCENARIOS.soloNew3));
+  const n4 = study(await runStudy(SLOTS_SCENARIOS.soloNew4));
+  assert.ok(n3.eighth[1] * 2 < old.eighth[1], `3 at once ${n3.eighth[1]} s vs ${old.eighth[1]} s`);
+  assert.ok(n4.eighth[1] < n3.eighth[1]);
+  assert.ok(n3.first[1] < old.first[1] + 1, "the first photo is never later");
+});
+
+test("slots study: 12 players at once with 4 slots each: the pages stay up, workers stay under the cap, nobody waits past the start deadline", async () => {
+  for (const cfg of [SLOTS_SCENARIOS.burstNew3, SLOTS_SCENARIOS.burstNew4, SLOTS_SCENARIOS.burst30New4]) {
+    const r = await runStudy(cfg);
+    assert.ok(throttledShare(r) <= 0.05, `${cfg.name}: ${(100 * throttledShare(r)).toFixed(1)}% of page requests throttled`);
+    assert.ok(r.lambda.peakWorkers <= 16, `${cfg.name}: ${r.lambda.peakWorkers} workers at once`);
+    assert.equal(r.lambda.workers.delaysS.filter((d) => d > 120).length, 0, `${cfg.name}: a worker waited over 2 minutes for a slot`);
+    assert.ok(Math.max(...r.loginTries) <= 2, `${cfg.name}: login tries`);
+    assert.equal(sum(Object.values(r.platform429)), sum(r.recs.map((x) => x.busy ?? 0)), "every platform 429 was a busy answer");
+  }
+});
+
+test("slots study: under load one player's four slots do not starve the others (every player's first photo is within 2.5x the median)", async () => {
+  const r = await runStudy(SLOTS_SCENARIOS.burst30New4);
+  const firsts = r.recs.map((x) => nth(x, "creature", 1));
+  assert.ok(firsts.every((v) => v !== undefined));
+  const med = percentile(firsts, 50);
+  assert.ok(Math.max(...firsts) <= med * 2.5 + 30, `first photo: median ${med.toFixed(0)} s, worst ${Math.max(...firsts).toFixed(0)} s`);
+});
+
+test("slots study: a page that asks for more than its slots is told so and still finishes", async () => {
+  const r = await runStudy(SLOTS_SCENARIOS.slotsFull);
+  assert.ok(sum(r.recs.map((x) => x.slotsFull ?? 0)) > 0, "expected 429 {job} answers");
+  assert.deepEqual(r.stuck, []);
+});
+
+test("slots study report", async () => {
+  if (process.env.LOAD_REPORT === "0") return;
+  const out = ["", "PARALLEL SLOTS STUDY (virtual time, seconds from a player's first run; median / worst player)"];
+  out.push(["scenario".padEnd(58), "1st photo", "3rd photo", "8th photo", "8th lore", "busy429", "slotsFull", "peak workers", "429 pages", "OpenAI $"].join(" | "));
+  for (const cfg of Object.values(SLOTS_SCENARIOS)) {
+    const r = await runStudy(cfg);
+    const st = study(r);
+    const f = ([m, w]) => `${m.toFixed(0)} / ${w.toFixed(0)}`;
+    out.push([cfg.name.padEnd(58), f(st.first), f(st.third), f(st.eighth), f(st.allLore), sum(r.recs.map((x) => x.busy ?? 0)), sum(r.recs.map((x) => x.slotsFull ?? 0)), r.lambda.peakWorkers, sum(Object.values(r.throttled)), r.openai.usd.toFixed(2)].join(" | "));
+  }
+  process.stderr.write(`${out.join("\n")}\n`);
+});
+
+test("the platform-wide AI job cap leaves at least 9 of apps.tf's reserved concurrent executions for page requests", async () => {
+  const { readFileSync } = await import("node:fs");
+  const tf = readFileSync(new URL("../../apps.tf", import.meta.url), "utf8");
+  const reserved = Number(/reserved_concurrent_executions\s*=\s*(\d+)/.exec(tf)?.[1]);
+  const { CEILINGS } = await import("../src/config.mjs");
+  assert.ok(reserved >= 25, "apps.tf reserves 25 (and the account limit allows it, AUDIENCE.md step 3)");
+  assert.ok(reserved - CEILINGS.ai_jobs_at_once >= 9, `reserved ${reserved}, AI jobs at once ${CEILINGS.ai_jobs_at_once}`);
 });
 
 // --- the report ------------------------------------------------------------------------------------------

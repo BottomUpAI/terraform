@@ -64,15 +64,39 @@ export function editForm(body) {
   return form;
 }
 
-// The error code of a 400 answer when it is a refusal, else null. Never throws.
-async function refusalCode(res) {
+// The error code of an error answer, when it is a short lowercase word (never free text), else null. Never throws.
+async function errorCode(res) {
   try {
     const raw = await readCapped(res, MAX_ERROR_BYTES);
     const code = JSON.parse(raw.toString("utf8"))?.error?.code;
-    return typeof code === "string" && REFUSAL_CODES.has(code) ? code : null;
+    return typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? code : null;
   } catch {
     return null;
   }
+}
+// A refusal is a 400 whose code is one of REFUSAL_CODES.
+const refusalCode = async (res) => {
+  const code = await errorCode(res);
+  return code !== null && REFUSAL_CODES.has(code) ? code : null;
+};
+
+// The 429 codes that are a rate limit (wait and ask again). Billing and spend codes (credit_balance_exhausted,
+// project_spend_limit_exceeded, insufficient_quota) are not: waiting does not help.
+// https://developers.openai.com/api/docs/guides/rate-limits
+const RATE_LIMIT_CODES = new Set(["rate_limit_exceeded", "slow_down"]);
+// The longest wait a Retry-After is believed.
+export const MAX_RETRY_AFTER_MS = 20_000;
+
+// How long OpenAI asked to wait: retry-after-ms, else Retry-After in seconds (a number only), else null.
+function retryAfterMs(headers) {
+  const num = (name) => {
+    const v = headers?.get?.(name);
+    return typeof v === "string" && /^\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : null;
+  };
+  const ms = num("retry-after-ms");
+  if (ms !== null) return Math.min(ms, MAX_RETRY_AFTER_MS);
+  const sec = num("retry-after");
+  return sec === null ? null : Math.min(sec * 1000, MAX_RETRY_AFTER_MS);
 }
 
 export function openaiApi({ fetch = globalThis.fetch, base = OPENAI_BASE, maxBytes = MAX_ANSWER_BYTES } = {}) {
@@ -101,20 +125,26 @@ export function openaiApi({ fetch = globalThis.fetch, base = OPENAI_BASE, maxByt
         });
       } catch (err) {
         // The error's own text is dropped (it can carry the URL); only the kind is kept.
-        throw Object.assign(new Error("OpenAI did not answer"), { timedOut: err?.name === "TimeoutError" || err?.name === "AbortError" });
+        throw Object.assign(new Error("OpenAI did not answer"), { openai: true, timedOut: err?.name === "TimeoutError" || err?.name === "AbortError" });
       }
       if (!res.ok) {
         if (res.status === 400 && (await refusalCode(res))) {
           throw Object.assign(new Error("OpenAI refused the request"), { refused: true });
         }
+        if (res.status === 429) {
+          // A rate limit (not a spend or billing limit) that OpenAI did not mark x-should-retry: false can be tried again.
+          const code = await errorCode(res);
+          const retryable = code !== null && RATE_LIMIT_CODES.has(code) && res.headers?.get?.("x-should-retry") !== "false";
+          throw Object.assign(new Error("OpenAI answered 429"), { status: 429, openai: true, retryable, retryAfterMs: retryable ? retryAfterMs(res.headers) : null });
+        }
         await res.body?.cancel().catch(() => {});
-        throw Object.assign(new Error(`OpenAI answered ${res.status}`), { status: res.status });
+        throw Object.assign(new Error(`OpenAI answered ${res.status}`), { status: res.status, openai: true });
       }
       let raw;
       try {
         raw = await readCapped(res, maxBytes);
       } catch (err) {
-        throw Object.assign(new Error("OpenAI answer could not be read"), { timedOut: err?.name === "TimeoutError" || err?.name === "AbortError" });
+        throw Object.assign(new Error("OpenAI answer could not be read"), { openai: true, timedOut: err?.name === "TimeoutError" || err?.name === "AbortError" });
       }
       try {
         return JSON.parse(raw.toString("utf8"));
