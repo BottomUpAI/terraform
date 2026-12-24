@@ -562,6 +562,96 @@ run "extra_origins_rejects_pattern_star" {
   expect_failures = [var.extra_origins]
 }
 
+run "extra_origins_rejects_pattern_double_star" {
+  command = plan
+
+  module {
+    source = "./modules/static_site"
+  }
+
+  variables {
+    extra_origins = {
+      origins   = { o = { domain_name = "pds-origin.bottomuplabs.ai" } }
+      behaviors = [{ path_pattern = "/**", origin = "o", cache_policy_id = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" }]
+    }
+  }
+
+  # Rejected: the first path segment starts with a wildcard (/**).
+  expect_failures = [var.extra_origins]
+}
+
+run "extra_origins_rejects_pattern_star_extension" {
+  command = plan
+
+  module {
+    source = "./modules/static_site"
+  }
+
+  variables {
+    extra_origins = {
+      origins   = { o = { domain_name = "pds-origin.bottomuplabs.ai" } }
+      behaviors = [{ path_pattern = "/*.json", origin = "o", cache_policy_id = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" }]
+    }
+  }
+
+  # Rejected: the first path segment starts with a wildcard (/*.json).
+  expect_failures = [var.extra_origins]
+}
+
+run "extra_origins_rejects_pattern_double_slash_star" {
+  command = plan
+
+  module {
+    source = "./modules/static_site"
+  }
+
+  variables {
+    extra_origins = {
+      origins   = { o = { domain_name = "pds-origin.bottomuplabs.ai" } }
+      behaviors = [{ path_pattern = "//*", origin = "o", cache_policy_id = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" }]
+    }
+  }
+
+  # Rejected: the first path segment starts with a wildcard (//*).
+  expect_failures = [var.extra_origins]
+}
+
+run "extra_origins_rejects_pattern_star_then_path" {
+  command = plan
+
+  module {
+    source = "./modules/static_site"
+  }
+
+  variables {
+    extra_origins = {
+      origins   = { o = { domain_name = "pds-origin.bottomuplabs.ai" } }
+      behaviors = [{ path_pattern = "/*/x", origin = "o", cache_policy_id = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" }]
+    }
+  }
+
+  # Rejected: the first path segment starts with a wildcard (/*/x).
+  expect_failures = [var.extra_origins]
+}
+
+run "extra_origins_rejects_pattern_star_prefix" {
+  command = plan
+
+  module {
+    source = "./modules/static_site"
+  }
+
+  variables {
+    extra_origins = {
+      origins   = { o = { domain_name = "pds-origin.bottomuplabs.ai" } }
+      behaviors = [{ path_pattern = "/*xrpc/*", origin = "o", cache_policy_id = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" }]
+    }
+  }
+
+  # Rejected: the first path segment starts with a wildcard (/*xrpc/*).
+  expect_failures = [var.extra_origins]
+}
+
 run "extra_origins_rejects_pattern_empty" {
   command = plan
 
