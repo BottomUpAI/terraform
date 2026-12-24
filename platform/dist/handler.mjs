@@ -19862,6 +19862,51 @@ var REASONS = /* @__PURE__ */ new Set([
   // the audience would pass its fixed size limit; held
   "internal"
 ]);
+FIELDS.push("source", "age_s", "fetch_ms");
+for (const code of [
+  "not_listed",
+  // the source is not in the catalog (or the event is not a fetch request)
+  "bad_params",
+  // the parameters failed the source's rules
+  "no_variant_room",
+  // the source already has its maximum of live parameter combinations
+  "too_soon",
+  // inside the source's minimum interval or a failure's back-off
+  "no_budget",
+  // no upstream fetch token this minute (platform, member reserve or per-source cap)
+  "address_refused",
+  // the upstream resolved only to addresses outside the allowed set
+  "dns_failed",
+  // the upstream host did not resolve
+  "connect_failed",
+  // the connection or TLS failed
+  "timeout",
+  // the fetch passed its deadline
+  "status",
+  // the upstream answered a status other than 200
+  "redirect",
+  // the upstream answered a redirect (never followed)
+  "type_refused",
+  // the media type is not in the source's allow list
+  "too_large",
+  // the answer, or the trimmed row, passed its size cap
+  "bad_json",
+  // the answer was not JSON within the depth and node limits
+  "no_match",
+  // the answer matched none of the declared roots
+  "lock_held",
+  // another refresh of the same row is running
+  "data_closed",
+  // the gate: data is switched off (platform or app)
+  "data_not_enabled",
+  // the gate: the app may not use this source
+  "data_bad_params",
+  // the gate: the request's parameters were refused
+  "data_limited",
+  // the gate: a limiter or concurrency cap said busy
+  "data_unavailable"
+  // the gate: the cache or config could not be read
+]) REASONS.add(code);
 function log(fields) {
   const out = {};
   for (const k of FIELDS) {
@@ -20122,7 +20167,13 @@ function withAudience(settings, spec, stored) {
 
 // src/manifest.mjs
 import { createHash as createHash2 } from "node:crypto";
+
+// data/src/data-ids.mjs
+var DATA_IDS = Object.freeze(["quakes", "river-now", "space-kp", "space-wind", "tides-next", "tides-now", "weather-now"]);
+
+// src/manifest.mjs
 var MAX_MANIFEST_BYTES = 32 * 1024;
+var MAX_DATA_USES = 4;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
 var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
@@ -20225,7 +20276,7 @@ function recipeProblems(name, r, uses5, out) {
   }
   return problems;
 }
-function validateManifest(data, rawBytesLength) {
+function validateManifest(data, rawBytesLength, { dataIds = DATA_IDS } = {}) {
   const problems = [];
   if (!Number.isInteger(rawBytesLength) || rawBytesLength < 0 || rawBytesLength > MAX_MANIFEST_BYTES) problems.push("it is over 32 KB");
   if (!isObject2(data)) return { ok: false, problems: [...problems, "it isn't a JSON object"] };
@@ -20236,11 +20287,13 @@ function validateManifest(data, rawBytesLength) {
   if (!isText(data.title, 1, 80)) problems.push("title must be a string of 1-80 characters");
   const rawUses = data.uses;
   let uses5 = /* @__PURE__ */ new Set();
-  if (!Array.isArray(rawUses) || rawUses.length === 0 || !rawUses.every((u) => typeof u === "string" && USES.includes(u)) || new Set(rawUses).size !== rawUses.length) {
-    problems.push(`uses must list some of ${USES.join(", ")}, each once`);
+  const isDataUse = (u) => u.startsWith("data.") && dataIds.includes(u.slice(5));
+  if (!Array.isArray(rawUses) || rawUses.length === 0 || !rawUses.every((u) => typeof u === "string" && (USES.includes(u) || isDataUse(u))) || new Set(rawUses).size !== rawUses.length) {
+    problems.push(`uses must list some of ${USES.join(", ")}, or data.<source>, each once`);
   } else {
     uses5 = new Set(rawUses);
-    if (!uses5.has("auth")) problems.push("uses must include auth to use the others");
+    if (rawUses.filter((u) => u.startsWith("data.")).length > MAX_DATA_USES) problems.push(`uses may name at most ${MAX_DATA_USES} data sources`);
+    if (!uses5.has("auth") && rawUses.some((u) => !u.startsWith("data."))) problems.push("uses must include auth to use the others");
   }
   if (uses5.has("ai") && !has("recipes")) problems.push("an app that uses ai needs recipes");
   const recipes = [];
@@ -20320,7 +20373,7 @@ function deepFreeze(v) {
   return v;
 }
 var caches2 = /* @__PURE__ */ new WeakMap();
-async function cached(client, key, clock, read3) {
+async function cachedRead(client, key, clock, read3) {
   let cache2 = caches2.get(client);
   if (!cache2) caches2.set(client, cache2 = /* @__PURE__ */ new Map());
   const now2 = clock.now();
@@ -20350,10 +20403,17 @@ function checkConfig(c) {
     if (audience === null) return null;
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...a.caps ?? {} }, ...audience ? { audience } : {}, ...a.ai_slots !== void 0 ? { ai_slots: a.ai_slots } : {} };
   }
-  return { platform_enabled: c.platform_enabled, apps };
+  let dataApps = [];
+  if (c.data_apps !== void 0) {
+    const d = c.data_apps;
+    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) return null;
+    dataApps = d;
+  }
+  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]) };
 }
+var MAX_DATA_APPS = 64;
 async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
-  return cached(ssm, `config:${param}`, clock, async () => {
+  return cachedRead(ssm, `config:${param}`, clock, async () => {
     if (!param) return null;
     try {
       return checkConfig(JSON.parse(await ssm.getParameter(param)));
@@ -20385,7 +20445,7 @@ function appSettings(config, name) {
 var isMissing = (err) => err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404;
 async function loadManifest(s3, name, clock = systemClock, bucket = process.env.BUCKET) {
   if (typeof name !== "string" || !NAME_RE.test(name)) return null;
-  return cached(s3, `registry:${bucket}/${name}`, clock, async () => {
+  return cachedRead(s3, `registry:${bucket}/${name}`, clock, async () => {
     if (!bucket) return null;
     let raw;
     try {
@@ -20791,8 +20851,8 @@ async function getMoots(req, deps) {
   return { status: 200, body: item.moots.filter((m) => !hidden.has(m.ref)).slice(0, limit).map(({ ref, handle, display_name }) => ({ ref, handle, display_name })) };
 }
 async function playerPosts({ db, bsky, clock }, pk, did) {
-  const cached2 = (await db.get(pk, POSTS_SK))?.posts;
-  if (Array.isArray(cached2)) return cached2;
+  const cached = (await db.get(pk, POSTS_SK))?.posts;
+  if (Array.isArray(cached)) return cached;
   if (!bsky) throw Object.assign(new Error("no AppView client"), { status: 503 });
   let posts;
   try {
