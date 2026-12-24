@@ -2024,6 +2024,26 @@ test("slots: a job deleted before its worker starts (hidden moot, erase) gives i
   assert.equal((await p.run(creature())).status, 202, "the same run starts again at once");
 });
 
+test("slots: a db error between the slot puts leaves no slot or in-flight mark behind", async (t) => {
+  quietly(t);
+  const p = await aiPlatform({ slots: 3 });
+  const query = p.db.query.bind(p.db);
+  let fail = true;
+  p.db.query = async (...a) => {
+    if (fail && a[1]?.skPrefix === "lock#ai") {
+      fail = false;
+      throw new Error("db fell over");
+    }
+    return query(...a);
+  };
+  const first = await p.run(creature());
+  assert.ok(first.status >= 500, `the run fails (${first.status}) rather than hold a slot`);
+  assert.deepEqual(await slotJobs(p), []);
+  assert.deepEqual(await globalHeld(p), []);
+  assert.deepEqual(await p.db.query(p.pk, { skPrefix: "inflight#" }), []);
+  assert.equal((await p.run(creature())).status, 202, "the same run starts at once, not 429 for a job that never was");
+});
+
 test("money: only a text call's 4xx is unbilled; an image call's error, and any 5xx, keep the whole reserve", async (t) => {
   for (const [recipe, ask, path, status, unbilled] of [
     ["sign", { recipe: "sign" }, "responses", 400, true],

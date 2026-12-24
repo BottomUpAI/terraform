@@ -21719,24 +21719,30 @@ async function takeSlots(deps, { pk, id, gen, t, slots, app }) {
   if (!await db.put({ pk, sk: inflightSk(gen), job: id, expires_at: t + LOCK_SECONDS }, { ifAbsent: true })) {
     return { ok: false, why: "inflight", job: (await db.get(pk, inflightSk(gen)))?.job ?? null };
   }
-  let slot = -1;
-  for (let i = 0; i < slots && slot < 0; i++) {
-    if (await db.put({ pk, sk: slotSk(i), job: id, expires_at: t + LOCK_SECONDS }, { ifAbsent: true })) slot = i;
-  }
-  if (slot < 0) {
-    await releaseSlots(db, pk, id, gen);
-    const held = await db.query(pk, { skPrefix: LOCK_SK });
-    return { ok: false, why: "slots", job: held[0]?.job ?? null };
-  }
-  const mine = (await db.query(pk, { skPrefix: LOCK_SK })).filter((l) => l.expires_at > t).length;
-  let global2 = false;
   try {
-    global2 = await takeGlobal(db, { id, app, t, tier: Math.max(0, mine - 1) });
-  } finally {
-    if (!global2) await releaseSlots(db, pk, id, gen).catch(() => {
+    let slot = -1;
+    for (let i = 0; i < slots && slot < 0; i++) {
+      if (await db.put({ pk, sk: slotSk(i), job: id, expires_at: t + LOCK_SECONDS }, { ifAbsent: true })) slot = i;
+    }
+    if (slot < 0) {
+      await releaseSlots(db, pk, id, gen);
+      const held = await db.query(pk, { skPrefix: LOCK_SK });
+      return { ok: false, why: "slots", job: held[0]?.job ?? null };
+    }
+    const mine = (await db.query(pk, { skPrefix: LOCK_SK })).filter((l) => l.expires_at > t).length;
+    let global2 = false;
+    try {
+      global2 = await takeGlobal(db, { id, app, t, tier: Math.max(0, mine - 1) });
+    } finally {
+      if (!global2) await releaseSlots(db, pk, id, gen).catch(() => {
+      });
+    }
+    return global2 ? { ok: true } : { ok: false, why: "busy" };
+  } catch (err) {
+    await releaseSlots(db, pk, id, gen).catch(() => {
     });
+    throw err;
   }
-  return global2 ? { ok: true } : { ok: false, why: "busy" };
 }
 async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   const { db } = deps;

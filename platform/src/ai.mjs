@@ -2,7 +2,7 @@
 //
 //   POST /_platform/v1/ai/run {recipe, ref?, params?}   -> 202 {job} | 200 {job} (reuse, shared hit)
 //   GET  /_platform/v1/ai/jobs/<id>                     -> {status, text?} | {status, media}
-//   GET  /_platform/v1/ai/budget                        -> {images, texts}   (meter.mjs remaining)
+//   GET  /_platform/v1/ai/budget                        -> {images, texts, slots}   (meter.mjs remaining)
 //   worker "ai"  { worker: "ai", app, did, job }        the job itself, in its own invocation
 //
 // A run, in order: the recipe, its params (each one of the recipe's choices,
@@ -10,8 +10,9 @@
 // is 404). Then a reuse: a live gen# item whose job is done answers 200 with
 // that job, free, and counts as a use (30 more days for the gen, job and
 // media items; see media.mjs for the object). Otherwise: the OpenAI key must
-// be there (else 503 "AI is off", before anything is written), the player's
-// lock is taken (lock#ai, 10 minutes; a live one is 429 {job}), the meter
+// be there (else 503 "AI is off", before anything is written), the player takes a
+// slot (lock#ai, lock#ai#1..3, 10 minutes each; the same run already going, or every slot taken, is 429 {job}),
+// one of the platform's 16 global places (ai#global; none left is 429 busy), the meter
 // reserves the most the whole job can cost, the job is written "queued" with
 // its reservation, and the Lambda invokes itself with the job (Event).
 //
@@ -340,25 +341,32 @@ async function takeSlots(deps, { pk, id, gen, t, slots, app }) {
   if (!(await db.put({ pk, sk: inflightSk(gen), job: id, expires_at: t + LOCK_SECONDS }, { ifAbsent: true }))) {
     return { ok: false, why: "inflight", job: (await db.get(pk, inflightSk(gen)))?.job ?? null };
   }
-  let slot = -1;
-  for (let i = 0; i < slots && slot < 0; i++) {
-    if (await db.put({ pk, sk: slotSk(i), job: id, expires_at: t + LOCK_SECONDS }, { ifAbsent: true })) slot = i;
-  }
-  if (slot < 0) {
-    await releaseSlots(db, pk, id, gen);
-    const held = await db.query(pk, { skPrefix: LOCK_SK });
-    return { ok: false, why: "slots", job: held[0]?.job ?? null };
-  }
-  // The tier is how many of the player's jobs run now (this one included), not which slot it landed in:
-  // a refill into slot 0 after slot 0 finished is still the player's third job.
-  const mine = (await db.query(pk, { skPrefix: LOCK_SK })).filter((l) => l.expires_at > t).length;
-  let global = false;
+  // Anything that throws from here on (a db error between the puts) must not leave the in-flight mark or a
+  // slot behind for ten minutes: release what this run holds, then let the error through.
   try {
-    global = await takeGlobal(db, { id, app, t, tier: Math.max(0, mine - 1) });
-  } finally {
-    if (!global) await releaseSlots(db, pk, id, gen).catch(() => {});
+    let slot = -1;
+    for (let i = 0; i < slots && slot < 0; i++) {
+      if (await db.put({ pk, sk: slotSk(i), job: id, expires_at: t + LOCK_SECONDS }, { ifAbsent: true })) slot = i;
+    }
+    if (slot < 0) {
+      await releaseSlots(db, pk, id, gen);
+      const held = await db.query(pk, { skPrefix: LOCK_SK });
+      return { ok: false, why: "slots", job: held[0]?.job ?? null };
+    }
+    // The tier is how many of the player's jobs run now (this one included), not which slot it landed in:
+    // a refill into slot 0 after slot 0 finished is still the player's third job.
+    const mine = (await db.query(pk, { skPrefix: LOCK_SK })).filter((l) => l.expires_at > t).length;
+    let global = false;
+    try {
+      global = await takeGlobal(db, { id, app, t, tier: Math.max(0, mine - 1) });
+    } finally {
+      if (!global) await releaseSlots(db, pk, id, gen).catch(() => {});
+    }
+    return global ? { ok: true } : { ok: false, why: "busy" };
+  } catch (err) {
+    await releaseSlots(db, pk, id, gen).catch(() => {});
+    throw err;
   }
-  return global ? { ok: true } : { ok: false, why: "busy" };
 }
 
 // A done job for this gen key, refreshed for another 30 days; null when there is none to reuse.
@@ -595,7 +603,7 @@ async function runRecipe(req, deps) {
 
 // One OpenAI call, adding what it cost to `cost` (or marking the cost unknown).
 // A refusal (openai.mjs) was answered and costs nothing: the cost stays known.
-// A rate-limited call (429 rate_limit_exceeded or slow_down) was refused before it ran: it is tried
+// A rate-limited call (429 rate_limit_exceeded or slow_down) is retried as having been refused before it ran (an image call that keeps failing is still charged its reserve: the docs don't say a refused call is free): it is tried
 // again after the wait OpenAI asked for (at most MAX_RETRY_AFTER_MS, else a jittered 2-4 s), twice at most,
 // and only while the worker is young enough that the retries and the call itself finish inside the
 // function's timeout. A call that was answered with usage, a timeout or a 5xx is never repeated (it may have been billed).
