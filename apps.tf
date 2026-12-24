@@ -111,6 +111,20 @@ variable "apps_config" {
     error_message = "caps.ai_usd_per_app_month must be a number from 0 to 100 and caps.ai_usd_per_player_day from 0 to 5."
   }
 
+  # Live data (apps_data.tf): the apps it is switched on for. Optional; absent means none. The same rules as
+  # platform/src/config.mjs (a list of distinct app names, at most 64), so a typo fails the plan and not the Lambda.
+  validation {
+    condition = try(
+      !can(jsondecode(var.apps_config).data_apps) ? true : (
+        length(jsondecode(var.apps_config).data_apps) <= 64 &&
+        length(distinct(tolist(jsondecode(var.apps_config).data_apps))) == length(tolist(jsondecode(var.apps_config).data_apps)) &&
+        alltrue([for n in tolist(jsondecode(var.apps_config).data_apps) : can(regex("^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$", n))])
+      ),
+      false
+    )
+    error_message = "data_apps, when apps_config has it, must be a list of at most 64 distinct app names, each matching ^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$."
+  }
+
   # AI jobs one player may run at once in an app (platform/src/ai.mjs); absent means 3. The Lambda reads anything
   # else as 1, so a typo would quietly turn parallel jobs off: refuse it at plan time instead.
   validation {

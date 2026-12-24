@@ -23,6 +23,7 @@
 #
 # /_platform/* on every build host goes to the app platform (apps.tf): never
 # cached, its own headers policy, and only the headers and cookie it needs.
+# /_platform/v1/data/* goes to the live data gate (apps_data.tf) first: cached briefly.
 #
 # Builds share bitterbridge.net with whatever else lives there, so a build's
 # script could set a cookie for .bitterbridge.net; nothing there uses cookies.
@@ -299,6 +300,26 @@ resource "aws_cloudfront_distribution" "build" {
     }
   }
 
+  # Live data (apps_data.tf): the gate Lambda, same secret header as apps-platform.
+  origin {
+    origin_id   = "apps-data"
+    domain_name = trimsuffix(trimprefix(aws_lambda_function_url.apps_data_gate.function_url, "https://"), "/")
+
+    custom_origin_config {
+      http_port              = 80
+      https_port             = 443
+      origin_protocol_policy = "https-only"
+      origin_ssl_protocols   = ["TLSv1.2"]
+      # The gate gives up on the fetcher at 4 s and its own timeout is 5 s.
+      origin_read_timeout = 10
+    }
+
+    custom_header {
+      name  = "X-Origin-Verify"
+      value = random_password.apps_origin_secret.result
+    }
+  }
+
   default_cache_behavior {
     target_origin_id           = "build-s3"
     allowed_methods            = ["GET", "HEAD", "OPTIONS"]
@@ -311,6 +332,24 @@ resource "aws_cloudfront_distribution" "build" {
     function_association {
       event_type   = "viewer-request"
       function_arn = aws_cloudfront_function.build_viewer_request.arn
+    }
+  }
+
+  # Live data. Before /_platform/*: the first matching behavior wins, in the order written here.
+  ordered_cache_behavior {
+    path_pattern               = "/_platform/v1/data/*"
+    target_origin_id           = "apps-data"
+    allowed_methods            = ["GET", "HEAD"]
+    cached_methods             = ["GET", "HEAD"]
+    compress                   = true
+    viewer_protocol_policy     = "https-only"
+    cache_policy_id            = aws_cloudfront_cache_policy.build_data.id
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.build_data.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.build_data.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.build_platform_request.arn
     }
   }
 
