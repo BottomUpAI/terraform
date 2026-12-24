@@ -20427,7 +20427,7 @@ function checkConfig(c) {
 }
 var MAX_DATA_APPS = 64;
 var DATA_KEYS = /* @__PURE__ */ new Set(["data_apps", "data_registry", "data_deny"]);
-var TYPO_KEY = /^\s*data|deny|registry/i;
+var TYPO_KEY = /data|deny|registry/i;
 async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
   return cachedRead(ssm, `config:${param}`, clock, async () => {
     if (!param) return null;

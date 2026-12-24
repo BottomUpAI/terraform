@@ -1388,7 +1388,7 @@ function checkConfig(c) {
 }
 var MAX_DATA_APPS = 64;
 var DATA_KEYS = /* @__PURE__ */ new Set(["data_apps", "data_registry", "data_deny"]);
-var TYPO_KEY = /^\s*data|deny|registry/i;
+var TYPO_KEY = /data|deny|registry/i;
 function dataStatus(config, name) {
   if (config?.platform_enabled !== true) return "platform_disabled";
   if (Object.hasOwn(config.apps ?? {}, name) && config.apps[name].enabled === false) return "app_disabled";

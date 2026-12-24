@@ -109,8 +109,9 @@ function checkConfig(c) {
 
 const MAX_DATA_APPS = 64;
 const DATA_KEYS = new Set(["data_apps", "data_registry", "data_deny"]);
-// Anything that looks like a try at a data switch: starts with "data" (after blanks), or has "deny" or "registry" in it.
-const TYPO_KEY = /^\s*data|deny|registry/i;
+// Anything that looks like a try at a data switch: "data", "deny" or "registry" anywhere in the key, whatever the case or the
+// blanks and look-alike characters around it (no \s: JavaScript's and Terraform's differ). No legitimate key has any of them.
+const TYPO_KEY = /data|deny|registry/i;
 
 /**
  * Why live data is or is not on for an app, as one of: "platform_disabled" (platform_enabled false),

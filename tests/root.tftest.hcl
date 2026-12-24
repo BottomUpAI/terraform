@@ -2180,3 +2180,33 @@ run "apps_config_data_key_typo_reversed" {
 
   expect_failures = [var.apps_config]
 }
+
+run "apps_config_data_key_typo_nbsp" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, "\u00a0data_deny" = ["aurora-desk"] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_key_typo_bom" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, "\ufeffdata_apps" = [] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_key_typo_inside" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, metadata = "x" })
+  }
+
+  expect_failures = [var.apps_config]
+}

@@ -156,7 +156,7 @@ test("dataEnabledFor stays true only for a name in data_apps that is not denied"
   assert.equal(dataEnabledFor({ ...c, data_deny: ["a1"] }, "a1"), false);
 });
 test("a top-level key that looks like a data switch but is not one turns data off for everyone, the config stays", async () => {
-  for (const key of ["data_denny", "Data_registry", "data_app", "data", "DATA_DENY", "data_registry2", "data_registry ", "dataDeny", "datadeny", "data.deny", " data_deny", "deny_apps", "registry_on", "\tdata_apps"]) {
+  for (const key of ["data_denny", "Data_registry", "data_app", "data", "DATA_DENY", "data_registry2", "data_registry ", "dataDeny", "datadeny", "data.deny", " data_deny", "deny_apps", "registry_on", "\tdata_apps", "\u00a0data_apps", "\ufeffdata_deny", "\u2003data_registry", "\u000bdata_apps", "data-deny", "DATA-APPS", "metadata", "database"]) {
     const c = await load(cfg({ apps: { "my-app": app() }, data_apps: ["my-app"], data_registry: true, [key]: ["bad-app"] }));
     assert.notEqual(c, null, key);
     assert.equal(c.data_apps_ok, false, key);

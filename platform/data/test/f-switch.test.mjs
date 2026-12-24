@@ -269,9 +269,38 @@ test("a refusal for a busy lookup is logged as data_limited, and a stranger aski
   assert.ok(lines.every((l) => l.via === undefined), "nothing was allowed, so no via");
 });
 
-test("the lookup budget does not open when the clock goes backwards", async () => {
+test("the lookup budget does not open when the clock goes backwards, and does not lock out for an hour afterwards either", async () => {
   const w = world({ config: cfg(), manifests: manifests() });
   for (let i = 0; i < LOOKUP_BURST; i++) await w.gate.handle(asApp(`made-up-${i}`));
   w.vt.ms -= 3_600_000;
   refused(await w.gate.handle(asApp("made-up-x1")), 429, "busy");
+  w.vt.ms += 1000;
+  assert.equal((await w.gate.handle(asApp("made-up-x2"))).status, 403, "a second later a token is back: the step back did not cost an hour");
+});
+
+test("via is not logged when the manifest does not name the source asked for", async () => {
+  const w = world({ config: cfg(), manifests: manifests({ "other-page": ["data.space-kp"] }) });
+  const lines = await withLog(async () => {
+    refused(await w.gate.handle(asApp("other-page")), 403, "data not enabled");
+  });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].via, undefined);
+  assert.equal(lines[0].reason, "data_not_enabled");
+});
+
+test("eviction drops lapsed names first and keeps live ones", async () => {
+  const w = world({ config: cfg(), manifests: manifests(), gateOpts: { maxMissing: 4 } });
+  await w.gate.handle(asApp("made-up-0"));
+  await w.gate.handle(asApp("made-up-1"));
+  w.vt.ms += 16_000; // those two have lapsed
+  await w.gate.handle(asApp("made-up-2"));
+  await w.gate.handle(asApp("made-up-3"));
+  assert.equal(w.gate.stats().missing, 4);
+  await w.gate.handle(asApp("made-up-4"));
+  assert.equal(w.gate.stats().missing, 3, "the two lapsed went, the three live ones stay");
+  const calls = w.s3.calls;
+  await w.gate.handle(asApp("made-up-2"));
+  await w.gate.handle(asApp("made-up-3"));
+  await w.gate.handle(asApp("made-up-4"));
+  assert.equal(w.s3.calls, calls, "all three live ones are still remembered");
 });
