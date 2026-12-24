@@ -22,8 +22,9 @@
 # viewer-request function from the host, so one app's answer is never another's) and the
 # query names the sources declare; CloudFront drops every other query string before the
 # request reaches the gate. Per the CloudFront docs, everything in the cache key is also sent
-# to the origin automatically, so the origin request policy adds only CloudFront-Viewer-Address
-# (the limiter's client address, not part of the key) and says query "none".
+# to the origin automatically. The origin request policy therefore adds nothing: it lists x-akmon-app
+# again (harmless, and it keeps the app name reaching the gate even if the cache policy changes) and
+# says cookies and query "none". The gate never reads the viewer's address: its limiter is keyed by app.
 locals {
   data_gate_name    = "apps-data-gate"
   data_fetcher_name = "apps-data-fetcher"
@@ -191,7 +192,8 @@ resource "aws_iam_role_policy" "apps_data_fetcher" {
         # The Db adapter's addWithCaps is one TransactWriteItems of Update operations. DynamoDB has
         # no IAM action of that name: each operation in it is authorized as its own call (UpdateItem),
         # per "Using IAM with DynamoDB transactions". A fetch writes rows and locks (PutItem), reads
-        # (GetItem, Query) and counts the budget (UpdateItem). The fetcher never deletes: rows expire.
+        # (GetItem, Query) and counts the budget (UpdateItem). Rows expire by TTL; the one delete is the
+        # fetcher freeing its own refresh lock (a plain DeleteItem), granted in the next statement.
         Sid    = "Table"
         Effect = "Allow"
         Action = [
@@ -202,6 +204,20 @@ resource "aws_iam_role_policy" "apps_data_fetcher" {
           "dynamodb:ConditionCheckItem",
         ]
         Resource = aws_dynamodb_table.apps_data_cache.arn
+      },
+      {
+        # DeleteItem only on lock items. dynamodb:LeadingKeys is the partition key value of the item the
+        # call touches (IAM fine-grained access for DynamoDB); ForAllValues:StringEquals means every
+        # leading key in the request must be "data#lock" (cachedb.mjs lockPk). DeleteItem has one key, so
+        # a delete of any row, budget counter or marker is denied. The lock free is a plain DeleteItem
+        # (document client); it is not part of a TransactWriteItems, which would need the same grant.
+        Sid      = "FreeLock"
+        Effect   = "Allow"
+        Action   = ["dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.apps_data_cache.arn
+        Condition = {
+          "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["data#lock"] }
+        }
       },
       {
         Sid      = "Logs"
@@ -235,6 +251,16 @@ resource "aws_lambda_function" "apps_data_fetcher" {
   }
 
   depends_on = [aws_cloudwatch_log_group.apps_data_fetcher]
+}
+
+# The gate invokes the fetcher asynchronously (Event). Lambda's defaults retry a failed or throttled async
+# invoke for up to 6 hours and twice on error, so after the emergency stop (concurrency 0) hours of queued
+# refreshes would replay when it is lifted. A refresh older than a minute is of no use (the next request
+# asks again), and a failed one is not retried: the row's own back-off decides the next attempt.
+resource "aws_lambda_function_event_invoke_config" "apps_data_fetcher" {
+  function_name                = aws_lambda_function.apps_data_fetcher.function_name
+  maximum_event_age_in_seconds = 60
+  maximum_retry_attempts       = 0
 }
 
 resource "aws_lambda_function" "apps_data_gate" {
@@ -323,16 +349,19 @@ resource "aws_cloudfront_cache_policy" "build_data" {
   }
 }
 
-# The cache policy already sends x-akmon-app and the query names to the origin, so this adds only the
-# viewer's address for the gate's limiter. No cookies, no other query strings.
+# The cache policy already sends x-akmon-app and the query names to the origin (everything in the cache key
+# is forwarded automatically), so this adds nothing new: x-akmon-app is listed again on purpose, because the
+# gate's isolation between apps depends on it and a policy with no items is a needless thing to be wrong about.
+# The viewer's address is not forwarded: nothing reads it (the limiter is keyed by app only). No cookies,
+# no other query strings.
 resource "aws_cloudfront_origin_request_policy" "build_data" {
   name    = "build-bitterbridge-net-data"
-  comment = "Live data: the viewer address and nothing else beyond the cache key"
+  comment = "Live data: x-akmon-app (also in the cache key) and nothing else"
 
   headers_config {
     header_behavior = "whitelist"
     headers {
-      items = ["x-akmon-app", "CloudFront-Viewer-Address"]
+      items = ["x-akmon-app"]
     }
   }
 
@@ -345,7 +374,7 @@ resource "aws_cloudfront_origin_request_policy" "build_data" {
   }
 }
 
-# No Cache-Control here: the gate's own max-age and stale-if-error decide how long the edge keeps an answer.
+# No Cache-Control here: the gate's own max-age decides how long the edge keeps an answer.
 resource "aws_cloudfront_response_headers_policy" "build_data" {
   name = "build-bitterbridge-net-data"
 
@@ -398,17 +427,51 @@ resource "aws_cloudwatch_metric_alarm" "apps_data_gate_invocations" {
   alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
 }
 
-# The fetch budget is 6 a minute (360 an hour): above it, the budget is not holding.
+# The fetch budget is 6 a minute (360 an hour). What the budget limits is fetches that were made, not
+# invocations: a refused refresh (budget spent, row backed off, a lock held) also invokes the fetcher
+# and returns at once. So the alarm that means "the budget is not holding" counts the fetcher's own
+# "fetched" outcome lines (platform/data/src/fetcher.mjs logs one JSON line per attempt, outcome "fetched"
+# or "failed"). Lambda log lines are text with the JSON inside, so as the audience filters in apps.tf do,
+# the pattern is a quoted term and not a JSON pattern.
+resource "aws_cloudwatch_log_metric_filter" "apps_data_fetched" {
+  name           = "apps-data-fetched"
+  log_group_name = aws_cloudwatch_log_group.apps_data_fetcher.name
+  pattern        = "\"fetched\""
+
+  metric_transformation {
+    name      = "DataFetched"
+    namespace = "AppsData"
+    value     = "1"
+  }
+}
+
 resource "aws_cloudwatch_metric_alarm" "apps_data_fetch_invocations" {
   alarm_name          = "apps-data-fetch-invocations"
-  alarm_description   = "The live data fetcher ran more than 360 times in an hour, the budget's ceiling. Set its reserved concurrency to 0 and look (platform/data/ATTENDED.md)."
+  alarm_description   = "The live data fetcher made more than 360 upstream fetches in an hour, the budget's ceiling (6 a minute): the budget is not holding. Set its reserved concurrency to 0 and look (platform/data/ATTENDED.md)."
+  namespace           = "AppsData"
+  metric_name         = "DataFetched"
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 360
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
+}
+
+# Runaway refusals: Invocations counts every refresh the gate asked for, including the ones the fetcher
+# refused at once, so it is a looser signal than the alarm above. The gate's own limits keep it far below
+# this in normal use; 2,400 an hour is 40 a minute.
+resource "aws_cloudwatch_metric_alarm" "apps_data_fetch_calls" {
+  alarm_name          = "apps-data-fetch-calls"
+  alarm_description   = "The live data fetcher was invoked more than 2400 times in an hour, most of them refused at once by its budget or back-off: something is asking for refreshes in a loop. Look at the gate and fetcher logs (platform/data/ATTENDED.md)."
   namespace           = "AWS/Lambda"
   metric_name         = "Invocations"
   dimensions          = { FunctionName = aws_lambda_function.apps_data_fetcher.function_name }
   statistic           = "Sum"
   period              = 3600
   evaluation_periods  = 1
-  threshold           = 360
+  threshold           = 2400
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
