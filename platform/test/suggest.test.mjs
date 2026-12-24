@@ -5,11 +5,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { LOGIN_PATH } from "../src/app.mjs";
-import { ALL_PER_MINUTE, IP_PER_MINUTE, SUGGEST_PATH, TYPEAHEAD, cleanName, clean, normalizeQuery, publicTypeahead } from "../src/suggest.mjs";
-import { APP, DOMAIN, SAME_SITE, request, testPlatform } from "./fakes.mjs";
+import { APP_MISSES_PER_MINUTE, IP_PER_MINUTE, addressKey, SUGGEST_PATH, TYPEAHEAD, cleanName, clean, normalizeQuery, publicTypeahead } from "../src/suggest.mjs";
+import { APP, DOMAIN, ENV, SAME_SITE, request, testPlatform } from "./fakes.mjs";
 
 const body = (res) => JSON.parse(res.body);
-const ask = (platform, q, over = {}) => platform.handle(request({ path: SUGGEST_PATH, query: q === undefined ? {} : { q }, ...over }));
+const PAGE = { "x-platform": "1" }; // what the game's own fetch sends
+const ask = (platform, q, { headers, ...over } = {}) => platform.handle(request({ path: SUGGEST_PATH, query: q === undefined ? {} : { q }, headers: { ...PAGE, ...headers }, ...over }));
 const actor = (handle, displayName, extra = {}) => ({ did: "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz", handle, displayName, avatar: "https://cdn.bsky.app/x", labels: [], ...extra });
 
 function fakeTypeahead(answer) {
@@ -154,7 +155,7 @@ test("wrong upstream shapes and failures are an empty list with status 200", asy
   assert.deepEqual(body(await ask(none.platform, "zz")), { suggestions: [] });
 });
 
-test("a failing upstream is asked again only after a few seconds; a good answer is kept for a minute", async () => {
+test("a failing upstream is not asked again for 15 s, whatever q; a good answer is kept for 30 s", async () => {
   let fail = true;
   const t = setup(() => {
     if (fail) throw new Error("down");
@@ -162,16 +163,17 @@ test("a failing upstream is asked again only after a few seconds; a good answer 
   });
   await ask(t.platform, "ba");
   await ask(t.platform, "ba");
+  await ask(t.platform, "other-q"); // a different q is held back too: the upstream is struggling
   assert.equal(t.deps.typeahead.calls.length, 1);
   fail = false;
-  t.clock.advance(6);
+  t.clock.advance(16);
   assert.equal(body(await ask(t.platform, "ba")).suggestions.length, 1);
   assert.equal(t.deps.typeahead.calls.length, 2);
   await ask(t.platform, "ba");
-  t.clock.advance(30);
+  t.clock.advance(20);
   await ask(t.platform, "ba");
   assert.equal(t.deps.typeahead.calls.length, 2);
-  t.clock.advance(31);
+  t.clock.advance(11);
   await ask(t.platform, "ba");
   assert.equal(t.deps.typeahead.calls.length, 3);
 });
@@ -191,14 +193,15 @@ test("two askers of one q at once share one upstream call", async () => {
   assert.deepEqual(body(a), body(b));
 });
 
-test("the cache stays small", async () => {
+test("an answer is kept 30 s, then asked for again; the cache holds at most 300 entries (and the per-app limit lets in far fewer in 30 s)", async () => {
   const t = setup((q) => ({ actors: [actor(`${q}.test`, q)] }));
-  for (let i = 0; i < 400; i++) {
-    await ask(t.platform, `q${i}`, { ip: `198.51.100.${i % 200}` }); // many addresses, so the per-address limit isn't the thing under test
-  }
-  assert.equal(t.deps.typeahead.calls.length, 400);
-  await ask(t.platform, "q0"); // the oldest was dropped
-  assert.equal(t.deps.typeahead.calls.length, 401);
+  await ask(t.platform, "q0");
+  t.clock.advance(29);
+  await ask(t.platform, "q0");
+  assert.equal(t.deps.typeahead.calls.length, 1);
+  t.clock.advance(2);
+  await ask(t.platform, "q0");
+  assert.equal(t.deps.typeahead.calls.length, 2);
 });
 
 test("its own per-address limit: past it, an empty list (200) and no upstream call; another address is unaffected", async () => {
@@ -227,14 +230,41 @@ test("the suggest counters never use up the login route's limit, and the login's
   assert.equal(body(await ask(t2.platform, "free")).suggestions.length, 1);
 });
 
-test("an overall limit across all addresses keeps one app of strangers from using Bluesky through us", async () => {
+test("a per-app limit on upstream calls: many addresses can't make Bluesky work harder, and cached answers cost nothing against it", async () => {
   const t = setup((q) => ({ actors: [actor(`${q}.test`, q)] }));
+  const addr = (i) => `10.${i % 250}.${Math.floor(i / 250)}.1`;
   let served = 0;
-  for (let i = 0; i < ALL_PER_MINUTE + 20; i++) {
-    const r = await ask(t.platform, `x${i}`, { ip: `10.${i % 250}.${Math.floor(i / 250)}.1` });
-    if (body(r).suggestions.length) served++;
+  for (let i = 0; i < APP_MISSES_PER_MINUTE + 20; i++) {
+    if (body(await ask(t.platform, `x${i}`, { ip: addr(i) })).suggestions.length) served++;
   }
-  assert.equal(served, ALL_PER_MINUTE);
+  assert.equal(served, APP_MISSES_PER_MINUTE);
+  assert.equal(t.deps.typeahead.calls.length, APP_MISSES_PER_MINUTE);
+  // Past the limit, an answer already in the cache is still served, from any address.
+  assert.equal(body(await ask(t.platform, "x0", { ip: "203.0.113.5" })).suggestions.length, 1);
+  assert.deepEqual(body(await ask(t.platform, "never-asked", { ip: "203.0.113.6" })), { suggestions: [] });
+  assert.equal(t.deps.typeahead.calls.length, APP_MISSES_PER_MINUTE);
+});
+
+test("an IPv6 address is counted by its /64", async () => {
+  assert.equal(addressKey("192.0.2.10"), "192.0.2.10");
+  assert.equal(addressKey("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), addressKey("2001:DB8:1:2::1"));
+  assert.equal(addressKey("2001:db8:1:2::"), "2001:db8:1:2:0:0:0:0".split(":").slice(0, 4).join(":") + "::/64");
+  assert.notEqual(addressKey("2001:db8:1:2::1"), addressKey("2001:db8:1:3::1"));
+  const t = setup();
+  for (let i = 0; i < IP_PER_MINUTE; i++) await ask(t.platform, `v${i}`, { ip: `2001:db8:1:2:${i.toString(16)}::1` });
+  assert.deepEqual(body(await ask(t.platform, "over", { ip: "2001:db8:1:2:ffff::9" })), { suggestions: [] });
+  assert.equal(body(await ask(t.platform, "fine", { ip: "2001:db8:1:3::9" })).suggestions.length, 1);
+});
+
+test("without X-Platform: 1, or with DOMAIN unset, an empty list", async () => {
+  const t = setup();
+  const bare = await t.platform.handle(request({ path: SUGGEST_PATH, query: { q: "amy" } }));
+  assert.deepEqual(body(bare), { suggestions: [] });
+  assert.equal(t.deps.typeahead.calls.length, 0);
+  const noDomain = setup(undefined, { env: { ...ENV, DOMAIN: undefined } });
+  const res = await ask(noDomain.platform, "amy");
+  assert.ok(res.status === 200 ? body(res).suggestions.length === 0 : true);
+  assert.equal(noDomain.deps.typeahead.calls.length, 0);
 });
 
 test("a Db failure at the limiter is an empty list, and Bluesky isn't asked", async () => {
@@ -378,6 +408,9 @@ test("cleanName and clean on their own", () => {
   assert.equal(cleanName("  a\u200bb  "), "ab");
   assert.equal(cleanName(undefined), "");
   assert.equal(cleanName("\u202e\u202e"), "");
+  // Names that look empty or stack accents without end.
+  for (const blank of ["\u3164", "\u115f\u1160", "\u2800\u2800", "\uffa0 \u3164"]) assert.equal(cleanName(blank), "", JSON.stringify(blank));
+  assert.equal(cleanName("x" + "\u0301".repeat(500)), "x\u0301\u0301");
   assert.deepEqual(clean({ actors: [] }), []);
   assert.throws(() => clean({}));
 });

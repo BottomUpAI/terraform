@@ -13,13 +13,15 @@
 //     avatar, nothing else;
 //   - the results are Bluesky's, not filtered by the guest list and not marked
 //     in any way, so the answer says nothing about who is invited;
-//   - its own per-address and overall counters (never the login's), checked
-//     before any upstream call;
+//   - its own counters (never the login's): per address (IPv6 by its /64) before anything
+//     is done, and per app on upstream calls only (a cached answer costs nothing there);
+//     after a failed upstream call (429, 5xx, a timeout) no call goes out for 15 s, so
+//     strangers can't push the shared Bluesky address past its own limits;
 //   - any failure (a bad q, a limit, a Db or upstream error) is 200 with an
 //     empty list, never an error the page shows. The platform's off switches
 //     (app.mjs checks 1-4) apply before this runs.
 // What was typed is never logged or stored: the Db holds only the hashed
-// per-address counters, and a warm Lambda keeps answers in memory for a minute.
+// per-address counters, and a warm Lambda keeps answers in memory for 30 seconds.
 import { normalizeHandle } from "./auth.mjs";
 import { failure, readCapped } from "./http.mjs";
 
@@ -27,14 +29,15 @@ export const SUGGEST_PATH = "/_platform/v1/auth/suggest";
 export const TYPEAHEAD = "https://public.api.bsky.app/xrpc/app.bsky.actor.searchActorsTypeahead";
 export const MAX_RESULTS = 6;
 export const IP_PER_MINUTE = 60;
-export const ALL_PER_MINUTE = 1200;
+export const APP_MISSES_PER_MINUTE = 200; // upstream calls (cache misses) per app per minute
 const ASK_FOR = 10; // a few spare: some answers are not usable handles
-const TIMEOUT_MS = 2000;
+const TIMEOUT_MS = 1500;
+const BACKOFF_SECONDS = 15; // after an upstream failure, no call goes out for this long
 const MAX_ANSWER_BYTES = 128 * 1024;
 const MAX_NAME = 64; // characters
 const Q_RE = /^[a-z0-9][a-z0-9.-]{1,63}$/;
 const HIDDEN_LABELS = new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
-const CACHE_SECONDS = 60;
+const CACHE_SECONDS = 30;
 const FAILURE_CACHE_SECONDS = 5;
 const CACHE_MAX = 300;
 
@@ -48,7 +51,7 @@ export function normalizeQuery(raw) {
 /** A display name as plain text: format (bidi, zero-width), private-use and unassigned characters removed; control and line characters turned into spaces; one line; at most 64 characters. */
 export function cleanName(v) {
   if (typeof v !== "string") return "";
-  const text = v.slice(0, 2000).normalize("NFC").replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}]/gu, "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  const text = v.slice(0, 2000).normalize("NFC").replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}\u115f\u1160\u2800\u3164\uffa0]/gu, "").replace(/(\p{M}{2})\p{M}+/gu, "$1").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
   return Array.from(text).slice(0, MAX_NAME).join("").trim();
 }
 
@@ -86,19 +89,35 @@ export function publicTypeahead({ fetch = globalThis.fetch, base = TYPEAHEAD, ti
   };
 }
 
+/** The counter's address: an IPv4 address whole, an IPv6 one by its /64 (one household or one rented range is one address). */
+export function addressKey(ip) {
+  if (!ip.includes(":")) return ip;
+  const [head, tail = ""] = ip.toLowerCase().split("::");
+  const a = head.split(":").filter(Boolean);
+  const b = tail.split(":").filter(Boolean);
+  const groups = [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b];
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":") + "::/64";
+}
+
 const empty = () => ({ status: 200, body: { suggestions: [] } });
 
 // One cache per typeahead client (so each warm Lambda keeps its own, and each test its own):
 // q -> { at, ttl, promise }. Two askers of one q share one upstream call.
 const caches = new WeakMap();
 
-function lookup(typeahead, clock, q) {
+const backoff = new WeakMap(); // typeahead -> second until which no call goes out
+
+/** The list for q: from the cache, or one upstream call (`allowCall()` says whether the app may make one). */
+async function lookup(typeahead, clock, q, allowCall) {
   let cache = caches.get(typeahead);
   if (!cache) caches.set(typeahead, (cache = new Map()));
   const now = clock.now();
   const hit = cache.get(q);
   if (hit && now - hit.at < hit.ttl) return hit.promise;
   cache.delete(q);
+  if ((backoff.get(typeahead) ?? 0) > now || !(await allowCall())) return [];
+  const again = cache.get(q); // another asker of this q got here while the counter was read
+  if (again && clock.now() - again.at < again.ttl) return again.promise;
   for (const [k, v] of cache) if (now - v.at >= v.ttl) cache.delete(k);
   while (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
   const entry = { at: now, ttl: CACHE_SECONDS, promise: null };
@@ -107,6 +126,7 @@ function lookup(typeahead, clock, q) {
     .then(clean)
     .catch(() => {
       entry.ttl = FAILURE_CACHE_SECONDS;
+      backoff.set(typeahead, clock.now() + BACKOFF_SECONDS);
       return [];
     });
   cache.set(q, entry);
@@ -118,15 +138,23 @@ async function suggestRoute(req, deps) {
   const q = normalizeQuery(req.query?.q);
   // A page on another site gets nothing (and no CORS header lets it read the answer anyway).
   const origin = req.headers?.origin;
-  if (!q || !deps.typeahead || !req.ip || typeof req.limit !== "function") return empty();
-  if (origin !== undefined && origin !== `https://${req.app}.${deps.env?.DOMAIN}`) return empty();
+  if (!q || !deps.typeahead || !req.ip || !deps.env?.DOMAIN || typeof req.limit !== "function") return empty();
+  // The page sends X-Platform: 1, which a page on another site can't add without a CORS preflight that fails.
+  if (req.headers?.["x-platform"] !== "1") return empty();
+  if (origin !== undefined && origin !== `https://${req.app}.${deps.env.DOMAIN}`) return empty();
   try {
-    if (!(await req.limit("suggest-ip", req.ip, IP_PER_MINUTE))) return empty();
-    if (!(await req.limit("suggest-all", "all", ALL_PER_MINUTE))) return empty();
+    if (!(await req.limit("suggest-ip", addressKey(req.ip), IP_PER_MINUTE))) return empty();
+    const allowCall = async () => {
+      try {
+        return await req.limit("suggest-app", req.app, APP_MISSES_PER_MINUTE);
+      } catch {
+        return false;
+      }
+    };
+    return { status: 200, body: { suggestions: await lookup(deps.typeahead, deps.clock, q, allowCall) } };
   } catch {
     return empty();
   }
-  return { status: 200, body: { suggestions: await lookup(deps.typeahead, deps.clock, q) } };
 }
 
 export function registerSuggest(platform) {

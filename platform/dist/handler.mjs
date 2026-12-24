@@ -35923,14 +35923,15 @@ var SUGGEST_PATH = "/_platform/v1/auth/suggest";
 var TYPEAHEAD = "https://public.api.bsky.app/xrpc/app.bsky.actor.searchActorsTypeahead";
 var MAX_RESULTS = 6;
 var IP_PER_MINUTE = 60;
-var ALL_PER_MINUTE = 1200;
+var APP_MISSES_PER_MINUTE = 200;
 var ASK_FOR = 10;
-var TIMEOUT_MS2 = 2e3;
+var TIMEOUT_MS2 = 1500;
+var BACKOFF_SECONDS = 15;
 var MAX_ANSWER_BYTES5 = 128 * 1024;
 var MAX_NAME = 64;
 var Q_RE = /^[a-z0-9][a-z0-9.-]{1,63}$/;
 var HIDDEN_LABELS2 = /* @__PURE__ */ new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
-var CACHE_SECONDS4 = 60;
+var CACHE_SECONDS4 = 30;
 var FAILURE_CACHE_SECONDS = 5;
 var CACHE_MAX = 300;
 function normalizeQuery(raw) {
@@ -35940,7 +35941,7 @@ function normalizeQuery(raw) {
 }
 function cleanName(v) {
   if (typeof v !== "string") return "";
-  const text3 = v.slice(0, 2e3).normalize("NFC").replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}]/gu, "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  const text3 = v.slice(0, 2e3).normalize("NFC").replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}\u115f\u1160\u2800\u3164\uffa0]/gu, "").replace(new RegExp("(\\p{M}{2})\\p{M}+", "gu"), "$1").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
   return Array.from(text3).slice(0, MAX_NAME).join("").trim();
 }
 function clean2(answer) {
@@ -35974,20 +35975,33 @@ function publicTypeahead({ fetch = globalThis.fetch, base = TYPEAHEAD, timeoutMs
     }
   };
 }
+function addressKey(ip) {
+  if (!ip.includes(":")) return ip;
+  const [head, tail = ""] = ip.toLowerCase().split("::");
+  const a = head.split(":").filter(Boolean);
+  const b = tail.split(":").filter(Boolean);
+  const groups = [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b];
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":") + "::/64";
+}
 var empty2 = () => ({ status: 200, body: { suggestions: [] } });
 var caches3 = /* @__PURE__ */ new WeakMap();
-function lookup2(typeahead, clock, q) {
+var backoff = /* @__PURE__ */ new WeakMap();
+async function lookup2(typeahead, clock, q, allowCall) {
   let cache2 = caches3.get(typeahead);
   if (!cache2) caches3.set(typeahead, cache2 = /* @__PURE__ */ new Map());
   const now2 = clock.now();
   const hit = cache2.get(q);
   if (hit && now2 - hit.at < hit.ttl) return hit.promise;
   cache2.delete(q);
+  if ((backoff.get(typeahead) ?? 0) > now2 || !await allowCall()) return [];
+  const again = cache2.get(q);
+  if (again && clock.now() - again.at < again.ttl) return again.promise;
   for (const [k, v] of cache2) if (now2 - v.at >= v.ttl) cache2.delete(k);
   while (cache2.size >= CACHE_MAX) cache2.delete(cache2.keys().next().value);
   const entry = { at: now2, ttl: CACHE_SECONDS4, promise: null };
   entry.promise = Promise.resolve().then(() => typeahead.search(q)).then(clean2).catch(() => {
     entry.ttl = FAILURE_CACHE_SECONDS;
+    backoff.set(typeahead, clock.now() + BACKOFF_SECONDS);
     return [];
   });
   cache2.set(q, entry);
@@ -35997,15 +36011,22 @@ async function suggestRoute(req, deps) {
   if (!Array.isArray(req.manifest?.uses) || !req.manifest.uses.includes("auth")) return failure(404, "not found");
   const q = normalizeQuery(req.query?.q);
   const origin = req.headers?.origin;
-  if (!q || !deps.typeahead || !req.ip || typeof req.limit !== "function") return empty2();
-  if (origin !== void 0 && origin !== `https://${req.app}.${deps.env?.DOMAIN}`) return empty2();
+  if (!q || !deps.typeahead || !req.ip || !deps.env?.DOMAIN || typeof req.limit !== "function") return empty2();
+  if (req.headers?.["x-platform"] !== "1") return empty2();
+  if (origin !== void 0 && origin !== `https://${req.app}.${deps.env.DOMAIN}`) return empty2();
   try {
-    if (!await req.limit("suggest-ip", req.ip, IP_PER_MINUTE)) return empty2();
-    if (!await req.limit("suggest-all", "all", ALL_PER_MINUTE)) return empty2();
+    if (!await req.limit("suggest-ip", addressKey(req.ip), IP_PER_MINUTE)) return empty2();
+    const allowCall = async () => {
+      try {
+        return await req.limit("suggest-app", req.app, APP_MISSES_PER_MINUTE);
+      } catch {
+        return false;
+      }
+    };
+    return { status: 200, body: { suggestions: await lookup2(deps.typeahead, deps.clock, q, allowCall) } };
   } catch {
     return empty2();
   }
-  return { status: 200, body: { suggestions: await lookup2(deps.typeahead, deps.clock, q) } };
 }
 function registerSuggest(platform) {
   platform.route("GET", SUGGEST_PATH, suggestRoute, {});
