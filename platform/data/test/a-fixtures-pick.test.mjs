@@ -16,7 +16,7 @@ const skip = existsSync(pickUrl) ? false : "src/pick.mjs is not there yet";
 // null" for weather and river readings). Everything else must be present.
 const MAY_BE_NULL = {
   "weather-now": ["text", "temp_c", "wind_kmh", "pressure_hpa"],
-  "river-now": ["flow_cfs", "stage_ft"],
+  "river-now": ["flow_cfs", "flow_t", "stage_ft", "stage_t"],
 };
 // No known gaps: SWPC's zone-less times are read as UTC by to_iso_time_utc.
 const KNOWN_GAP = {};
@@ -89,6 +89,7 @@ test("spot values from the recorded samples", { skip }, async () => {
   assert.equal(rv.flow_cfs, 14.9);
   assert.equal(rv.stage_ft, 1.91);
   assert.match(rv.t, /Z$/);
+  assert.deepEqual([rv.t, rv.flow_t, rv.stage_t], ["2026-12-24T06:00:00Z", "2026-12-24T06:00:00Z", "2026-12-24T06:00:00Z"]);
   const wx = one("weather-now");
   assert.equal(typeof wx.pressure_hpa, "number");
   assert.ok(wx.pressure_hpa > 900 && wx.pressure_hpa < 1100, "Pa scaled to hPa");

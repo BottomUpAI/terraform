@@ -31,7 +31,7 @@ const TABLE = {
   "space-wind": { out: ["t", "speed_kms", "bt_nt", "bz_nt"], ttl: 120, credit: "Space weather: NOAA Space Weather Prediction Center", params: {} },
   quakes: { out: ["events"], events: ["id", "mag", "place", "t_ms", "lon", "lat", "depth_km"], ttl: 120, credit: "Earthquakes: U.S. Geological Survey / ANSS ComCat", params: { window: "enum", min: "enum" } },
   "weather-now": { out: ["t", "text", "temp_c", "wind_kmh", "pressure_hpa"], ttl: 300, credit: "Weather: NOAA National Weather Service", params: { station: "airports" } },
-  "river-now": { out: ["t", "flow_cfs", "stage_ft"], ttl: 900, credit: "Streamflow: U.S. Geological Survey (provisional data)", params: { site: "gauges" } },
+  "river-now": { out: ["t", "flow_cfs", "flow_t", "stage_ft", "stage_t"], ttl: 900, credit: "Streamflow: U.S. Geological Survey (provisional data)", params: { site: "gauges" } },
 };
 
 test("every source file passes the validator on its own", () => {

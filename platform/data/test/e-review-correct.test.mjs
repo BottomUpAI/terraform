@@ -82,9 +82,9 @@ const HOSTILE = [
   ["river-now", "no features", [{ type: "FeatureCollection", features: [] }], "no_match"],
   ["river-now", "readings with no time", [{ features: [{ properties: { parameter_code: "00060", value: "5" } }] }], "no_match"],
   ["river-now", "an error object", [{ code: "InvalidQuery", description: "x" }], "no_match"],
-  ["river-now", "stage only: t comes from the stage series", [{ features: [{ properties: { parameter_code: "00065", value: "1.50", time: "2026-12-24T06:00:00+00:00" } }] }], { t: "2026-12-24T06:00:00Z", flow_cfs: null, stage_ft: 1.5 }],
-  ["river-now", "flow only", [{ features: [{ properties: { parameter_code: "00060", value: "20", time: "2026-12-24T06:15:00+00:00" } }] }], { t: "2026-12-24T06:15:00Z", flow_cfs: 20, stage_ft: null }],
-  ["river-now", "sentinel is no reading", [{ features: [{ properties: { parameter_code: "00060", value: "-999999", time: "2026-12-24T06:15:00+00:00" } }, { properties: { parameter_code: "00065", value: "2.5", time: "2026-12-24T06:15:00+00:00" } }] }], { t: "2026-12-24T06:15:00Z", flow_cfs: null, stage_ft: 2.5 }],
+  ["river-now", "stage only: t comes from the stage series", [{ features: [{ properties: { parameter_code: "00065", value: "1.50", time: "2026-12-24T06:00:00+00:00" } }] }], { t: "2026-12-24T06:00:00Z", flow_cfs: null, flow_t: null, stage_ft: 1.5, stage_t: "2026-12-24T06:00:00Z" }],
+  ["river-now", "flow only", [{ features: [{ properties: { parameter_code: "00060", value: "20", time: "2026-12-24T06:15:00+00:00" } }] }], { t: "2026-12-24T06:15:00Z", flow_cfs: 20, flow_t: "2026-12-24T06:15:00Z", stage_ft: null, stage_t: null }],
+  ["river-now", "sentinel is no reading", [{ features: [{ properties: { parameter_code: "00060", value: "-999999", time: "2026-12-24T06:15:00+00:00" } }, { properties: { parameter_code: "00065", value: "2.5", time: "2026-12-24T06:15:00+00:00" } }] }], { t: "2026-12-24T06:15:00Z", flow_cfs: null, flow_t: "2026-12-24T06:15:00Z", stage_ft: 2.5, stage_t: "2026-12-24T06:15:00Z" }],
 ];
 
 for (const [id, label, docs, expect] of HOSTILE) {
@@ -163,7 +163,7 @@ const EXPECT = {
     { id: "us7000u890", mag: 4.6, place: "254 km SSE of Amahai, Indonesia", t_ms: 1798077851887, lon: 129.7653, lat: -5.4834, depth_km: 187.454 },
     { id: "us7000u88z", mag: 4.5, place: "9 km WNW of \u014czu, Japan", t_ms: 1798077345185, lon: 132.461, lat: 33.5463, depth_km: 48.282 },
   ] },
-  "river-now": { t: "2026-12-24T06:00:00Z", flow_cfs: 14.9, stage_ft: 1.91 },
+  "river-now": { t: "2026-12-24T06:00:00Z", flow_cfs: 14.9, flow_t: "2026-12-24T06:00:00Z", stage_ft: 1.91, stage_t: "2026-12-24T06:00:00Z" },
   "space-kp": { kp_now: 4.33, t: "2026-12-24T00:00:00Z", series: [
     ["2026-12-22T00:00:00Z", 0.33], ["2026-12-22T03:00:00Z", 1], ["2026-12-22T06:00:00Z", 1], ["2026-12-22T09:00:00Z", 0.67], ["2026-12-22T12:00:00Z", 0.33], ["2026-12-22T15:00:00Z", 0.33],
     ["2026-12-22T18:00:00Z", 0.67], ["2026-12-22T21:00:00Z", 0.67], ["2026-12-23T00:00:00Z", 0.67], ["2026-12-23T03:00:00Z", 0.67], ["2026-12-23T06:00:00Z", 1.33], ["2026-12-23T09:00:00Z", 1.67],
@@ -277,10 +277,10 @@ test("13e: river-now asks the keyless Water Data API; every gauge builds a USGS-
 test("13b/13e: river-now reads values by parameter code, whatever the order; null for a missing series", () => {
   const f = (a, b) => ({ features: [a, b].filter(Boolean).map(([code, value]) => ({ properties: { parameter_code: code, value, time: "2026-12-24T06:00:00+00:00" } })) });
   const run = (doc) => pickDocument(compilePick(catalog.sources.get("river-now").parts[0].pick), doc);
-  assert.deepEqual({ ...run(f(["00060", "10"], ["00065", "2"])).value }, { t: "2026-12-24T06:00:00Z", flow_cfs: 10, stage_ft: 2 });
-  assert.deepEqual({ ...run(f(["00065", "2"], ["00060", "10"])).value }, { t: "2026-12-24T06:00:00Z", flow_cfs: 10, stage_ft: 2 });
-  assert.deepEqual({ ...run(f(["00065", "2"])).value }, { t: "2026-12-24T06:00:00Z", flow_cfs: null, stage_ft: 2 });
-  assert.deepEqual({ ...run(f(["00060", "ice"], ["00065", "2"])).value }, { t: "2026-12-24T06:00:00Z", flow_cfs: null, stage_ft: 2 });
+  assert.deepEqual({ ...run(f(["00060", "10"], ["00065", "2"])).value }, { t: "2026-12-24T06:00:00Z", flow_cfs: 10, flow_t: "2026-12-24T06:00:00Z", stage_ft: 2, stage_t: "2026-12-24T06:00:00Z" });
+  assert.deepEqual({ ...run(f(["00065", "2"], ["00060", "10"])).value }, { t: "2026-12-24T06:00:00Z", flow_cfs: 10, flow_t: "2026-12-24T06:00:00Z", stage_ft: 2, stage_t: "2026-12-24T06:00:00Z" });
+  assert.deepEqual({ ...run(f(["00065", "2"])).value }, { t: "2026-12-24T06:00:00Z", flow_cfs: null, flow_t: null, stage_ft: 2, stage_t: "2026-12-24T06:00:00Z" });
+  assert.deepEqual({ ...run(f(["00060", "ice"], ["00065", "2"])).value }, { t: "2026-12-24T06:00:00Z", flow_cfs: null, flow_t: "2026-12-24T06:00:00Z", stage_ft: 2, stage_t: "2026-12-24T06:00:00Z" });
 });
 
 test("11: tides-next asks 72 hours from the start of today (UTC) and the limit holds them all", () => {
@@ -558,6 +558,19 @@ test("12: the three outcomes pass the log module untouched, and the filters can 
   assert.deepEqual(lines.map((l) => l.outcome), ["fetched", "failed", "refused", "lock_not_freed"]);
   // the planned metric filter `?"fetched" ?"failed"` counts attempts: neither refused nor lock_not_freed contains either word
   for (const o of ["refused", "lock_not_freed"]) assert.ok(!/fetched|failed/.test(o), o);
+});
+
+test("river-now: each reading carries its own time (a stale series never lends its time to the other)", () => {
+  const run = (doc) => pickDocument(compilePick(catalog.sources.get("river-now").parts[0].pick), doc).value;
+  const feat = (code, time, value = "1") => ({ properties: { parameter_code: code, value, time } });
+  const v = run({ features: [feat("00060", "2019-01-01T00:00:00+00:00", "7"), feat("00065", "2026-12-24T07:00:00+00:00", "2")] });
+  assert.equal(v.t, "2019-01-01T00:00:00Z", "t is only the first feature's time");
+  assert.equal(v.flow_t, "2019-01-01T00:00:00Z");
+  assert.equal(v.stage_t, "2026-12-24T07:00:00Z");
+  const w = run({ features: [feat("00065", "2026-12-24T07:00:00+00:00", "2"), feat("00060", "2019-01-01T00:00:00+00:00", "7")] });
+  assert.equal(w.t, "2026-12-24T07:00:00Z");
+  assert.equal(w.flow_t, "2019-01-01T00:00:00Z");
+  assert.equal(w.stage_t, "2026-12-24T07:00:00Z");
 });
 
 test("13b: river-now t is the first reading time found, flow or stage, whichever series is there", () => {

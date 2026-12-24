@@ -42,6 +42,22 @@
         }
       ]
     },
+    "flow_t": {
+      "from": "features",
+      "type": "time",
+      "transforms": [
+        {
+          "find": {
+            "path": "properties.parameter_code",
+            "equals": "00060"
+          }
+        },
+        {
+          "get": "properties.time"
+        },
+        "to_iso_time"
+      ]
+    },
     "stage_ft": {
       "from": "features",
       "type": "number",
@@ -59,6 +75,22 @@
         {
           "null_if": -999999
         }
+      ]
+    },
+    "stage_t": {
+      "from": "features",
+      "type": "time",
+      "transforms": [
+        {
+          "find": {
+            "path": "properties.parameter_code",
+            "equals": "00065"
+          }
+        },
+        {
+          "get": "properties.time"
+        },
+        "to_iso_time"
       ]
     }
   },
@@ -83,7 +115,7 @@
     "name": "US Government public domain (USGS-authored data)",
     "url": "https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits",
     "credit": "Streamflow: U.S. Geological Survey (provisional data)",
-    "rules": "Show the credit. Say the data is provisional. A field that is null has no reading: show it as missing.",
+    "rules": "Show the credit. Say the data is provisional. Null means no reading: show it as missing. Each reading has its own time (flow_t, stage_t); show each one's age from its own time, never from t, which is only the first feature's.",
     "redistribute": true
   },
   "key": null,
@@ -94,7 +126,7 @@
   "reviewed": {
     "date": "2026-12-23",
     "by": "council review, live-data PR",
-    "terms_read": "2026-12-23"
+    "terms_read": "2026-12-24"
   },
   "fixture": "river-now.upstream.json"
 }
