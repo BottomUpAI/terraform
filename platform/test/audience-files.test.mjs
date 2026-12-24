@@ -1204,7 +1204,7 @@ test("R6: a deny list that would not fit a table item (long web DIDs) is too big
   const r = await refresh(s);
   assert.notEqual(r.outcome, "ok", "a hostile file's deny that can't be stored never reads as a good source");
   assert.equal(await s.db.get(audiencePk(APP), FILE_DENIED_SK), null);
-  assert.ok(["too_big", "malformed"].includes(r.file_outcomes[0]));
+  assert.equal(r.file_outcomes[0], "too_big");
 });
 
 test("R6: the base of the unattended deny growth moves up a week later: a slow drip needs no person, a flood does", async (t) => {
@@ -1217,4 +1217,16 @@ test("R6: the base of the unattended deny growth moves up a week later: a slow d
   assert.equal((await refresh(s)).outcome, "ok", "24 more, a week on: within one room of the new base");
   put(s, file(range(0, 20), { deny: range(200, 280), generated_at: iso(later - 30), expires_at: iso(later + 86400) }));
   assert.equal((await refresh(s)).outcome, "held", "36 more at once is a flood");
+});
+
+test("R6: the deny growth figure a hold shows is the one accept_unblock must carry (room above 25)", async (t) => {
+  silent(t);
+  const stored = range(1000, 1300); // 300 stored, base 300: room is 30
+  const s = setup(file(range(0, 20), { deny: [...stored, ...range(2000, 2040)] })); // +40
+  await s.db.put({ pk: audiencePk(APP), sk: FILE_DENIED_SK, dids: stored, count: 300, base: 300, base_at: NOW, built_at: NOW, rev: 1 });
+  const held = await refresh(s);
+  assert.equal(held.outcome, "held");
+  assert.equal(held.file_denied_would_add, 40);
+  const r = await refresh(s, { accept: true, unblock: true, expectCount: 20, expectDenyAdd: held.file_denied_would_add });
+  assert.notEqual(r.reason, "audience_growth", "the same figure releases it");
 });

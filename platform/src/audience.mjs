@@ -497,7 +497,8 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
       let base = Number.isSafeInteger(prevFD?.base) && prevFD.base >= 0 ? prevFD.base : prevIds.length;
       let baseAt = Number.isSafeInteger(prevFD?.base_at) ? prevFD.base_at : at;
       if (at - baseAt > FILE_DENY_BASE_SECONDS) (base = prevIds.length, baseAt = at);
-      const grew = unblock ? [...fresh].filter((x) => !had.has(x)).length : Math.max(0, kept.size - base);
+      // (The same number whether or not this is an unblock: the union of what is stored and what the file names, less the base: so the hold shows the figure an accept_unblock must carry.)
+      const grew = Math.max(0, new Set([...fresh, ...had]).size - base);
       const room = Math.max(FILE_DENY_GROWTH, Math.ceil(base * 0.1));
       const over = grew > room;
       // (The accept mirrors expect_count: a whole number, 0 to MAX_FILE_DENIED, within 25 of what the file adds.)

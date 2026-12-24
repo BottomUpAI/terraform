@@ -20317,7 +20317,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, expect
       let base = Number.isSafeInteger(prevFD?.base) && prevFD.base >= 0 ? prevFD.base : prevIds.length;
       let baseAt = Number.isSafeInteger(prevFD?.base_at) ? prevFD.base_at : at;
       if (at - baseAt > FILE_DENY_BASE_SECONDS) base = prevIds.length, baseAt = at;
-      const grew = unblock ? [...fresh].filter((x) => !had.has(x)).length : Math.max(0, kept2.size - base);
+      const grew = Math.max(0, (/* @__PURE__ */ new Set([...fresh, ...had])).size - base);
       const room = Math.max(FILE_DENY_GROWTH, Math.ceil(base * 0.1));
       const over = grew > room;
       const released = over && (accept || unblock) && Number.isSafeInteger(expectDenyAdd) && expectDenyAdd >= 0 && expectDenyAdd <= MAX_FILE_DENIED && Math.abs(grew - expectDenyAdd) <= FILE_DENY_GROWTH;
