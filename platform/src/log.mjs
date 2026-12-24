@@ -43,6 +43,33 @@ export const REASONS = new Set([
   "internal",
 ]);
 
+// --- live data service (data/src/*) additions: fields and fixed reasons ---
+FIELDS.push("source", "age_s", "fetch_ms"); // the source id, a row's age in seconds, an upstream fetch's duration
+for (const code of [
+  "not_listed", // the source is not in the catalog (or the event is not a fetch request)
+  "bad_params", // the parameters failed the source's rules
+  "no_variant_room", // the source already has its maximum of live parameter combinations
+  "too_soon", // inside the source's minimum interval or a failure's back-off
+  "no_budget", // no upstream fetch token this minute (platform, member reserve or per-source cap)
+  "address_refused", // the upstream resolved only to addresses outside the allowed set
+  "dns_failed", // the upstream host did not resolve
+  "connect_failed", // the connection or TLS failed
+  "timeout", // the fetch passed its deadline
+  "status", // the upstream answered a status other than 200
+  "redirect", // the upstream answered a redirect (never followed)
+  "type_refused", // the media type is not in the source's allow list
+  "too_large", // the answer, or the trimmed row, passed its size cap
+  "bad_json", // the answer was not JSON within the depth and node limits
+  "no_match", // the answer matched none of the declared roots
+  "lock_held", // another refresh of the same row is running
+  "data_closed", // the gate: data is switched off (platform or app)
+  "data_not_enabled", // the gate: the app may not use this source
+  "data_bad_params", // the gate: the request's parameters were refused
+  "data_limited", // the gate: a limiter or concurrency cap said busy
+  "data_unavailable", // the gate: the cache or config could not be read
+]) REASONS.add(code);
+// --- end live data additions ---
+
 export function log(fields) {
   const out = {};
   for (const k of FIELDS) {
