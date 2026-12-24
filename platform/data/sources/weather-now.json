@@ -1,0 +1,85 @@
+{
+  "id": "weather-now",
+  "summary": "NWS latest observation at one airport station",
+  "method": "GET",
+  "upstream": [
+    {
+      "hosts": [
+        "api.weather.gov"
+      ],
+      "url": "https://api.weather.gov/stations/{station}/observations/latest",
+      "accept": [
+        "application/geo+json"
+      ]
+    }
+  ],
+  "pick": {
+    "t": {
+      "from": "properties.timestamp",
+      "type": "time",
+      "transforms": [
+        "to_iso_time"
+      ]
+    },
+    "text": {
+      "from": "properties.textDescription",
+      "type": "string",
+      "max_len": 60
+    },
+    "temp_c": {
+      "from": "properties.temperature.value",
+      "type": "number"
+    },
+    "wind_kmh": {
+      "from": "properties.windSpeed.value",
+      "type": "number"
+    },
+    "pressure_hpa": {
+      "from": "properties.barometricPressure.value",
+      "type": "number",
+      "transforms": [
+        {
+          "scale": 0.01
+        },
+        {
+          "round": 1
+        }
+      ]
+    }
+  },
+  "params": {
+    "station": {
+      "list": "airports",
+      "default": "KSFO"
+    }
+  },
+  "limits": {
+    "max_bytes": 32768,
+    "timeout_s": 3,
+    "min_interval_s": 60,
+    "max_variants": 64
+  },
+  "cache": {
+    "ttl_s": 300,
+    "max_stale_s": 10800,
+    "on_error": "serve_stale"
+  },
+  "licence": {
+    "name": "US Government public domain (NOAA National Weather Service)",
+    "url": "https://www.weather.gov/disclaimer",
+    "credit": "Weather: NOAA National Weather Service",
+    "rules": "Show the credit. Do not imply NWS endorsement or present edited data as official. A User-Agent is required.",
+    "redistribute": true
+  },
+  "key": null,
+  "client": {
+    "user_agent": "akmon-platform/1",
+    "rate_note": "reasonable rate limits, not published; one fetch per station per 5 minutes at most"
+  },
+  "reviewed": {
+    "date": "2026-12-23",
+    "by": "council review, live-data PR",
+    "terms_read": "2026-12-23"
+  },
+  "fixture": "weather-now.upstream.json"
+}

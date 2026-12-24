@@ -1,0 +1,107 @@
+{
+  "id": "river-now",
+  "summary": "USGS river gauge: flow and gage height",
+  "method": "GET",
+  "upstream": [
+    {
+      "hosts": [
+        "waterservices.usgs.gov"
+      ],
+      "url": "https://waterservices.usgs.gov/nwis/iv/?format=json&sites={site}&parameterCd=00060,00065&siteStatus=all",
+      "accept": [
+        "application/json"
+      ]
+    }
+  ],
+  "pick": {
+    "t": {
+      "from": "value.timeSeries",
+      "type": "time",
+      "transforms": [
+        {
+          "find": {
+            "path": "variable.variableCode[0].value",
+            "equals": "00060"
+          }
+        },
+        {
+          "get": "values[0].value[-1].dateTime"
+        },
+        "to_iso_time"
+      ]
+    },
+    "flow_cfs": {
+      "from": "value.timeSeries",
+      "type": "number",
+      "transforms": [
+        {
+          "find": {
+            "path": "variable.variableCode[0].value",
+            "equals": "00060"
+          }
+        },
+        {
+          "get": "values[0].value[-1].value"
+        },
+        "to_number",
+        {
+          "null_if": -999999
+        }
+      ]
+    },
+    "stage_ft": {
+      "from": "value.timeSeries",
+      "type": "number",
+      "transforms": [
+        {
+          "find": {
+            "path": "variable.variableCode[0].value",
+            "equals": "00065"
+          }
+        },
+        {
+          "get": "values[0].value[-1].value"
+        },
+        "to_number",
+        {
+          "null_if": -999999
+        }
+      ]
+    }
+  },
+  "params": {
+    "site": {
+      "list": "gauges",
+      "default": "11162500"
+    }
+  },
+  "limits": {
+    "max_bytes": 65536,
+    "timeout_s": 3,
+    "min_interval_s": 300,
+    "max_variants": 64
+  },
+  "cache": {
+    "ttl_s": 900,
+    "max_stale_s": 21600,
+    "on_error": "serve_stale"
+  },
+  "licence": {
+    "name": "US Government public domain (USGS-authored data)",
+    "url": "https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits",
+    "credit": "Streamflow: U.S. Geological Survey (provisional data)",
+    "rules": "Show the credit. Say the data is provisional. A field that is null has no reading: show it as missing.",
+    "redistribute": true
+  },
+  "key": null,
+  "client": {
+    "user_agent": "akmon-platform/1",
+    "rate_note": "none published; gauges update every 15 minutes to hourly; one fetch per gauge per 15 minutes"
+  },
+  "reviewed": {
+    "date": "2026-12-23",
+    "by": "council review, live-data PR",
+    "terms_read": "2026-12-23"
+  },
+  "fixture": "river-now.upstream.json"
+}

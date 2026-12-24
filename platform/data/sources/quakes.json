@@ -1,0 +1,102 @@
+{
+  "id": "quakes",
+  "summary": "USGS earthquakes, newest first",
+  "method": "GET",
+  "upstream": [
+    {
+      "hosts": [
+        "earthquake.usgs.gov"
+      ],
+      "url": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/{min}_{window}.geojson",
+      "accept": [
+        "application/json"
+      ]
+    }
+  ],
+  "pick": {
+    "events": {
+      "from": "features[*]",
+      "limit": 100,
+      "fields": {
+        "id": {
+          "from": "id",
+          "type": "string",
+          "max_len": 24
+        },
+        "mag": {
+          "from": "properties.mag",
+          "type": "number"
+        },
+        "place": {
+          "from": "properties.place",
+          "type": "string",
+          "max_len": 120
+        },
+        "t_ms": {
+          "from": "properties.time",
+          "type": "integer"
+        },
+        "lon": {
+          "from": "geometry.coordinates[0]",
+          "type": "number"
+        },
+        "lat": {
+          "from": "geometry.coordinates[1]",
+          "type": "number"
+        },
+        "depth_km": {
+          "from": "geometry.coordinates[2]",
+          "type": "number"
+        }
+      }
+    }
+  },
+  "params": {
+    "window": {
+      "enum": [
+        "hour",
+        "day",
+        "week"
+      ],
+      "default": "day"
+    },
+    "min": {
+      "enum": [
+        "2.5",
+        "4.5",
+        "significant"
+      ],
+      "default": "2.5"
+    }
+  },
+  "limits": {
+    "max_bytes": 1048576,
+    "timeout_s": 3,
+    "min_interval_s": 60,
+    "max_variants": 9
+  },
+  "cache": {
+    "ttl_s": 120,
+    "max_stale_s": 10800,
+    "on_error": "serve_stale"
+  },
+  "licence": {
+    "name": "US Government public domain (USGS-authored data); ANSS ComCat reuse assumed, not confirmed",
+    "url": "https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits",
+    "credit": "Earthquakes: U.S. Geological Survey / ANSS ComCat",
+    "notice": "Automatic locations can change.",
+    "rules": "Show the credit. No USGS logo.",
+    "redistribute": true
+  },
+  "key": null,
+  "client": {
+    "user_agent": "akmon-platform/1",
+    "rate_note": "none published; the feed says updated every minute; one fetch per minute at most"
+  },
+  "reviewed": {
+    "date": "2026-12-23",
+    "by": "council review, live-data PR",
+    "terms_read": "2026-12-23"
+  },
+  "fixture": "quakes.upstream.json"
+}

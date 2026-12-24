@@ -1,0 +1,78 @@
+{
+  "id": "space-wind",
+  "summary": "Solar wind speed and magnetic field, latest minute",
+  "method": "GET",
+  "upstream": [
+    {
+      "hosts": [
+        "services.swpc.noaa.gov"
+      ],
+      "url": "https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json",
+      "accept": [
+        "application/json"
+      ],
+      "pick": {
+        "t": {
+          "from": "[0].time_tag",
+          "type": "time",
+          "transforms": [
+            "to_iso_time"
+          ]
+        },
+        "speed_kms": {
+          "from": "[0].proton_speed",
+          "type": "number"
+        }
+      }
+    },
+    {
+      "hosts": [
+        "services.swpc.noaa.gov"
+      ],
+      "url": "https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json",
+      "accept": [
+        "application/json"
+      ],
+      "pick": {
+        "bt_nt": {
+          "from": "[0].bt",
+          "type": "number"
+        },
+        "bz_nt": {
+          "from": "[0].bz_gsm",
+          "type": "number"
+        }
+      }
+    }
+  ],
+  "params": {},
+  "limits": {
+    "max_bytes": 4096,
+    "timeout_s": 3,
+    "min_interval_s": 30,
+    "max_variants": 1
+  },
+  "cache": {
+    "ttl_s": 120,
+    "max_stale_s": 7200,
+    "on_error": "serve_stale"
+  },
+  "licence": {
+    "name": "US Government public domain (NOAA SWPC, under the NWS disclaimer)",
+    "url": "https://www.weather.gov/disclaimer",
+    "credit": "Space weather: NOAA Space Weather Prediction Center",
+    "rules": "Show the credit. Do not claim the data as your own, imply NOAA endorsement, or present edited data as official.",
+    "redistribute": true
+  },
+  "key": null,
+  "client": {
+    "user_agent": "akmon-platform/1",
+    "rate_note": "two tiny summary files cached 60 s upstream; one fetch per 2 minutes"
+  },
+  "reviewed": {
+    "date": "2026-12-23",
+    "by": "council review, live-data PR",
+    "terms_read": "2026-12-23"
+  },
+  "fixture": "space-wind.upstream.json"
+}
