@@ -20041,6 +20041,7 @@ var MAX_SOURCES = 12;
 var FILE_MAX_AGE_SECONDS = 4 * 86400;
 var FILE_SKEW_SECONDS = 3600;
 var FILE_DENY_GROWTH = 25;
+var FILE_DENY_BASE_SECONDS = 7 * 86400;
 var MAX_FILE_DENIED = 5e3;
 var FILE_TIMEOUT_MS = 2e4;
 var MAX_DENY = 50;
@@ -20165,7 +20166,7 @@ function judgeFile(bytes, app, now2, lastGen) {
   const p = parseAudienceFile(bytes, app, now2, { allowExpired: true });
   if (!p) return { outcome: "malformed" };
   if (p.generatedAt > now2 + FILE_SKEW_SECONDS) return { outcome: "malformed" };
-  if (p.deny.size > MAX_FILE_DENIED) return { outcome: "too_big" };
+  if (p.deny.size > MAX_FILE_DENIED || itemBytes([...p.deny]) > MAX_ITEM_BYTES) return { outcome: "too_big" };
   const base = { deny: p.deny, gen: p.generatedAt };
   if (p.expired || now2 - p.generatedAt > FILE_MAX_AGE_SECONDS) return { outcome: "stale", ...base };
   if (Number.isSafeInteger(lastGen) && p.generatedAt < lastGen) return { outcome: "rollback", ...base };
@@ -20313,18 +20314,21 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, expect
         for (const d of prevIds) if (!kept2.has(d)) kept2.add(d), freed++;
       }
       const had = new Set(prevIds);
-      const grew = [...fresh].filter((x) => !had.has(x)).length;
-      const room = Math.max(FILE_DENY_GROWTH, Math.ceil(prevIds.length * 0.1));
+      let base = Number.isSafeInteger(prevFD?.base) && prevFD.base >= 0 ? prevFD.base : prevIds.length;
+      let baseAt = Number.isSafeInteger(prevFD?.base_at) ? prevFD.base_at : at;
+      if (at - baseAt > FILE_DENY_BASE_SECONDS) base = prevIds.length, baseAt = at;
+      const grew = unblock ? [...fresh].filter((x) => !had.has(x)).length : Math.max(0, kept2.size - base);
+      const room = Math.max(FILE_DENY_GROWTH, Math.ceil(base * 0.1));
       const over = grew > room;
       const released = over && (accept || unblock) && Number.isSafeInteger(expectDenyAdd) && expectDenyAdd >= 0 && expectDenyAdd <= MAX_FILE_DENIED && Math.abs(grew - expectDenyAdd) <= FILE_DENY_GROWTH;
       if (over) Object.assign(extra, { file_denied_would_add: grew, ...prevFD ? { file_denied: prevIds.length } : {} });
       if (over && !released) {
         denyHold = { file_denied_would_add: grew, ...prevFD ? { file_denied: prevIds.length } : {} };
         fileDeniedCount = prevFD ? prevIds.length : void 0;
-      } else if (kept2.size > MAX_FILE_DENIED) {
+      } else if (kept2.size > MAX_FILE_DENIED || itemBytes([...kept2]) > MAX_ITEM_BYTES) {
         if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept2.size }];
       } else {
-        const item = { pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept2), count: kept2.size, built_at: at, rev: (prevFD?.rev ?? 0) + 1 };
+        const item = { pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept2), count: kept2.size, base: released || unblock ? kept2.size : Math.min(base, kept2.size), base_at: released || unblock ? at : baseAt, built_at: at, rev: (prevFD?.rev ?? 0) + 1 };
         if (released) denyPending = item;
         else if (!await db.put(item, { ifRev: prevFD?.rev ?? null })) return superseded();
         fileDeniedCount = kept2.size;

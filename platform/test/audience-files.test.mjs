@@ -1171,3 +1171,50 @@ test("R5-5: the status write is conditional and the streak failure is skipped wh
   assert.equal(second.outcome, "superseded", "skipped: the status moved between the two reads");
   assert.equal(JSON.stringify(await status(s)), before);
 });
+
+test("R6: a file's deny can't grow 25 an hour for ever: the room is counted from the last release, not the last hour", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 20), { deny: range(200, 220), generated_at: iso(NOW - 3000) }));
+  assert.equal((await refresh(s)).outcome, "ok"); // 20 denied: within the 25 of a first write
+  let r;
+  let n = 220;
+  let held = false;
+  for (let hour = 0; hour < 8 && !held; hour++) {
+    put(s, file(range(0, 20), { deny: range(200, n + 25), generated_at: iso(NOW - 2900 + hour) }));
+    n += 25;
+    r = await refresh(s);
+    held = r.outcome === "held";
+  }
+  assert.ok(held, "growth since the base is held, however it is spread over refreshes");
+  assert.equal(r.reason, "audience_growth");
+  const stored = await s.db.get(audiencePk(APP), FILE_DENIED_SK);
+  assert.ok(stored.count <= 20 + 25 + 25, `stored ${stored.count}: at most the base plus one room`);
+  assert.equal(stored.base, 0, "from the first write");
+  // A person's accept moves the base; the next small growth is then fine again.
+  const would = r.file_denied_would_add;
+  assert.equal((await refresh(s, { accept: true, expectCount: 20, expectDenyAdd: would })).outcome, "ok");
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).base, (await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count);
+});
+
+test("R6: a deny list that would not fit a table item (long web DIDs) is too big, not a store failure every hour", async (t) => {
+  silent(t);
+  const long = (i) => `did:web:${"a".repeat(240)}.${String(i).padStart(3, "0")}.example`; // under the 253 name limit per label rules
+  const deny = Array.from({ length: 1200 }, (_, i) => long(i)).sort();
+  const s = setup(file(range(0, 20), { deny }));
+  const r = await refresh(s);
+  assert.notEqual(r.outcome, "ok", "a hostile file's deny that can't be stored never reads as a good source");
+  assert.equal(await s.db.get(audiencePk(APP), FILE_DENIED_SK), null);
+  assert.ok(["too_big", "malformed"].includes(r.file_outcomes[0]));
+});
+
+test("R6: the base of the unattended deny growth moves up a week later: a slow drip needs no person, a flood does", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 20), { deny: range(200, 220), generated_at: iso(NOW - 3000) }));
+  assert.equal((await refresh(s)).outcome, "ok");
+  s.clock.now = () => NOW + 8 * 86400; // a week and a day on; the file must be fresh then
+  const later = NOW + 8 * 86400;
+  put(s, file(range(0, 20), { deny: range(200, 244), generated_at: iso(later - 60), expires_at: iso(later + 86400) }));
+  assert.equal((await refresh(s)).outcome, "ok", "24 more, a week on: within one room of the new base");
+  put(s, file(range(0, 20), { deny: range(200, 280), generated_at: iso(later - 30), expires_at: iso(later + 86400) }));
+  assert.equal((await refresh(s)).outcome, "held", "36 more at once is a flood");
+});

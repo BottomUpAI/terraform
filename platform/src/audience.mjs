@@ -75,6 +75,7 @@ export const MAX_SOURCES = 12;
 export const FILE_MAX_AGE_SECONDS = 4 * 86400; // a daily job missing two runs is stale
 export const FILE_SKEW_SECONDS = 3600; // a file dated further ahead than this is not believed
 export const FILE_DENY_GROWTH = 25; // a file may add this many denied people (or 10%) in one refresh unattended
+export const FILE_DENY_BASE_SECONDS = 7 * 86400; // unattended deny growth is counted over this long, then the count starts again
 export const MAX_FILE_DENIED = 5000; // the stored denied set from files, which must fit a table item
 const FILE_TIMEOUT_MS = 20_000;
 export const MAX_DENY = 50;
@@ -244,7 +245,7 @@ export function judgeFile(bytes, app, now, lastGen) {
   const p = parseAudienceFile(bytes, app, now, { allowExpired: true });
   if (!p) return { outcome: "malformed" };
   if (p.generatedAt > now + FILE_SKEW_SECONDS) return { outcome: "malformed" };
-  if (p.deny.size > MAX_FILE_DENIED) return { outcome: "too_big" };
+  if (p.deny.size > MAX_FILE_DENIED || itemBytes([...p.deny]) > MAX_ITEM_BYTES) return { outcome: "too_big" };
   const base = { deny: p.deny, gen: p.generatedAt };
   if (p.expired || now - p.generatedAt > FILE_MAX_AGE_SECONDS) return { outcome: "stale", ...base };
   if (Number.isSafeInteger(lastGen) && p.generatedAt < lastGen) return { outcome: "rollback", ...base };
@@ -487,9 +488,17 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
       // goes for a stale file's deny too. An accept releases it only if it carries `expect_deny_add`, the number of
       // newly denied people the held status showed (`file_denied_would_add`), and this refresh adds no more than
       // that plus the usual 25; the deny is stored only after the accept has passed every other check.
+      // The room is counted from `base`, the size of the denied set when a person last released or unblocked it (or
+      // when it was first written), and growth is the whole growth since: 25 new names an hour for a day is not "room".
+      // An item stored before there was a base counts from what it holds.
       const had = new Set(prevIds);
-      const grew = [...fresh].filter((x) => !had.has(x)).length;
-      const room = Math.max(FILE_DENY_GROWTH, Math.ceil(prevIds.length * 0.1));
+      // The base moves up on its own once a week (to what was stored a week on), so a slow honest drip of denials
+      // never needs a person but a flood is held: at most one room of unattended growth a week.
+      let base = Number.isSafeInteger(prevFD?.base) && prevFD.base >= 0 ? prevFD.base : prevIds.length;
+      let baseAt = Number.isSafeInteger(prevFD?.base_at) ? prevFD.base_at : at;
+      if (at - baseAt > FILE_DENY_BASE_SECONDS) (base = prevIds.length, baseAt = at);
+      const grew = unblock ? [...fresh].filter((x) => !had.has(x)).length : Math.max(0, kept.size - base);
+      const room = Math.max(FILE_DENY_GROWTH, Math.ceil(base * 0.1));
       const over = grew > room;
       // (The accept mirrors expect_count: a whole number, 0 to MAX_FILE_DENIED, within 25 of what the file adds.)
       const released = over && (accept || unblock) && Number.isSafeInteger(expectDenyAdd) && expectDenyAdd >= 0 && expectDenyAdd <= MAX_FILE_DENIED && Math.abs(grew - expectDenyAdd) <= FILE_DENY_GROWTH;
@@ -497,10 +506,10 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
       if (over && !released) {
         denyHold = { file_denied_would_add: grew, ...(prevFD ? { file_denied: prevIds.length } : {}) };
         fileDeniedCount = prevFD ? prevIds.length : undefined;
-      } else if (kept.size > MAX_FILE_DENIED) {
+      } else if (kept.size > MAX_FILE_DENIED || itemBytes([...kept]) > MAX_ITEM_BYTES) {
         if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept.size }];
       } else {
-        const item = { pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept), count: kept.size, built_at: at, rev: (prevFD?.rev ?? 0) + 1 };
+        const item = { pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept), count: kept.size, base: released || unblock ? kept.size : Math.min(base, kept.size), base_at: released || unblock ? at : baseAt, built_at: at, rev: (prevFD?.rev ?? 0) + 1 };
         if (released) denyPending = item;
         else if (!(await db.put(item, { ifRev: prevFD?.rev ?? null }))) return superseded();
         fileDeniedCount = kept.size;
