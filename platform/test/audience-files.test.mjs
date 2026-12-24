@@ -985,15 +985,18 @@ test("X4b: two refreshes in a row that lose a race are a failure, counted in fai
   assert.ok((await status(s)).fail_streak >= 1);
 });
 
-test("X5: a fileset write that throws is reported (fileset_write_failed), the list is stored, removals are off until an accepted refresh heals it", async (t) => {
+test("X5: a fileset write that throws is a failed refresh (counted, alarm-visible) though the list is stored; removals are off until the next one heals it", async (t) => {
   const s = await seeded(t);
   put(s, file(range(0, 22), { generated_at: iso(NOW - 60) }));
   const db = { ...s.db, put: async (i, o) => { if (i.sk === FILE_SET_SK) throw new Error("ddb down"); return s.db.put(i, o); } };
   const r = await refreshApp({ ...s.deps, db }, APP, spec(), { sleep: noSleep });
-  assert.equal(r.outcome, "ok");
+  assert.equal(r.outcome, "failed");
+  assert.equal(r.reason, "store_failed");
   assert.equal(r.fileset_write_failed, true);
-  assert.equal((await status(s)).fileset_write_failed, true);
-  assert.equal((await members(s)).length, 22);
+  const st = await status(s);
+  assert.equal(st.fileset_write_failed, true);
+  assert.ok(st.fail_streak >= 1);
+  assert.equal((await members(s)).length, 22, "the list itself was stored");
   put(s, file([...range(1, 22), ...range(700, 730)].sort(), { generated_at: iso(NOW - 30) }));
   assert.equal((await refresh(s)).removed_now, 0, "tie broken: no removals");
   put(s, file(range(1, 22), { generated_at: iso(NOW - 20) }));
@@ -1074,4 +1077,97 @@ test("X10: a total-growth hold that no single source tripped removes no one when
   assert.deepEqual(r.per_added.every((n) => n <= 25), true);
   assert.equal(r.removed_now, 0);
   assert.ok((await members(s)).includes(d(0)));
+});
+
+// --- Review round 5 ---------------------------------------------------------------------------------------
+
+test("R5-1: a fileset whose revision isn't a whole number is a bad_rev failure at the start", async (t) => {
+  const s = await seeded(t);
+  const f = await s.db.get(P, FILE_SET_SK);
+  await s.db.put({ ...f, rev: null });
+  const r = await refresh(s);
+  assert.equal(r.outcome, "failed");
+  assert.equal(r.reason, "bad_rev");
+  await s.db.put({ ...f, rev: "3" });
+  assert.equal((await refresh(s)).reason, "bad_rev");
+  const st = await status(s);
+  await s.db.put({ ...st, rev: "x" });
+  assert.equal((await refresh(s)).reason, "bad_rev");
+});
+
+test("R5-2: a released deny growth is stored even when the refresh then fails on a stale file or an unreadable block list; not on a refused accept", async (t) => {
+  silent(t);
+  // Stale file with a big deny: the accept that carries both numbers stores the deny, the list stays.
+  const s = await seeded(t);
+  put(s, file(range(0, 20), { generated_at: iso(NOW - 30 * 86400), expires_at: iso(NOW - 86400), deny: range(500, 600) }));
+  const held = await refresh(s);
+  assert.equal(held.file_denied_would_add, 100);
+  assert.equal((await s.db.get(P, FILE_DENIED_SK)).count, 0);
+  const r = await refresh(s, { accept: true, expectCount: 20, expectDenyAdd: 100 });
+  assert.equal(r.outcome, "failed");
+  assert.equal((await s.db.get(P, FILE_DENIED_SK)).count, 100, "more people denied is the safe side");
+  assert.equal((await members(s)).length, 20);
+  // A block list that can't be read.
+  const OWNER = d(9000);
+  const sp = parseAudience({ audience_files: [KEY], block_lists: [`at://${OWNER}/app.bsky.graph.list/b1`], owner_did: OWNER }, APP);
+  const s2 = setup(file(range(0, 20)));
+  s2.deps.bsky = { get: async () => ({ items: [] }) };
+  await refreshApp(s2.deps, APP, sp, { sleep: noSleep });
+  s2.deps.bsky = { get: async () => { throw new Error("down"); } };
+  put(s2, file(range(0, 20), { deny: range(500, 600), generated_at: iso(NOW - 60) }));
+  const b = await refreshApp(s2.deps, APP, sp, { sleep: noSleep, accept: true, expectCount: 20, expectDenyAdd: 100 });
+  assert.equal(b.outcome, "failed");
+  assert.equal((await s2.db.get(P, FILE_DENIED_SK)).count, 100);
+  // A refused accept (wrong member count) stores nothing, and the status still names the deny it held.
+  const s3 = await seeded(t);
+  put(s3, file(range(0, 20), { deny: range(500, 600), generated_at: iso(NOW - 60) }));
+  const refused = await refresh(s3, { accept: true, expectCount: 999, expectDenyAdd: 100 });
+  assert.equal(refused.outcome, "held");
+  assert.equal(refused.file_denied_would_add, 100, "R5-4: the released-but-refused status still names it");
+  assert.equal((await s3.db.get(P, FILE_DENIED_SK)).count, 0);
+});
+
+test("R5-3: expect_deny_add must be a whole number in 0..5000 within 25 of what the file adds, as expect_count must be", async (t) => {
+  silent(t);
+  const s = await seeded(t);
+  put(s, file(range(0, 20), { deny: range(500, 600), generated_at: iso(NOW - 60) }));
+  for (const v of [-1, 1.5, "100", null, 5001, 20, 126, 1e9]) {
+    const r = await refresh(s, { accept: true, expectCount: 20, expectDenyAdd: v });
+    assert.equal(r.outcome, "held", String(v));
+    assert.equal((await s.db.get(P, FILE_DENIED_SK)).count, 0, String(v));
+  }
+  assert.equal((await refresh(s, { accept: true, expectCount: 20, expectDenyAdd: 124 })).outcome, "ok", "within 25");
+  assert.equal((await s.db.get(P, FILE_DENIED_SK)).count, 100);
+});
+
+test("R5-5: the status write is conditional and the streak failure is skipped when the list or the status moved", async (t) => {
+  silent(t);
+  const s = await seeded(t);
+  // (a) a failed refresh whose status write races another status write is superseded.
+  put(s, file(range(0, 20), { generated_at: iso(NOW - 30 * 86400), expires_at: undefined }));
+  const st = gateOn(s, (op, sk) => op === "put" && sk === STATUS_SK);
+  const B = refreshApp({ ...s.deps, db: st.db }, APP, spec(), { sleep: noSleep });
+  await tick();
+  s.clock.advance(60);
+  await refresh(s);
+  const winner = await status(s);
+  st.release();
+  assert.equal((await B).outcome, "superseded");
+  assert.deepEqual(await status(s), winner);
+  // (b) the second supersede in a row doesn't turn into a failure when the status moved meanwhile.
+  put(s, file(range(0, 21), { generated_at: iso(NOW - 60) }));
+  let perturb = false;
+  let bump = 0;
+  const db = {
+    ...s.db,
+    get: async (pk, sk) => (sk === STATUS_SK && perturb ? { ...(await s.db.get(pk, sk)), at: 5000 + bump++ } : s.db.get(pk, sk)),
+    put: async (i, o) => (i.sk === MEMBERS_SK && o?.ifRev !== undefined ? ((perturb = true), false) : s.db.put(i, o)),
+  };
+  const run = () => refreshApp({ ...s.deps, db }, APP, spec(), { sleep: noSleep });
+  assert.equal((await run()).outcome, "superseded");
+  perturb = false;
+  const before = JSON.stringify(await status(s));
+  const second = await run();
+  assert.equal(second.outcome, "superseded", "skipped: the status moved between the two reads");
+  assert.equal(JSON.stringify(await status(s)), before);
 });

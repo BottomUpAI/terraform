@@ -18,6 +18,7 @@ import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, ListObjectsV2
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { createPlatform } from "./app.mjs";
+import { MAX_FILE_DENIED } from "./audience.mjs";
 import { atprotoHandles, atprotoOAuth } from "./auth.mjs";
 import { publicAppView } from "./bsky.mjs";
 import { publicRepos } from "./closeness.mjs";
@@ -142,7 +143,7 @@ export function createHandler(makePlatform) {
         ...(typeof app === "string" ? { app } : {}),
         accept: accept === true,
         ...(Number.isSafeInteger(expectCount) ? { expectCount } : {}),
-        ...(Number.isSafeInteger(expectDenyAdd) ? { expectDenyAdd } : {}),
+        ...(Number.isSafeInteger(expectDenyAdd) && expectDenyAdd >= 0 && expectDenyAdd <= MAX_FILE_DENIED ? { expectDenyAdd } : {}),
         unblock: unblock === true,
       });
     }

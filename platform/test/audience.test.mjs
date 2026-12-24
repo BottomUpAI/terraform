@@ -472,6 +472,12 @@ test("the scheduled event refreshes; a function URL event can't", async () => {
   assert.deepEqual(seen.pop(), ["audiences", { app: "booth-six", accept: true, expectCount: 700, unblock: true }]);
   await handler({ audience_refresh: { app: "booth-six", accept: true, expect_count: "700" } });
   assert.deepEqual(seen.pop(), ["audiences", { app: "booth-six", accept: true, unblock: false }]);
+  await handler({ audience_refresh: { app: "booth-six", accept: true, expect_count: 7, expect_deny_add: 30 } });
+  assert.deepEqual(seen.pop(), ["audiences", { app: "booth-six", accept: true, expectCount: 7, expectDenyAdd: 30, unblock: false }]);
+  for (const bad of [-1, 5001, 1.5, "30", null]) {
+    await handler({ audience_refresh: { app: "booth-six", accept: true, expect_deny_add: bad } });
+    assert.deepEqual(seen.pop(), ["audiences", { app: "booth-six", accept: true, unblock: false }], String(bad));
+  }
   await handler({ audience_refresh: { app: 5, accept: "yes" } });
   assert.deepEqual(seen.pop(), ["audiences", { accept: false, unblock: false }]);
   // Nothing for a malformed event.

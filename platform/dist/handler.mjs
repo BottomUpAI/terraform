@@ -20198,6 +20198,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, expect
   const prevMembers = await db.get(audiencePk(app), MEMBERS_SK);
   const prevDenied = spec.block_lists.length > 0 ? await db.get(audiencePk(app), DENIED_SK) : void 0;
   const prevFD = files.length > 0 ? await db.get(audiencePk(app), FILE_DENIED_SK) : void 0;
+  const prevSetItem = files.length > 0 ? await db.get(audiencePk(app), FILE_SET_SK) : void 0;
   let knownRev = prevMembers?.rev ?? null;
   let noRecheck = false;
   let extra = {};
@@ -20215,31 +20216,40 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, expect
     const status = { pk: audiencePk(app), sk: STATUS_SK, at, outcome, fail_streak: streak, ...counts2, ...reason ? { reason } : {} };
     if (outcome === "ok") status.last_ok = at;
     else if (Number.isSafeInteger(prevStatus?.last_ok)) status.last_ok = prevStatus.last_ok;
-    await db.put(status);
+    status.rev = (prevStatus?.rev ?? 0) + 1;
+    if (!await db.put(status, { ifRev: prevStatus?.rev ?? null })) {
+      log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: "audience_superseded" });
+      return { ...result, outcome: "superseded" };
+    }
     log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts2.count, added: counts2.added, removed: counts2.removed, files: extra.file_outcomes?.join(",") });
     return { ...result, outcome, ...reason ? { reason } : {}, ...counts2 };
   };
   const superseded = async () => {
     const cur = await db.get(audiencePk(app), STATUS_SK);
+    const seenRev = (await db.get(audiencePk(app), MEMBERS_SK))?.rev ?? null;
     const was = await db.get(audiencePk(app), SUPERSEDED_SK);
     const n = was && was.status_at === (cur?.at ?? 0) && Number.isSafeInteger(was.n) ? was.n + 1 : 1;
     await db.put({ pk: audiencePk(app), sk: SUPERSEDED_SK, n, status_at: cur?.at ?? 0, at });
     if (n >= 2) {
-      noRecheck = true;
-      return finish2("failed", "audience_failed", { superseded_streak: n });
+      const stillStatus = (await db.get(audiencePk(app), STATUS_SK))?.at ?? 0;
+      const stillRev = (await db.get(audiencePk(app), MEMBERS_SK))?.rev ?? null;
+      if (stillStatus === (cur?.at ?? 0) && stillRev === seenRev) {
+        noRecheck = true;
+        return finish2("failed", "audience_failed", { superseded_streak: n });
+      }
     }
     log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: "audience_superseded" });
     return { ...result, outcome: "superseded" };
   };
   const badRev = (item) => item && typeof item === "object" && Object.hasOwn(item, "rev") && !(Number.isSafeInteger(item.rev) && item.rev >= 0);
-  if ([prevMembers, prevDenied, prevFD].some(badRev)) {
+  if ([prevMembers, prevDenied, prevFD, prevSetItem, prevStatus].some(badRev)) {
     noRecheck = true;
     return finish2("failed", "bad_rev");
   }
   const removeDropped = async (otherNow = /* @__PURE__ */ new Set()) => {
     if (files.length === 0 || !prevMembers || !files.every((f) => fileRes.get(f.key).outcome === "ok")) return 0;
     const prevSet2 = new Set(Array.isArray(prevMembers.dids) ? prevMembers.dids : []);
-    const setItem = await db.get(audiencePk(app), FILE_SET_SK);
+    const setItem = prevSetItem;
     const fg = (x) => JSON.stringify(Object.entries(x ?? {}).sort());
     if (!setItem || setItem.sig !== sourcesSig(spec) || setItem.rev !== prevMembers.fset_rev || fg(setItem.file_gen) !== fg(prevMembers.file_gen) || !Array.isArray(setItem.dids)) return 0;
     const was = new Set(setItem.dids);
@@ -20306,11 +20316,11 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, expect
       const grew = [...fresh].filter((x) => !had.has(x)).length;
       const room = Math.max(FILE_DENY_GROWTH, Math.ceil(prevIds.length * 0.1));
       const over = grew > room;
-      const released = over && (accept || unblock) && Number.isSafeInteger(expectDenyAdd) && grew <= expectDenyAdd + FILE_DENY_GROWTH;
+      const released = over && (accept || unblock) && Number.isSafeInteger(expectDenyAdd) && expectDenyAdd >= 0 && expectDenyAdd <= MAX_FILE_DENIED && Math.abs(grew - expectDenyAdd) <= FILE_DENY_GROWTH;
+      if (over) Object.assign(extra, { file_denied_would_add: grew, ...prevFD ? { file_denied: prevIds.length } : {} });
       if (over && !released) {
         denyHold = { file_denied_would_add: grew, ...prevFD ? { file_denied: prevIds.length } : {} };
         fileDeniedCount = prevFD ? prevIds.length : void 0;
-        Object.assign(extra, denyHold);
       } else if (kept2.size > MAX_FILE_DENIED) {
         if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept2.size }];
       } else {
@@ -20325,18 +20335,29 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, expect
       }
     } else if (prevFD) fileDeniedCount = prevIds.length;
   }
+  const storeReleased = async () => {
+    if (!denyPending) return true;
+    const item = denyPending;
+    denyPending = null;
+    return db.put(item, { ifRev: prevFD?.rev ?? null });
+  };
   const blockCounts = { ...deniedCount === void 0 ? {} : { denied: deniedCount }, ...fileDeniedCount === void 0 ? {} : { file_denied: fileDeniedCount } };
   if (blocksTrouble) {
+    if (blocksTrouble[1] !== "audience_too_big" && !await storeReleased()) return superseded();
     const n = fileOnly ? await removeDropped() : void 0;
     if (n === null) return superseded();
     return finish2(blocksTrouble[0], blocksTrouble[1], { ...blocksTrouble[2], ...n === void 0 ? {} : { removed_now: n } });
   }
   if (spec.sources.length === 0) return deniedHeld ? finish2(deniedHeld[0], deniedHeld[1], { count: 0, ...blockCounts, ...deniedHeld[2] }) : finish2("ok", void 0, { count: 0, ...blockCounts });
-  if (files.some((f) => fileRes.get(f.key).outcome !== "ok")) return finish2("failed", "audience_failed", { ...blockCounts });
+  if (files.some((f) => fileRes.get(f.key).outcome !== "ok")) {
+    if (!await storeReleased()) return superseded();
+    return finish2("failed", "audience_failed", { ...blockCounts });
+  }
   const perSource = [];
   try {
     for (const s of spec.sources) perSource.push(s.kind === "file" ? fileRes.get(s.key).dids : await sourceMembers(bsky, s, ctx));
   } catch (err) {
+    if (!await storeReleased()) return superseded();
     const n = fileOnly ? await removeDropped() : void 0;
     if (n === null) return superseded();
     return finish2("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read", ...n === void 0 ? {} : { removed_now: n } });
@@ -20378,7 +20399,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, expect
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return heldKeepingRemovals("audience_shrunk", info);
   if (denyHold) return heldKeepingRemovals("audience_growth", { ...info, ...denyHold });
-  if (denyPending && !await db.put(denyPending, { ifRev: prevFD?.rev ?? null })) return superseded();
+  if (!await storeReleased()) return superseded();
   const fileGen = files.length > 0 ? Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) : void 0;
   const rev = (prev?.rev ?? 0) + 1;
   const stored = await db.put(
@@ -20397,6 +20418,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, expect
       extra.fileset_write_failed = true;
     }
   }
+  if (extra.fileset_write_failed) return finish2("failed", "store_failed", info);
   if (deniedHeld) return finish2(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish2("ok", void 0, info);
 }
@@ -36373,7 +36395,7 @@ function createHandler(makePlatform) {
         ...typeof app === "string" ? { app } : {},
         accept: accept === true,
         ...Number.isSafeInteger(expectCount) ? { expectCount } : {},
-        ...Number.isSafeInteger(expectDenyAdd) ? { expectDenyAdd } : {},
+        ...Number.isSafeInteger(expectDenyAdd) && expectDenyAdd >= 0 && expectDenyAdd <= MAX_FILE_DENIED ? { expectDenyAdd } : {},
         unblock: unblock === true
       });
     }

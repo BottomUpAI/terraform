@@ -327,6 +327,7 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   const prevMembers = await db.get(audiencePk(app), MEMBERS_SK);
   const prevDenied = spec.block_lists.length > 0 ? await db.get(audiencePk(app), DENIED_SK) : undefined;
   const prevFD = files.length > 0 ? await db.get(audiencePk(app), FILE_DENIED_SK) : undefined;
+  const prevSetItem = files.length > 0 ? await db.get(audiencePk(app), FILE_SET_SK) : undefined;
   let knownRev = prevMembers?.rev ?? null; // the list's revision as this refresh last saw or wrote it
   let noRecheck = false;
   let extra = {};
@@ -347,7 +348,12 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
     const status = { pk: audiencePk(app), sk: STATUS_SK, at, outcome, fail_streak: streak, ...counts, ...(reason ? { reason } : {}) };
     if (outcome === "ok") status.last_ok = at;
     else if (Number.isSafeInteger(prevStatus?.last_ok)) status.last_ok = prevStatus.last_ok;
-    await db.put(status);
+    status.rev = (prevStatus?.rev ?? 0) + 1;
+    // Conditional on the status as this refresh read it: another refresh (or an accept) that wrote one meanwhile wins.
+    if (!(await db.put(status, { ifRev: prevStatus?.rev ?? null }))) {
+      log({ at: new Date(at * 1000).toISOString(), app, call: "audience refresh", outcome: "audience_superseded" });
+      return { ...result, outcome: "superseded" };
+    }
     log({ at: new Date(at * 1000).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts.count, added: counts.added, removed: counts.removed, files: extra.file_outcomes?.join(",") });
     return { ...result, outcome, ...(reason ? { reason } : {}), ...counts };
   };
@@ -359,12 +365,19 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   // (a stuck revision) can't hide as "superseded" for ever.
   const superseded = async () => {
     const cur = await db.get(audiencePk(app), STATUS_SK);
+    const seenRev = (await db.get(audiencePk(app), MEMBERS_SK))?.rev ?? null;
     const was = await db.get(audiencePk(app), SUPERSEDED_SK);
     const n = was && was.status_at === (cur?.at ?? 0) && Number.isSafeInteger(was.n) ? was.n + 1 : 1;
     await db.put({ pk: audiencePk(app), sk: SUPERSEDED_SK, n, status_at: cur?.at ?? 0, at });
     if (n >= 2) {
-      noRecheck = true;
-      return finish("failed", "audience_failed", { superseded_streak: n });
+      // Just before turning it into a failure: the list and the status must still be what they were a moment ago,
+      // or someone just wrote and this is not a streak any more.
+      const stillStatus = (await db.get(audiencePk(app), STATUS_SK))?.at ?? 0;
+      const stillRev = (await db.get(audiencePk(app), MEMBERS_SK))?.rev ?? null;
+      if (stillStatus === (cur?.at ?? 0) && stillRev === seenRev) {
+        noRecheck = true;
+        return finish("failed", "audience_failed", { superseded_streak: n });
+      }
     }
     log({ at: new Date(at * 1000).toISOString(), app, call: "audience refresh", outcome: "audience_superseded" });
     return { ...result, outcome: "superseded" };
@@ -372,7 +385,7 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   // A stored revision that is not a whole number (an item edited by hand, a null) can never be matched by a
   // conditional write: say so loudly (failed, reason bad_rev) instead of losing every race for ever.
   const badRev = (item) => item && typeof item === "object" && Object.hasOwn(item, "rev") && !(Number.isSafeInteger(item.rev) && item.rev >= 0);
-  if ([prevMembers, prevDenied, prevFD].some(badRev)) {
+  if ([prevMembers, prevDenied, prevFD, prevSetItem, prevStatus].some(badRev)) {
     noRecheck = true;
     return finish("failed", "bad_rev");
   }
@@ -392,7 +405,7 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   const removeDropped = async (otherNow = new Set()) => {
     if (files.length === 0 || !prevMembers || !files.every((f) => fileRes.get(f.key).outcome === "ok")) return 0;
     const prevSet = new Set(Array.isArray(prevMembers.dids) ? prevMembers.dids : []);
-    const setItem = await db.get(audiencePk(app), FILE_SET_SK);
+    const setItem = prevSetItem;
     const fg = (x) => JSON.stringify(Object.entries(x ?? {}).sort());
     if (!setItem || setItem.sig !== sourcesSig(spec) || setItem.rev !== prevMembers.fset_rev || fg(setItem.file_gen) !== fg(prevMembers.file_gen) || !Array.isArray(setItem.dids)) return 0;
     const was = new Set(setItem.dids);
@@ -478,11 +491,12 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
       const grew = [...fresh].filter((x) => !had.has(x)).length;
       const room = Math.max(FILE_DENY_GROWTH, Math.ceil(prevIds.length * 0.1));
       const over = grew > room;
-      const released = over && (accept || unblock) && Number.isSafeInteger(expectDenyAdd) && grew <= expectDenyAdd + FILE_DENY_GROWTH;
+      // (The accept mirrors expect_count: a whole number, 0 to MAX_FILE_DENIED, within 25 of what the file adds.)
+      const released = over && (accept || unblock) && Number.isSafeInteger(expectDenyAdd) && expectDenyAdd >= 0 && expectDenyAdd <= MAX_FILE_DENIED && Math.abs(grew - expectDenyAdd) <= FILE_DENY_GROWTH;
+      if (over) Object.assign(extra, { file_denied_would_add: grew, ...(prevFD ? { file_denied: prevIds.length } : {}) });
       if (over && !released) {
         denyHold = { file_denied_would_add: grew, ...(prevFD ? { file_denied: prevIds.length } : {}) };
         fileDeniedCount = prevFD ? prevIds.length : undefined;
-        Object.assign(extra, denyHold);
       } else if (kept.size > MAX_FILE_DENIED) {
         if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept.size }];
       } else {
@@ -498,9 +512,19 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
       }
     } else if (prevFD) fileDeniedCount = prevIds.length;
   }
+  // A deny growth a person released (an accept that carried both numbers) is stored on the way out of every path
+  // that got past the accept's own checks, even one that then fails only because a file isn't ok or a block list can't
+  // be read: more people denied is the safe side. Not on a refused accept or an oversize list (they return earlier).
+  const storeReleased = async () => {
+    if (!denyPending) return true;
+    const item = denyPending;
+    denyPending = null;
+    return db.put(item, { ifRev: prevFD?.rev ?? null });
+  };
   const blockCounts = { ...(deniedCount === undefined ? {} : { denied: deniedCount }), ...(fileDeniedCount === undefined ? {} : { file_denied: fileDeniedCount }) };
   // The audience itself is not refreshed while a block list is in trouble; the last good list stays.
   if (blocksTrouble) {
+    if (blocksTrouble[1] !== "audience_too_big" && !(await storeReleased())) return superseded();
     const n = fileOnly ? await removeDropped() : undefined;
     if (n === null) return superseded();
     return finish(blocksTrouble[0], blocksTrouble[1], { ...blocksTrouble[2], ...(n === undefined ? {} : { removed_now: n }) });
@@ -510,12 +534,16 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
 
   // 2. The sources: all of them, or the last good list stays. A file that is missing, stale, rolled back,
   // malformed or too big is a source that can't be read completely: the list stays and the status says which.
-  if (files.some((f) => fileRes.get(f.key).outcome !== "ok")) return finish("failed", "audience_failed", { ...blockCounts });
+  if (files.some((f) => fileRes.get(f.key).outcome !== "ok")) {
+    if (!(await storeReleased())) return superseded();
+    return finish("failed", "audience_failed", { ...blockCounts });
+  }
   const perSource = [];
   try {
     for (const s of spec.sources) perSource.push(s.kind === "file" ? fileRes.get(s.key).dids : await sourceMembers(bsky, s, ctx));
   } catch (err) {
     // With other sources some of which were not read, only a file-only config can still say who was dropped.
+    if (!(await storeReleased())) return superseded();
     const n = fileOnly ? await removeDropped() : undefined;
     if (n === null) return superseded();
     return finish("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read", ...(n === undefined ? {} : { removed_now: n }) });
@@ -575,7 +603,7 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
   if (denyHold) return heldKeepingRemovals("audience_growth", { ...info, ...denyHold });
   // The accept has passed: now the deny growth it released is stored (before the list, so a failure in between can
   // only mean more people denied than admitted, never fewer).
-  if (denyPending && !(await db.put(denyPending, { ifRev: prevFD?.rev ?? null }))) return superseded();
+  if (!(await storeReleased())) return superseded();
 
   const fileGen = files.length > 0 ? Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) : undefined;
   const rev = (prev?.rev ?? 0) + 1;
@@ -604,6 +632,8 @@ export async function refreshApp(deps, app, spec, { accept = false, expectCount,
       extra.fileset_write_failed = true;
     }
   }
+  // A fileset that could not be written is a failed refresh (counted, and the alarm sees it), though the list is stored.
+  if (extra.fileset_write_failed) return finish("failed", "store_failed", info);
   // A held denied set (a block list that read shorter) is still a hold for the alarm, though the audience was refreshed.
   if (deniedHeld) return finish(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish("ok", undefined, info);
