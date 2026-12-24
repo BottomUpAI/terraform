@@ -25,6 +25,7 @@ import { dynamoDb } from "./db.mjs";
 import { fromUrlEvent, toUrlResult } from "./http.mjs";
 import { avatarReader } from "./media.mjs";
 import { openaiApi } from "./openai.mjs";
+import { publicTypeahead } from "./suggest.mjs";
 
 export { createPlatform };
 
@@ -88,6 +89,8 @@ function awsDeps(env) {
     // Bluesky login (auth.mjs): the per-app OAuth client and handle resolution.
     oauth: atprotoOAuth(),
     handles: atprotoHandles(),
+    // The public handle typeahead for the login field (suggest.mjs).
+    typeahead: publicTypeahead(),
     // AI jobs run in their own invocation: the function invokes itself, async
     // (apps.tf lets the role invoke this function and no other).
     lambda: {
