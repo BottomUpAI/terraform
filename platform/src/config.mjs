@@ -45,7 +45,7 @@ function deepFreeze(v) {
 // One cache per client, so each warm Lambda (one client) keeps its own and
 // tests (a fresh fake each) never share one.
 const caches = new WeakMap();
-async function cached(client, key, clock, read) {
+export async function cachedRead(client, key, clock, read) {
   let cache = caches.get(client);
   if (!cache) caches.set(client, (cache = new Map()));
   const now = clock.now();
@@ -78,12 +78,37 @@ function checkConfig(c) {
     if (audience === null) return null;
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...(a.caps ?? {}) }, ...(audience ? { audience } : {}), ...(a.ai_slots !== undefined ? { ai_slots: a.ai_slots } : {}) };
   }
-  return { platform_enabled: c.platform_enabled, apps };
+  // The apps Nathan has switched live data on for (plans/live-data.md, Ruling 4). Absent means none;
+  // anything but an array of distinct valid app names (at most 64) refuses the whole config, like any other bad value.
+  let dataApps = [];
+  if (c.data_apps !== undefined) {
+    const d = c.data_apps;
+    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) return null;
+    dataApps = d;
+  }
+  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]) };
 }
+
+const MAX_DATA_APPS = 64;
+
+/**
+ * Why live data is or is not on for an app, as one of: "ok", "platform_disabled" (platform_enabled false),
+ * "app_disabled" (the app is enabled:false in the config), "not_listed" (the app is not in data_apps).
+ * Checked in that order, which is the order the data gate answers 503, 410, 403.
+ */
+export function dataStatus(config, name) {
+  if (config?.platform_enabled !== true) return "platform_disabled";
+  if (Object.hasOwn(config.apps ?? {}, name) && config.apps[name].enabled === false) return "app_disabled";
+  if (!Array.isArray(config.data_apps) || !config.data_apps.includes(name)) return "not_listed";
+  return "ok";
+}
+
+/** True when live data is on for the app: platform on, app not disabled, app in data_apps. */
+export const dataEnabledFor = (config, name) => dataStatus(config, name) === "ok";
 
 /** The config, or null when it can't be read or has the wrong shape. */
 export async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
-  return cached(ssm, `config:${param}`, clock, async () => {
+  return cachedRead(ssm, `config:${param}`, clock, async () => {
     if (!param) return null;
     try {
       return checkConfig(JSON.parse(await ssm.getParameter(param)));
@@ -127,7 +152,7 @@ const isMissing = (err) => err?.name === "NoSuchKey" || err?.$metadata?.httpStat
  */
 export async function loadManifest(s3, name, clock = systemClock, bucket = process.env.BUCKET) {
   if (typeof name !== "string" || !NAME_RE.test(name)) return null;
-  return cached(s3, `registry:${bucket}/${name}`, clock, async () => {
+  return cachedRead(s3, `registry:${bucket}/${name}`, clock, async () => {
     if (!bucket) return null;
     let raw;
     try {

@@ -1,0 +1,264 @@
+// The live-data gate: GET /_platform/v1/data/<source>?<params> (plans/live-data.md, "How a request goes").
+// A small Lambda of its own behind its own function URL; it makes no outbound call except one Invoke of
+// the fetcher. Every check fails closed, in this order, and an earlier "no" never reveals what a later
+// check would say:
+//
+//   1. method is GET or HEAD                                  else 405
+//   2. path is exactly /_platform/v1/data/<id>                else 404 (nothing from the path is echoed)
+//   3. X-Origin-Verify is the origin secret (constant time)   else 403 (secret unreadable: 503)
+//   4. x-akmon-app is a valid app name (the ONLY source of the app: never a query or Host)   else 403
+//   5. the in-container limiter has a token                   else 429 busy
+//   6. config readable; platform_enabled (503 closed); the app not enabled:false (410 closed);
+//      the app in data_apps (403)   -- so a stranger cannot tell an unknown source from a known one
+//   7. the source (or list) is in the catalog                 else 404
+//   8. the registry manifest has data.<id> (any data.* for a list)   else 403
+//   9. the params are valid (unknown, duplicate or bad value)  else 400
+//  10. the cache row: fresh -> serve; stale -> serve now and refresh in the background;
+//      none, or past max_stale -> take the lock, invoke the fetcher and wait up to 4 s, then answer
+//      from what the row holds, or ok:false.
+//
+// The gate ignores cookies entirely and never sets one. Nothing from the request is echoed in any answer, and
+// nothing from upstream reaches an answer except the row's trimmed `data`.
+import { createHash, timingSafeEqual } from "node:crypto";
+import { NAME_RE, cachedRead, dataStatus, loadConfig, loadManifest } from "../../src/config.mjs";
+import { failure, respond } from "../../src/http.mjs";
+import { log } from "../../src/log.mjs";
+import { LOCK_SECONDS, ageOf, lockPk, markMember, readRow, rowData } from "./cachedb.mjs";
+import { createLimiter } from "./limiter.mjs";
+import { canonicalParams } from "./params.mjs";
+
+export const PREFIX = "/_platform/v1/data/";
+const ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
+// The whole answer is due by here: the fetch is held to 3 s by the fetcher, the gate gives up at 4 s,
+// and the margin to the Lambda's own 5 s timeout is for the final read and the response.
+export const DEADLINE_MS = 4000;
+export const POLL_MS = 250;
+const MAX_CACHE_S = 300; // an off switch or a cost trip reaches every edge cache within 5 minutes
+const STALE_CACHE_S = 15;
+const LIST_CACHE_S = 3600;
+
+const sha256 = (s) => createHash("sha256").update(s).digest();
+const sameSecret = (given, secret) => typeof given === "string" && given !== "" && timingSafeEqual(sha256(given), sha256(secret));
+const defaultSleep = (ms) => new Promise((res) => setTimeout(res, ms).unref?.());
+const iso = (s) => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+/**
+ * createGate({ catalog, db, ssm, s3, lambda, clock, env, limiter?, sleep?, nowMs? }).handle(req) -> response.
+ * lambda.invokeFetcher(payload, { wait }) -> Promise<result | void>. `sleep(ms)` and `nowMs()` are the
+ * deadline's timers (tests inject fakes; the defaults are real and unref'd).
+ */
+export function createGate(deps) {
+  const { catalog, db, ssm, s3, lambda, clock, env } = deps;
+  const nowMs = deps.nowMs ?? (() => Date.now());
+  const sleep = deps.sleep ?? defaultSleep;
+  const limiter = deps.limiter ?? createLimiter({ nowMs });
+
+  async function originSecret() {
+    try {
+      const v = await cachedRead(ssm, `secret:${env.ORIGIN_SECRET_PARAM}`, clock, async () => {
+        const value = await ssm.getParameter(env.ORIGIN_SECRET_PARAM);
+        if (typeof value !== "string" || value === "") throw new Error("empty origin secret");
+        return value;
+      });
+      return typeof v === "string" && v !== "" ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // The gate's own single-flight lock: one caller per row per 10 s sends an invoke. It is NOT cachedb's
+  // takeLock: the fetcher takes that one itself, so the gate holding it would make every fetch answer
+  // lock_held. Same partition (lock items), its own sort-key prefix, so the two never collide.
+  const takeGateLock = (source, canonical) => db.put({ pk: lockPk, sk: `gate#${source}#${canonical}`, expires_at: clock.now() + LOCK_SECONDS }, { ifAbsent: true });
+
+  // The row, parsed: { row, data, age } with data a plain object, or null when there is no usable value.
+  async function readUsable(source, canonical) {
+    const row = await readRow(db, source, canonical);
+    const data = rowData(row);
+    const age = ageOf(row, clock.now());
+    if (data === null || typeof data !== "object" || Array.isArray(data) || age === null) return { row, usable: null };
+    return { row, usable: { data, age, fetchedAt: row.fetched_at } };
+  }
+
+  // Ask the fetcher to refresh; never throws. wait:true resolves with the race result or null at the deadline.
+  async function invoke(source, canonical, member, wait, remainingMs, entry) {
+    const payload = { data_fetch: { source: source.id, params: canonical, member, wait } };
+    let p;
+    try {
+      p = Promise.resolve(lambda.invokeFetcher(payload, { wait }));
+    } catch {
+      entry.reason = "data_unavailable";
+      return null;
+    }
+    p.catch(() => {});
+    if (!wait) {
+      p.catch(() => (entry.reason = "data_unavailable"));
+      return null;
+    }
+    const started = nowMs();
+    const result = await Promise.race([
+      p.then((r) => r, () => {
+        entry.reason = "data_unavailable";
+        return null;
+      }),
+      sleep(Math.max(0, remainingMs)).then(() => {
+        entry.reason = "data_unavailable";
+        return null;
+      }),
+    ]);
+    entry.fetch_ms = Math.round(nowMs() - started);
+    return result;
+  }
+
+  // Poll for a row newer than `baseline` (the one the caller saw) until the deadline.
+  async function pollForNewer(source, canonical, baseline, t0) {
+    for (;;) {
+      const left = DEADLINE_MS - (nowMs() - t0);
+      if (left <= 0) return null;
+      await sleep(Math.min(POLL_MS, left));
+      const { usable } = await readUsable(source.id, canonical);
+      if (usable && usable.fetchedAt > baseline) return usable;
+      if (DEADLINE_MS - (nowMs() - t0) <= 0) return null;
+    }
+  }
+
+  function answer(source, usable, entry, fromRefresh) {
+    const ttl = source.cache.ttl_s;
+    const maxStale = source.cache.max_stale_s;
+    const base = { source: source.id };
+    const tail = { credit: source.licence.credit, ...(source.licence.notice ? { notice: source.licence.notice } : {}), licence: { name: source.licence.name, url: source.licence.url } };
+    if (usable === null) {
+      entry.age_s = undefined;
+      return json(200, { ...base, ok: false, stale: true, fetched_at: null, age_s: null, next_check_s: STALE_CACHE_S, ...tail, data: null }, `public, max-age=${STALE_CACHE_S}`);
+    }
+    const age = usable.age;
+    entry.age_s = age;
+    if (age > maxStale) {
+      return json(200, { ...base, ok: false, stale: true, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: STALE_CACHE_S, ...tail, data: null }, `public, max-age=${STALE_CACHE_S}`);
+    }
+    if (age <= ttl) {
+      // next_check_s: seconds until this row is next due, at least 1 and at most 300 (the edge's ceiling too).
+      const next = Math.max(1, Math.min(MAX_CACHE_S, ttl - age));
+      return json(200, { ...base, ok: true, stale: false, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: next, ...tail, data: usable.data }, `public, max-age=${next}, stale-if-error=600`);
+    }
+    return json(200, { ...base, ok: true, stale: true, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: STALE_CACHE_S, ...tail, data: usable.data }, `public, max-age=${STALE_CACHE_S}, stale-if-error=600`);
+  }
+
+  const json = (status, body, cacheControl) => ({ status, body, headers: { "cache-control": cacheControl, "content-type": "application/json" } });
+  const fail = (status, error, entry, reason, headers) => {
+    if (reason) entry.reason = reason;
+    return { status, body: { error }, headers: { "cache-control": "no-store", "content-type": "application/json", ...headers } };
+  };
+
+  async function run(req, entry, t0) {
+    if (req.method !== "GET" && req.method !== "HEAD") return fail(405, "method", entry);
+    const path = typeof req.path === "string" ? req.path : "";
+    const id = path.startsWith(PREFIX) ? path.slice(PREFIX.length) : null;
+    if (id === null || !ID_RE.test(id)) return fail(404, "unknown source", entry);
+
+    const secret = await originSecret();
+    if (secret === null) return fail(503, "platform unavailable", entry, "data_unavailable");
+    if (!sameSecret(req.headers?.["x-origin-verify"], secret)) return fail(403, "forbidden", entry);
+
+    const app = req.headers["x-akmon-app"];
+    if (typeof app !== "string" || !NAME_RE.test(app)) return fail(403, "data not enabled", entry, "data_not_enabled");
+    entry.app = app;
+
+    if (!limiter.take(app)) return fail(429, "busy", entry, "data_limited", { "retry-after": "2" });
+
+    const config = await loadConfig(ssm, clock, env.CONFIG_PARAM);
+    if (!config) return fail(503, "platform unavailable", entry, "data_unavailable");
+    const status = dataStatus(config, app);
+    if (status === "platform_disabled") return fail(503, "closed", entry, "data_closed");
+    if (status === "app_disabled") return fail(410, "closed", entry, "data_closed");
+    if (status === "not_listed") return fail(403, "data not enabled", entry, "data_not_enabled");
+
+    const source = catalog.sources.get(id);
+    const list = source ? undefined : catalog.lists.get(id);
+    if (!source && !list) return fail(404, "unknown source", entry);
+
+    let manifest;
+    try {
+      manifest = await loadManifest(s3, app, clock, env.BUCKET);
+    } catch {
+      return fail(503, "platform unavailable", entry, "data_unavailable");
+    }
+    const uses = Array.isArray(manifest?.uses) ? manifest.uses : [];
+    const allowed = source ? uses.includes(`data.${id}`) : uses.some((u) => u.startsWith("data."));
+    if (!allowed) return fail(403, "data not enabled", entry, "data_not_enabled");
+    const member = uses.includes("auth");
+
+    if (list) {
+      if ((req.queryPairs ?? Object.keys(req.query ?? {})).length > 0) return fail(400, "bad params", entry, "data_bad_params");
+      entry.source = id;
+      const items = (list.items ?? []).map((i) => ({ id: i.id, name: i.name, lat: Number.isFinite(i.lat) ? i.lat : null, lon: Number.isFinite(i.lon) ? i.lon : null }));
+      return json(200, { list: id, title: list.title, items }, `public, max-age=${LIST_CACHE_S}`);
+    }
+
+    // req.queryPairs (the handler adds it) keeps duplicates, which req.query drops.
+    const params = canonicalParams(source, catalog, req.queryPairs ?? req.query);
+    if (!params.ok) return fail(400, "bad params", entry, "data_bad_params");
+    const canonical = params.canonical;
+    entry.source = id;
+
+    try {
+      const { row, usable } = await readUsable(id, canonical);
+      const maxStale = source.cache.max_stale_s;
+      const fresh = usable !== null && usable.age <= source.cache.ttl_s;
+      const servable = usable !== null && usable.age <= maxStale;
+      if (member && row && usable) await markMember(db, clock, id, canonical, row).catch(() => {});
+
+      if (fresh) return answer(source, usable, entry);
+      if (servable) {
+        // Stale: answer now; the one caller that wins the lock asks for a refresh and does not wait for it.
+        if (await takeGateLock(id, canonical)) await invoke(source, canonical, member, false, 0, entry);
+        return answer(source, usable, entry);
+      }
+
+      // No value, or past max_stale: one caller fetches and everyone waits for the row, at most until the deadline.
+      const baseline = row && Number.isFinite(row.fetched_at) ? row.fetched_at : -1;
+      let after = null;
+      if (await takeGateLock(id, canonical)) {
+        await invoke(source, canonical, member, true, DEADLINE_MS - (nowMs() - t0), entry);
+        const again = await readUsable(id, canonical);
+        if (again.usable && again.usable.fetchedAt > baseline) after = again.usable;
+      } else {
+        after = await pollForNewer(source, canonical, baseline, t0);
+      }
+      if (after && after.age <= maxStale) {
+        if (member) await markMember(db, clock, id, canonical).catch(() => {});
+        return answer(source, after, entry);
+      }
+      entry.reason ??= "data_unavailable";
+      return answer(source, usable ?? after, entry);
+    } catch {
+      return fail(503, "platform unavailable", entry, "data_unavailable");
+    }
+  }
+
+  return {
+    async handle(req) {
+      const t0 = nowMs();
+      const entry = {};
+      let res;
+      try {
+        res = await run(req, entry, t0);
+      } catch {
+        res = fail(503, "platform unavailable", entry, "data_unavailable");
+      }
+      const out = respond(req.method === "HEAD" ? { ...res, body: "" } : res);
+      log({
+        at: new Date(clock.now() * 1000).toISOString(),
+        app: entry.app,
+        call: entry.source ? `GET data/${entry.source}` : "GET data",
+        status: out.status,
+        ms: Math.round(nowMs() - t0),
+        reason: entry.reason,
+        source: entry.source,
+        age_s: entry.age_s,
+        fetch_ms: entry.fetch_ms,
+      });
+      return out;
+    },
+  };
+}

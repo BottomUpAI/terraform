@@ -14,8 +14,11 @@
 // Each is in the normalized recipe only when present, and `reference` joins
 // template_hash only when present, so a recipe without them hashes as before.
 import { createHash } from "node:crypto";
+import { DATA_IDS } from "../data/src/data-ids.mjs";
 
 export const MAX_MANIFEST_BYTES = 32 * 1024;
+// `data.<id>` in uses names a live-data source (plans/live-data.md); at most this many per app.
+export const MAX_DATA_USES = 4;
 
 const MANIFEST_KEYS = new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 const USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
@@ -137,7 +140,7 @@ function recipeProblems(name, r, uses, out) {
 }
 
 /** Check a parsed app.json. `rawBytesLength` is the byte length of the file it came from. */
-export function validateManifest(data, rawBytesLength) {
+export function validateManifest(data, rawBytesLength, { dataIds = DATA_IDS } = {}) {
   const problems = [];
   if (!Number.isInteger(rawBytesLength) || rawBytesLength < 0 || rawBytesLength > MAX_MANIFEST_BYTES) problems.push("it is over 32 KB");
   if (!isObject(data)) return { ok: false, problems: [...problems, "it isn't a JSON object"] };
@@ -148,16 +151,19 @@ export function validateManifest(data, rawBytesLength) {
   if (!isText(data.title, 1, 80)) problems.push("title must be a string of 1-80 characters");
   const rawUses = data.uses;
   let uses = new Set();
+  const isDataUse = (u) => u.startsWith("data.") && dataIds.includes(u.slice(5));
   if (
     !Array.isArray(rawUses) ||
     rawUses.length === 0 ||
-    !rawUses.every((u) => typeof u === "string" && USES.includes(u)) ||
+    !rawUses.every((u) => typeof u === "string" && (USES.includes(u) || isDataUse(u))) ||
     new Set(rawUses).size !== rawUses.length
   ) {
-    problems.push(`uses must list some of ${USES.join(", ")}, each once`);
+    problems.push(`uses must list some of ${USES.join(", ")}, or data.<source>, each once`);
   } else {
     uses = new Set(rawUses);
-    if (!uses.has("auth")) problems.push("uses must include auth to use the others");
+    if (rawUses.filter((u) => u.startsWith("data.")).length > MAX_DATA_USES) problems.push(`uses may name at most ${MAX_DATA_USES} data sources`);
+    // data.* alone needs no login; anything else in uses still does.
+    if (!uses.has("auth") && rawUses.some((u) => !u.startsWith("data."))) problems.push("uses must include auth to use the others");
   }
   if (uses.has("ai") && !has("recipes")) problems.push("an app that uses ai needs recipes");
   const recipes = [];
