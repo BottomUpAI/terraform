@@ -973,7 +973,7 @@ var REASONS = /* @__PURE__ */ new Set([
   // the audience would pass its fixed size limit; held
   "internal"
 ]);
-FIELDS.push("source", "age_s", "fetch_ms");
+FIELDS.push("source", "age_s", "fetch_ms", "via");
 for (const code of [
   "not_listed",
   // the source is not in the catalog (or the event is not a fetch request)
@@ -1021,6 +1021,8 @@ for (const code of [
   // the fetcher: a newer row for the same key landed while this fetch ran; this result was dropped
   "lock_stuck",
   // the fetcher: its lock could not be freed (it lapses by itself in 10 s); a fixed reason apart from store_failed
+  "data_denied",
+  // the gate: the app is in data_deny
   "registry_missing"
   // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);

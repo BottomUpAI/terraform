@@ -414,7 +414,7 @@ resource "aws_cloudfront_response_headers_policy" "build_data" {
 # and at that rate the bill is roughly $0.07 an hour: the alarm fires long before money matters.
 resource "aws_cloudwatch_metric_alarm" "apps_data_gate_invocations" {
   alarm_name          = "apps-data-gate-invocations"
-  alarm_description   = "The live data gate ran 50000 times in an hour: far above any plausible use. Look at the log, then turn data_apps off or lower the gate's reserved concurrency (platform/data/ATTENDED.md)."
+  alarm_description   = "The live data gate ran 50000 times in an hour: far above any plausible use. Look at the log (the app field), then put that app in data_deny, or set data_registry to false and empty data_apps, or lower the gate's reserved concurrency (platform/data/ATTENDED.md)."
   namespace           = "AWS/Lambda"
   metric_name         = "Invocations"
   dimensions          = { FunctionName = aws_lambda_function.apps_data_gate.function_name }

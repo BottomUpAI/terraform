@@ -78,40 +78,60 @@ function checkConfig(c) {
     if (audience === null) return null;
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...(a.caps ?? {}) }, ...(audience ? { audience } : {}), ...(a.ai_slots !== undefined ? { ai_slots: a.ai_slots } : {}) };
   }
-  // The apps Nathan has switched live data on for (plans/live-data.md, Ruling 4). Absent means none. Anything but an
-  // array of distinct valid app names (at most 64) switches live data off for everyone (data_apps [] and
-  // data_apps_ok false: the data gate answers 503) but never refuses the config: live data must not be able to
-  // take down login and the store for every other app.
+  // Live data (plans/live-data.md Ruling 4, and plans/live-data-switch.md). Three optional keys, all read here, none able to
+  // refuse the config: live data must not be able to take down login and the store for every other app.
+  //   data_apps     the apps data is switched on for by name (absent: none)
+  //   data_registry true: also every app whose registry manifest names the source (absent or false: only data_apps)
+  //   data_deny     apps data is refused for, whatever else says (absent: none); beats data_apps and data_registry
+  // A data_apps or data_deny that is not an array of distinct valid app names (at most 64 each), a data_registry that is
+  // not a boolean, or any other top-level key starting with "data" (a typo), switches live data OFF for every app (data_apps_ok false: the data gate answers 503) and keeps the rest
+  // of the config. A malformed value is never read as "on".
   let dataApps = [];
+  let dataDeny = [];
+  let dataRegistry = false;
   let dataAppsOk = true;
-  if (c.data_apps !== undefined) {
-    const d = c.data_apps;
-    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) {
-      dataAppsOk = false;
-    } else {
-      dataApps = d;
-    }
-  }
-  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]), data_apps_ok: dataAppsOk };
+  const nameList = (d) => Array.isArray(d) && d.length <= MAX_DATA_APPS && d.every((n) => typeof n === "string" && NAME_RE.test(n)) && new Set(d).size === d.length;
+  if (c.data_apps !== undefined) (nameList(c.data_apps) ? (dataApps = c.data_apps) : (dataAppsOk = false));
+  if (c.data_deny !== undefined) (nameList(c.data_deny) ? (dataDeny = c.data_deny) : (dataAppsOk = false));
+  if (c.data_registry !== undefined) (typeof c.data_registry === "boolean" ? (dataRegistry = c.data_registry) : (dataAppsOk = false));
+  // A top-level key that looks like a data switch but is not one (data_denny, Data_registry, dataDeny, data.deny, " data_deny") is a typo in an off
+  // switch or an on switch: read as neither, data is off for everyone until it is fixed.
+  for (const k of Object.keys(c)) if (TYPO_KEY.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
+  return {
+    platform_enabled: c.platform_enabled,
+    apps,
+    data_apps: Object.freeze(dataAppsOk ? [...dataApps] : []),
+    data_deny: Object.freeze(dataAppsOk ? [...dataDeny] : []),
+    data_registry: dataRegistry && dataAppsOk,
+    data_apps_ok: dataAppsOk,
+  };
 }
 
 const MAX_DATA_APPS = 64;
+const DATA_KEYS = new Set(["data_apps", "data_registry", "data_deny"]);
+// Anything that looks like a try at a data switch: "data", "deny" or "registry" anywhere in the key, whatever the case or the
+// blanks and look-alike characters around it (no \s: JavaScript's and Terraform's differ). No legitimate key has any of them.
+const TYPO_KEY = /data|deny|registry/i;
 
 /**
- * Why live data is or is not on for an app, as one of: "ok", "platform_disabled" (platform_enabled false),
- * "app_disabled" (the app is enabled:false in the config), "data_config_bad" (data_apps was malformed: data is off
- * for every app and the gate answers 503), "not_listed" (the app is not in data_apps).
- * Checked in that order, which is the order the data gate answers 503, 410, 503, 403.
+ * Why live data is or is not on for an app, as one of: "platform_disabled" (platform_enabled false),
+ * "app_disabled" (the app is enabled:false in the config), "data_config_bad" (a data key was malformed: data is off for
+ * every app and the gate answers 503), "denied" (the app is in data_deny), "ok" (the app is in data_apps), "registry"
+ * (data_registry is on and the app is not named: the gate goes on only if the app's registry manifest names the source),
+ * "not_listed" (neither).
+ * Checked in that order, which is the order the data gate answers 503, 410, 503, 403, then goes on.
  */
 export function dataStatus(config, name) {
   if (config?.platform_enabled !== true) return "platform_disabled";
   if (Object.hasOwn(config.apps ?? {}, name) && config.apps[name].enabled === false) return "app_disabled";
   if (config.data_apps_ok === false) return "data_config_bad";
-  if (!Array.isArray(config.data_apps) || !config.data_apps.includes(name)) return "not_listed";
-  return "ok";
+  if (Array.isArray(config.data_deny) && config.data_deny.includes(name)) return "denied";
+  if (Array.isArray(config.data_apps) && config.data_apps.includes(name)) return "ok";
+  if (config.data_registry === true) return "registry";
+  return "not_listed";
 }
 
-/** True when live data is on for the app: platform on, app not disabled, app in data_apps. */
+/** True when the config alone switches live data on for the app (by name, not denied). "registry" is not enough by itself. */
 export const dataEnabledFor = (config, name) => dataStatus(config, name) === "ok";
 
 /** The config, or null when it can't be read or has the wrong shape. */

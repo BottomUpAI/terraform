@@ -44,7 +44,9 @@ export const REASONS = new Set([
 ]);
 
 // --- live data service (data/src/*) additions: fields and fixed reasons ---
-FIELDS.push("source", "age_s", "fetch_ms"); // the source id, a row's age in seconds, an upstream fetch's duration
+// the source id, a row's age in seconds, an upstream fetch's duration, and via: how data came to be on for the app ("listed": data_apps,
+// "registry": data_registry), set only on an answer the manifest allowed
+FIELDS.push("source", "age_s", "fetch_ms", "via");
 for (const code of [
   "not_listed", // the source is not in the catalog (or the event is not a fetch request)
   "bad_params", // the parameters failed the source's rules
@@ -69,6 +71,7 @@ for (const code of [
   "data_unavailable", // the gate: the cache or config could not be read
   "superseded", // the fetcher: a newer row for the same key landed while this fetch ran; this result was dropped
   "lock_stuck", // the fetcher: its lock could not be freed (it lapses by itself in 10 s); a fixed reason apart from store_failed
+  "data_denied", // the gate: the app is in data_deny
   "registry_missing", // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
 // --- end live data additions ---
