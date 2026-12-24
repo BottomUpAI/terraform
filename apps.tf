@@ -55,6 +55,12 @@ locals {
   # API, per OpenAI's models and pricing pages on Dec 22, 2026. Prices are
   # dollars per million tokens, standard tier.
   apps_text_model = "gpt-6-luna"
+  # Reasoning effort for every text call. A reasoning model spends max_output_tokens on hidden
+  # reasoning first (OpenAI's reasoning guide: the limit covers reasoning and visible output), and
+  # at the default (medium) a short text can come back empty. gpt-6-luna takes "none"
+  # (its model page lists none, low, medium, high, xhigh, max). Change it with the model: a model
+  # that doesn't take the value answers 400 and every text job fails (reason openai_rejected).
+  apps_text_reasoning_effort = "none"
   apps_prices = {
     text_in   = 0.10
     text_out  = 0.50
@@ -375,18 +381,19 @@ resource "aws_lambda_function" "apps_platform" {
 
   environment {
     variables = {
-      TABLE               = aws_dynamodb_table.apps_platform.name
-      BUCKET              = aws_s3_bucket.apps.bucket
-      DOMAIN              = local.build_domain
-      CONFIG_PARAM        = aws_ssm_parameter.apps_config.name
-      OPENAI_KEY_PARAM    = local.apps_openai_key_param
-      ORIGIN_SECRET_PARAM = aws_ssm_parameter.apps_origin_secret.name
-      REF_SECRET_PARAM    = aws_ssm_parameter.apps_ref_secret.name
-      KEYS_PREFIX         = local.apps_keys_prefix
-      IMAGE_MODEL         = local.apps_image_model
-      IMAGE_QUALITY       = local.apps_image_quality
-      TEXT_MODEL          = local.apps_text_model
-      PRICES              = jsonencode(local.apps_prices)
+      TABLE                 = aws_dynamodb_table.apps_platform.name
+      BUCKET                = aws_s3_bucket.apps.bucket
+      DOMAIN                = local.build_domain
+      CONFIG_PARAM          = aws_ssm_parameter.apps_config.name
+      OPENAI_KEY_PARAM      = local.apps_openai_key_param
+      ORIGIN_SECRET_PARAM   = aws_ssm_parameter.apps_origin_secret.name
+      REF_SECRET_PARAM      = aws_ssm_parameter.apps_ref_secret.name
+      KEYS_PREFIX           = local.apps_keys_prefix
+      IMAGE_MODEL           = local.apps_image_model
+      IMAGE_QUALITY         = local.apps_image_quality
+      TEXT_MODEL            = local.apps_text_model
+      TEXT_REASONING_EFFORT = local.apps_text_reasoning_effort
+      PRICES                = jsonencode(local.apps_prices)
     }
   }
 
