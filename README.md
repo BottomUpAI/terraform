@@ -6,7 +6,7 @@ Infrastructure for [bottomuplabs.ai](https://bottomuplabs.ai) and the `BottomUpA
 
 - GitHub org plumbing via `bitterbridge/terraform-modules` (`repositories`, `organization_basic`): the state bucket, the GitHub OIDC role, and per-repo Actions variables.
 - The `bottomuplabs.ai` Route 53 hosted zone. It was created by the registrar and is **imported**, never recreated; `prevent_destroy` guards it.
-- `modules/static_site`: a private S3 bucket behind CloudFront (OAC), with an ACM certificate, a viewer-request function (directory index rewrite, and www → domain unless `redirect_www = false`), security headers, real 404s, and access logs. Used four times: `bottomuplabs.ai` (with www), and `blog.`, `wiki.` and `notebooks.bottomuplabs.ai` (without).
+- `modules/static_site`: a private S3 bucket behind CloudFront (OAC), with an ACM certificate, a viewer-request function (directory index rewrite, and www → domain unless `redirect_www = false`), security headers, real 404s, and access logs. Used four times: `bottomuplabs.ai` (with www), and `blog.`, `wiki.` and `notebooks.bottomuplabs.ai` (without). An optional input, `extra_origins` (empty by default, so nothing changes without it), adds custom origins and path behaviors for a site that must route a few paths to an application; it never attaches the site's function or response-headers policy to them, and the distribution's 403/404 error pages still apply to them. See `modules/static_site/README.md`.
 - One deploy role per site, each trusted only by a `main` branch, by exact match, and limited to that site's bucket and distribution, with the bucket, distribution id and role ARN set as Actions variables in that repo:
 
   | Site | Role | Assumed by | Variables |
