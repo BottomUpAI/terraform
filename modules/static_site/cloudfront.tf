@@ -81,6 +81,41 @@ resource "aws_cloudfront_distribution" "this" {
     origin_access_control_id = aws_cloudfront_origin_access_control.this.id
   }
 
+  # Optional extra custom origins (var.extra_origins), empty by default: no block is generated then.
+  dynamic "origin" {
+    for_each = var.extra_origins.origins
+    content {
+      origin_id   = origin.key
+      domain_name = origin.value.domain_name
+
+      custom_origin_config {
+        http_port                = 80
+        https_port               = 443
+        origin_protocol_policy   = "https-only"
+        origin_ssl_protocols     = ["TLSv1.2"]
+        origin_read_timeout      = origin.value.read_timeout
+        origin_keepalive_timeout = origin.value.keepalive_timeout
+      }
+    }
+  }
+
+  # Extra path behaviors, in the given order (CloudFront takes the first pattern that matches; the default
+  # behavior below is last). Deliberately no function_association and no response_headers_policy_id here:
+  # those are the site's (viewer-request rewrite, CSP and frame DENY) and would break an application behind it.
+  dynamic "ordered_cache_behavior" {
+    for_each = var.extra_origins.behaviors
+    content {
+      path_pattern             = ordered_cache_behavior.value.path_pattern
+      target_origin_id         = ordered_cache_behavior.value.origin
+      viewer_protocol_policy   = ordered_cache_behavior.value.viewer_protocol_policy
+      allowed_methods          = ordered_cache_behavior.value.allowed_methods
+      cached_methods           = ["GET", "HEAD"]
+      compress                 = ordered_cache_behavior.value.compress
+      cache_policy_id          = ordered_cache_behavior.value.cache_policy_id
+      origin_request_policy_id = ordered_cache_behavior.value.origin_request_policy_id
+    }
+  }
+
   default_cache_behavior {
     target_origin_id           = local.origin_id
     allowed_methods            = ["GET", "HEAD", "OPTIONS"]
@@ -96,6 +131,7 @@ resource "aws_cloudfront_distribution" "this" {
     }
   }
 
+  # Distribution-wide: these also rewrite a 403 or 404 from any extra origin (var.extra_origins) into the site's 404 page.
   # S3 returns 403 for missing keys when the caller can't list the bucket.
   custom_error_response {
     error_code            = 403
