@@ -238,17 +238,19 @@ test("db error refuses", async () => {
       throw cancelled();
     },
   };
-  const db = dynamoDb({ client, table: "t", clock: clock() });
+  // A conflict that outlasts the adapter's retries refuses, and says "busy" (the table, not the AI, is the trouble).
+  const db = dynamoDb({ client, table: "t", clock: clock(), sleep: async () => {} });
   await assert.rejects(db.addWithCaps([{ pk: "p", sk: "s", add: { n: 1 } }]), { name: "TransactionCanceledException" });
-  assert.deepEqual(await reserve(db, args()), { ok: false, reason: "unavailable" });
-  assert.deepEqual(await reserve(db, args({ kind: "text", usd: 0.001 })), { ok: false, reason: "unavailable" });
+  assert.deepEqual(await reserve(db, args()), { ok: false, reason: "busy" });
+  assert.deepEqual(await reserve(db, args({ kind: "text", usd: 0.001 })), { ok: false, reason: "busy" });
   // Throttling on the write.
   const throttled = dynamoDb({
     client: { async send(cmd) { if (cmd.constructor.name === "GetCommand") return {}; throw Object.assign(new Error("slow down"), { name: "ThrottlingException" }); } },
     table: "t",
     clock: clock(),
+    sleep: async () => {},
   });
-  assert.deepEqual(await reserve(throttled, args()), { ok: false, reason: "unavailable" });
+  assert.deepEqual(await reserve(throttled, args()), { ok: false, reason: "busy" });
 
   // A failed settle never throws: it says so, and an over-reserve still tries to trip the meter.
   const puts = [];

@@ -28,6 +28,9 @@ export function respond({ status, body, headers = {}, cookies } = {}) {
 /** The platform's errors: a fixed sentence, never a detail from the failure. */
 export const failure = (status, error) => respond({ status, body: { error } });
 
+/** 503 "busy": the platform is fine but the table was busy a moment; the same request, tried again, will most likely work. Not "AI is off". */
+export const busy = () => respond({ status: 503, body: { error: "busy" }, headers: { "retry-after": "1" } });
+
 /** The viewer's IP from CloudFront-Viewer-Address ("ip:port", IPv6 too), or null. */
 export function viewerIp(value) {
   if (typeof value !== "string") return null;

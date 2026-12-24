@@ -29,6 +29,7 @@
 //
 // scan reads the whole table, so only the purge script (scripts/purge-app.mjs)
 // uses it; the Lambda's role can't.
+import { log } from "./log.mjs";
 import {
   BatchWriteCommand,
   DeleteCommand,
@@ -38,6 +39,40 @@ import {
   ScanCommand,
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
+
+// Why a transaction can fail without having changed anything, and so may be tried again.
+// DynamoDB cancels a transaction (TransactionCanceledException) whose items another
+// transaction is writing at that instant (TransactionConflict), or that it has no
+// capacity for (ThrottlingError, ProvisionedThroughputExceeded). A cancelled transaction
+// applied nothing. The same holds for a request refused before it ran (the names below).
+// A timeout, a 5xx or a dropped connection says nothing about whether it ran, so those are
+// never retried here.
+const RETRY_CANCEL_CODES = new Set(["TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"]);
+const RETRY_REFUSED_NAMES = new Set(["ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded"]);
+// Total tries (the first and the retries) and the longest wait: full jitter, 25 ms doubling, capped.
+export const WRITE_ATTEMPTS = 6;
+const BACKOFF_BASE_MS = 25;
+const BACKOFF_CAP_MS = 400;
+
+/**
+ * True when `err` is a DynamoDB refusal that left nothing changed and is only about contention or capacity.
+ * Only when the SDK made one attempt: it reuses the request (and its ClientRequestToken) for its own
+ * retries, and an earlier attempt that timed out or got a 5xx may have been applied, so after
+ * a second attempt a "throttled" or "cancelled" answer says nothing about the first. Such an error
+ * is thrown, as it was before retries existed (`$metadata.attempts`; absent means one).
+ */
+export function isBusy(err) {
+  if ((err?.$metadata?.attempts ?? 1) > 1) return false;
+  if (RETRY_REFUSED_NAMES.has(err?.name)) return true;
+  if (err?.name !== "TransactionCanceledException") return false;
+  const codes = (err.CancellationReasons ?? []).map((r) => r?.Code).filter((c) => c && c !== "None");
+  // Some item hit contention. Any other reason beside it (a ConditionalCheckFailed) is not
+  // final either: the next try reads the items afresh. An unknown reason (a validation error,
+  // a size limit) is never retried.
+  return codes.some((c) => RETRY_CANCEL_CODES.has(c)) && codes.every((c) => RETRY_CANCEL_CODES.has(c) || c === "ConditionalCheckFailed");
+}
+
+const sleepMs = (ms) => new Promise((res) => setTimeout(res, ms));
 
 const isLive = (item, now) => item.expires_at === undefined || item.expires_at > now;
 
@@ -84,8 +119,13 @@ function checkOps(ops) {
   }
 }
 
-export function dynamoDb({ client, table, clock }) {
+/**
+ * `sleep(ms)` and `random()` are for tests. `onRetry({ attempt })` defaults to one log line
+ * (reason "store_busy", outcome "retried"): no key, no item, nothing a player wrote.
+ */
+export function dynamoDb({ client, table, clock, sleep = sleepMs, random = Math.random, onRetry }) {
   const now = () => clock.now();
+  const noteRetry = onRetry ?? (() => log({ at: new Date(now() * 1000).toISOString(), call: "db write", outcome: "retried", reason: "store_busy" }));
 
   async function get(pk, sk) {
     checkKey(pk, sk);
@@ -214,15 +254,23 @@ export function dynamoDb({ client, table, clock }) {
       if (conds.length) update.ConditionExpression = conds.join(" AND ");
       items.push({ Update: update });
     }
-    try {
-      await client.send(new TransactWriteCommand({ TransactItems: items }));
-      return true;
-    } catch (e) {
-      if (e?.name === "TransactionCanceledException") {
-        const codes = (e.CancellationReasons ?? []).map((r) => r.Code).filter((c) => c && c !== "None");
-        if (codes.length > 0 && codes.every((c) => c === "ConditionalCheckFailed")) return false;
+    // Each pass is one whole transaction: it applies every op or none, and a pass that
+    // is retried was cancelled, so it changed nothing. Every pass checks the caps against
+    // what is stored then, so a retry can neither count twice nor pass a cap.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await client.send(new TransactWriteCommand({ TransactItems: items }));
+        return true;
+      } catch (e) {
+        if (e?.name === "TransactionCanceledException") {
+          const codes = (e.CancellationReasons ?? []).map((r) => r.Code).filter((c) => c && c !== "None");
+          if (codes.length > 0 && codes.every((c) => c === "ConditionalCheckFailed")) return false;
+        }
+        if (!isBusy(e)) throw e;
+        if (attempt >= WRITE_ATTEMPTS) throw e;
+        noteRetry({ attempt });
+        await sleep(Math.floor(random() * Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt)));
       }
-      throw e;
     }
   }
 

@@ -19822,6 +19822,8 @@ var REASONS = /* @__PURE__ */ new Set([
   // the player's own records couldn't all be read; the moot list kept the follows order, or what was read
   "store_failed",
   // a table or bucket write failed
+  "store_busy",
+  // the table was busy (a transaction conflict or throttling) and the write was tried again; as a failure, it stayed busy through every try
   "revoke_failed",
   // signing the token out failed (best effort)
   "avatar_unavailable",
@@ -20389,6 +20391,7 @@ function respond({ status, body, headers = {}, cookies } = {}) {
   return res;
 }
 var failure = (status, error) => respond({ status, body: { error } });
+var busy = () => respond({ status: 503, body: { error: "busy" }, headers: { "retry-after": "1" } });
 function viewerIp(value) {
   if (typeof value !== "string") return null;
   const m = /^(.+):(\d{1,5})$/.exec(value.trim());
@@ -20976,6 +20979,229 @@ function registerMedia(platform) {
 
 // src/meter.mjs
 import { randomUUID } from "node:crypto";
+
+// src/db.mjs
+import {
+  BatchWriteCommand,
+  DeleteCommand,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  ScanCommand,
+  TransactWriteCommand
+} from "@aws-sdk/lib-dynamodb";
+var RETRY_CANCEL_CODES = /* @__PURE__ */ new Set(["TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"]);
+var RETRY_REFUSED_NAMES = /* @__PURE__ */ new Set(["ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded"]);
+var WRITE_ATTEMPTS = 6;
+var BACKOFF_BASE_MS = 25;
+var BACKOFF_CAP_MS = 400;
+function isBusy(err) {
+  if ((err?.$metadata?.attempts ?? 1) > 1) return false;
+  if (RETRY_REFUSED_NAMES.has(err?.name)) return true;
+  if (err?.name !== "TransactionCanceledException") return false;
+  const codes = (err.CancellationReasons ?? []).map((r) => r?.Code).filter((c) => c && c !== "None");
+  return codes.some((c) => RETRY_CANCEL_CODES.has(c)) && codes.every((c) => RETRY_CANCEL_CODES.has(c) || c === "ConditionalCheckFailed");
+}
+var sleepMs = (ms) => new Promise((res) => setTimeout(res, ms));
+var isLive = (item, now2) => item.expires_at === void 0 || item.expires_at > now2;
+function checkPrefix(p) {
+  if (typeof p !== "string" || p === "") throw new TypeError("scan needs a non-empty pkPrefix");
+}
+function checkKey(pk, sk) {
+  if (typeof pk !== "string" || pk === "" || typeof sk !== "string" || sk === "") {
+    throw new TypeError("pk and sk must be non-empty strings");
+  }
+}
+function checkLimit(limit) {
+  if (limit !== void 0 && !(Number.isSafeInteger(limit) && limit >= 1)) {
+    throw new TypeError("limit must be an integer of at least 1");
+  }
+}
+function checkOps(ops) {
+  if (!Array.isArray(ops) || ops.length === 0) throw new TypeError("addWithCaps needs at least one op");
+  if (ops.length > 100) throw new RangeError("addWithCaps takes at most 100 ops");
+  const seen = /* @__PURE__ */ new Set();
+  for (const op of ops) {
+    checkKey(op.pk, op.sk);
+    const id = JSON.stringify([op.pk, op.sk]);
+    if (seen.has(id)) throw new Error("addWithCaps: two ops on the same item");
+    seen.add(id);
+    const add = op.add ?? {};
+    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0) throw new TypeError("addWithCaps: each op needs an add or a set");
+    for (const [f, v] of Object.entries(add)) {
+      if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
+      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
+    }
+    for (const [f, v] of Object.entries(op.caps ?? {})) {
+      if (!(f in add)) throw new TypeError(`addWithCaps: cap on ${f} without an add`);
+      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: caps.${f} must be an integer`);
+    }
+    for (const f of Object.keys(op.set ?? {})) {
+      if (f === "pk" || f === "sk" || f in add) throw new TypeError(`addWithCaps: cannot set ${f}`);
+    }
+  }
+}
+function dynamoDb({ client, table, clock, sleep = sleepMs, random = Math.random, onRetry }) {
+  const now2 = () => clock.now();
+  const noteRetry = onRetry ?? (() => log({ at: new Date(now2() * 1e3).toISOString(), call: "db write", outcome: "retried", reason: "store_busy" }));
+  async function get2(pk, sk) {
+    checkKey(pk, sk);
+    const r = await client.send(new GetCommand({ TableName: table, Key: { pk, sk }, ConsistentRead: true }));
+    return r.Item && isLive(r.Item, now2()) ? r.Item : null;
+  }
+  async function put(item, { ifAbsent = false } = {}) {
+    checkKey(item?.pk, item?.sk);
+    const input = { TableName: table, Item: item };
+    if (ifAbsent) {
+      input.ConditionExpression = "attribute_not_exists(pk) OR expires_at <= :now";
+      input.ExpressionAttributeValues = { ":now": now2() };
+    }
+    try {
+      await client.send(new PutCommand(input));
+      return true;
+    } catch (e) {
+      if (ifAbsent && e?.name === "ConditionalCheckFailedException") return false;
+      throw e;
+    }
+  }
+  async function query(pk, { skPrefix, limit } = {}) {
+    checkKey(pk, "x");
+    checkLimit(limit);
+    const out = [];
+    let start;
+    do {
+      const names = { "#pk": "pk" };
+      const values = { ":pk": pk };
+      let key = "#pk = :pk";
+      if (skPrefix) {
+        names["#sk"] = "sk";
+        values[":p"] = skPrefix;
+        key += " AND begins_with(#sk, :p)";
+      }
+      const input = {
+        TableName: table,
+        KeyConditionExpression: key,
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+        ConsistentRead: true,
+        ExclusiveStartKey: start
+      };
+      if (limit !== void 0) input.Limit = limit - out.length;
+      const r = await client.send(new QueryCommand(input));
+      const t = now2();
+      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
+      start = r.LastEvaluatedKey;
+    } while (start && (limit === void 0 || out.length < limit));
+    return limit === void 0 ? out : out.slice(0, limit);
+  }
+  async function del(pk, sk) {
+    checkKey(pk, sk);
+    await client.send(new DeleteCommand({ TableName: table, Key: { pk, sk } }));
+  }
+  async function deletePartition(pk, { keep } = {}) {
+    checkKey(pk, "x");
+    let count = 0;
+    let start;
+    do {
+      const r = await client.send(new QueryCommand({
+        TableName: table,
+        KeyConditionExpression: "#pk = :pk",
+        ExpressionAttributeNames: { "#pk": "pk", "#sk": "sk" },
+        ExpressionAttributeValues: { ":pk": pk },
+        ProjectionExpression: "#pk, #sk",
+        ConsistentRead: true,
+        ExclusiveStartKey: start
+      }));
+      start = r.LastEvaluatedKey;
+      const keys = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
+      for (let i = 0; i < keys.length; i += 25) {
+        let pending = keys.slice(i, i + 25).map((Key2) => ({ DeleteRequest: { Key: Key2 } }));
+        for (let attempt = 0; pending.length > 0; attempt++) {
+          if (attempt >= 8) throw new Error("deletePartition: DynamoDB kept returning unprocessed deletes");
+          if (attempt > 0) await new Promise((res) => setTimeout(res, 25 * 2 ** attempt));
+          const b = await client.send(new BatchWriteCommand({ RequestItems: { [table]: pending } }));
+          pending = b.UnprocessedItems?.[table] ?? [];
+        }
+        count += Math.min(25, keys.length - i);
+      }
+    } while (start);
+    return count;
+  }
+  async function addWithCaps(ops) {
+    checkOps(ops);
+    const items = [];
+    for (const op of ops) {
+      const names = {};
+      const values = {};
+      const adds = [];
+      const sets = [];
+      const conds = [];
+      let n = 0;
+      for (const [f, v] of Object.entries(op.add ?? {})) {
+        const i = n++;
+        names[`#a${i}`] = f;
+        values[`:a${i}`] = v;
+        adds.push(`#a${i} :a${i}`);
+        const cap = op.caps?.[f];
+        if (cap !== void 0) {
+          values[`:c${i}`] = cap - v;
+          conds.push(v <= cap ? `(attribute_not_exists(#a${i}) OR #a${i} <= :c${i})` : `#a${i} <= :c${i}`);
+        }
+      }
+      for (const [f, v] of Object.entries(op.set ?? {})) {
+        const i = n++;
+        names[`#s${i}`] = f;
+        values[`:s${i}`] = v;
+        sets.push(`#s${i} = :s${i}`);
+      }
+      if (op.exists === true) {
+        names["#pk"] = "pk";
+        conds.unshift("attribute_exists(#pk)");
+      }
+      const update = { TableName: table, Key: { pk: op.pk, sk: op.sk }, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
+      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : ""].filter(Boolean).join(" ");
+      if (conds.length) update.ConditionExpression = conds.join(" AND ");
+      items.push({ Update: update });
+    }
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await client.send(new TransactWriteCommand({ TransactItems: items }));
+        return true;
+      } catch (e) {
+        if (e?.name === "TransactionCanceledException") {
+          const codes = (e.CancellationReasons ?? []).map((r) => r.Code).filter((c) => c && c !== "None");
+          if (codes.length > 0 && codes.every((c) => c === "ConditionalCheckFailed")) return false;
+        }
+        if (!isBusy(e)) throw e;
+        if (attempt >= WRITE_ATTEMPTS) throw e;
+        noteRetry({ attempt });
+        await sleep(Math.floor(random() * Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt)));
+      }
+    }
+  }
+  async function scan({ pkPrefix } = {}) {
+    checkPrefix(pkPrefix);
+    const out = [];
+    let start;
+    do {
+      const r = await client.send(new ScanCommand({
+        TableName: table,
+        FilterExpression: "begins_with(#pk, :p)",
+        ExpressionAttributeNames: { "#pk": "pk" },
+        ExpressionAttributeValues: { ":p": pkPrefix },
+        ConsistentRead: true,
+        ExclusiveStartKey: start
+      }));
+      const t = now2();
+      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
+      start = r.LastEvaluatedKey;
+    } while (start);
+    return out;
+  }
+  return { get: get2, put, query, delete: del, deletePartition, addWithCaps, scan };
+}
+
+// src/meter.mjs
 var RESERVE_OUTPUT_TOKENS = Object.freeze({ low: 2e3, medium: 8e3, high: 25e3, xhigh: 5e4, max: 1e5 });
 var TEXT_IMAGE_INPUT_TOKENS = 1500;
 var REFERENCE_IMAGE_INPUT_TOKENS = 8e3;
@@ -21080,6 +21306,7 @@ function meterKeys({ app, did, day: day2, month }) {
   };
 }
 var UNAVAILABLE = Object.freeze({ ok: false, reason: "unavailable" });
+var BUSY = Object.freeze({ ok: false, reason: "busy" });
 async function reserve(db, { app, did, kind, usd, caps, day: day2, month } = {}) {
   const capsMicro = checkCaps(caps);
   const keys = meterKeys({ app, did, day: day2, month });
@@ -21104,8 +21331,8 @@ async function reserve(db, { app, did, kind, usd, caps, day: day2, month } = {})
       const day3 = await db.get(keys.player.pk, keys.player.sk);
       return { ok: false, reason: (day3?.[count] ?? 0) + 1 > COUNT_CEILING[kind] ? "count" : "budget" };
     }
-  } catch {
-    return UNAVAILABLE;
+  } catch (err) {
+    return isBusy(err) ? BUSY : UNAVAILABLE;
   }
   const id = randomUUID();
   return { ok: true, id, reservation: { id, app, did, kind, day: day2, month, reserved_micro: micro, keys, settled: false } };
@@ -21441,7 +21668,9 @@ async function releaseShared(db, app, sk, id) {
 }
 var REFUSED = {
   count: () => ({ status: 429, body: { error: "daily limit" } }),
-  budget: () => ({ status: 429, body: { error: "over budget" } })
+  budget: () => ({ status: 429, body: { error: "over budget" } }),
+  // Not "AI is off": the table was busy; the same run, a moment later, will most likely work.
+  busy: () => ({ ...busy(), reason: "store_busy" })
 };
 async function runRecipe(req, deps) {
   const { db, ssm, env } = deps;
@@ -35616,7 +35845,12 @@ function createPlatform(deps) {
           return failure(429, "too many requests");
         }
       }
-    } catch {
+    } catch (err) {
+      if (isBusy(err)) {
+        entry.reason = "store_busy";
+        return busy();
+      }
+      entry.reason = "store_failed";
       return failure(503, "platform unavailable");
     }
     if (!found) return failure(404, "not found");
@@ -35692,208 +35926,6 @@ function createPlatform(deps) {
   registerStore(platform);
   registerErase(platform);
   return platform;
-}
-
-// src/db.mjs
-import {
-  BatchWriteCommand,
-  DeleteCommand,
-  GetCommand,
-  PutCommand,
-  QueryCommand,
-  ScanCommand,
-  TransactWriteCommand
-} from "@aws-sdk/lib-dynamodb";
-var isLive = (item, now2) => item.expires_at === void 0 || item.expires_at > now2;
-function checkPrefix(p) {
-  if (typeof p !== "string" || p === "") throw new TypeError("scan needs a non-empty pkPrefix");
-}
-function checkKey(pk, sk) {
-  if (typeof pk !== "string" || pk === "" || typeof sk !== "string" || sk === "") {
-    throw new TypeError("pk and sk must be non-empty strings");
-  }
-}
-function checkLimit(limit) {
-  if (limit !== void 0 && !(Number.isSafeInteger(limit) && limit >= 1)) {
-    throw new TypeError("limit must be an integer of at least 1");
-  }
-}
-function checkOps(ops) {
-  if (!Array.isArray(ops) || ops.length === 0) throw new TypeError("addWithCaps needs at least one op");
-  if (ops.length > 100) throw new RangeError("addWithCaps takes at most 100 ops");
-  const seen = /* @__PURE__ */ new Set();
-  for (const op of ops) {
-    checkKey(op.pk, op.sk);
-    const id = JSON.stringify([op.pk, op.sk]);
-    if (seen.has(id)) throw new Error("addWithCaps: two ops on the same item");
-    seen.add(id);
-    const add = op.add ?? {};
-    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0) throw new TypeError("addWithCaps: each op needs an add or a set");
-    for (const [f, v] of Object.entries(add)) {
-      if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
-      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
-    }
-    for (const [f, v] of Object.entries(op.caps ?? {})) {
-      if (!(f in add)) throw new TypeError(`addWithCaps: cap on ${f} without an add`);
-      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: caps.${f} must be an integer`);
-    }
-    for (const f of Object.keys(op.set ?? {})) {
-      if (f === "pk" || f === "sk" || f in add) throw new TypeError(`addWithCaps: cannot set ${f}`);
-    }
-  }
-}
-function dynamoDb({ client, table, clock }) {
-  const now2 = () => clock.now();
-  async function get2(pk, sk) {
-    checkKey(pk, sk);
-    const r = await client.send(new GetCommand({ TableName: table, Key: { pk, sk }, ConsistentRead: true }));
-    return r.Item && isLive(r.Item, now2()) ? r.Item : null;
-  }
-  async function put(item, { ifAbsent = false } = {}) {
-    checkKey(item?.pk, item?.sk);
-    const input = { TableName: table, Item: item };
-    if (ifAbsent) {
-      input.ConditionExpression = "attribute_not_exists(pk) OR expires_at <= :now";
-      input.ExpressionAttributeValues = { ":now": now2() };
-    }
-    try {
-      await client.send(new PutCommand(input));
-      return true;
-    } catch (e) {
-      if (ifAbsent && e?.name === "ConditionalCheckFailedException") return false;
-      throw e;
-    }
-  }
-  async function query(pk, { skPrefix, limit } = {}) {
-    checkKey(pk, "x");
-    checkLimit(limit);
-    const out = [];
-    let start;
-    do {
-      const names = { "#pk": "pk" };
-      const values = { ":pk": pk };
-      let key = "#pk = :pk";
-      if (skPrefix) {
-        names["#sk"] = "sk";
-        values[":p"] = skPrefix;
-        key += " AND begins_with(#sk, :p)";
-      }
-      const input = {
-        TableName: table,
-        KeyConditionExpression: key,
-        ExpressionAttributeNames: names,
-        ExpressionAttributeValues: values,
-        ConsistentRead: true,
-        ExclusiveStartKey: start
-      };
-      if (limit !== void 0) input.Limit = limit - out.length;
-      const r = await client.send(new QueryCommand(input));
-      const t = now2();
-      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
-      start = r.LastEvaluatedKey;
-    } while (start && (limit === void 0 || out.length < limit));
-    return limit === void 0 ? out : out.slice(0, limit);
-  }
-  async function del(pk, sk) {
-    checkKey(pk, sk);
-    await client.send(new DeleteCommand({ TableName: table, Key: { pk, sk } }));
-  }
-  async function deletePartition(pk, { keep } = {}) {
-    checkKey(pk, "x");
-    let count = 0;
-    let start;
-    do {
-      const r = await client.send(new QueryCommand({
-        TableName: table,
-        KeyConditionExpression: "#pk = :pk",
-        ExpressionAttributeNames: { "#pk": "pk", "#sk": "sk" },
-        ExpressionAttributeValues: { ":pk": pk },
-        ProjectionExpression: "#pk, #sk",
-        ConsistentRead: true,
-        ExclusiveStartKey: start
-      }));
-      start = r.LastEvaluatedKey;
-      const keys = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
-      for (let i = 0; i < keys.length; i += 25) {
-        let pending = keys.slice(i, i + 25).map((Key2) => ({ DeleteRequest: { Key: Key2 } }));
-        for (let attempt = 0; pending.length > 0; attempt++) {
-          if (attempt >= 8) throw new Error("deletePartition: DynamoDB kept returning unprocessed deletes");
-          if (attempt > 0) await new Promise((res) => setTimeout(res, 25 * 2 ** attempt));
-          const b = await client.send(new BatchWriteCommand({ RequestItems: { [table]: pending } }));
-          pending = b.UnprocessedItems?.[table] ?? [];
-        }
-        count += Math.min(25, keys.length - i);
-      }
-    } while (start);
-    return count;
-  }
-  async function addWithCaps(ops) {
-    checkOps(ops);
-    const items = [];
-    for (const op of ops) {
-      const names = {};
-      const values = {};
-      const adds = [];
-      const sets = [];
-      const conds = [];
-      let n = 0;
-      for (const [f, v] of Object.entries(op.add ?? {})) {
-        const i = n++;
-        names[`#a${i}`] = f;
-        values[`:a${i}`] = v;
-        adds.push(`#a${i} :a${i}`);
-        const cap = op.caps?.[f];
-        if (cap !== void 0) {
-          values[`:c${i}`] = cap - v;
-          conds.push(v <= cap ? `(attribute_not_exists(#a${i}) OR #a${i} <= :c${i})` : `#a${i} <= :c${i}`);
-        }
-      }
-      for (const [f, v] of Object.entries(op.set ?? {})) {
-        const i = n++;
-        names[`#s${i}`] = f;
-        values[`:s${i}`] = v;
-        sets.push(`#s${i} = :s${i}`);
-      }
-      if (op.exists === true) {
-        names["#pk"] = "pk";
-        conds.unshift("attribute_exists(#pk)");
-      }
-      const update = { TableName: table, Key: { pk: op.pk, sk: op.sk }, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
-      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : ""].filter(Boolean).join(" ");
-      if (conds.length) update.ConditionExpression = conds.join(" AND ");
-      items.push({ Update: update });
-    }
-    try {
-      await client.send(new TransactWriteCommand({ TransactItems: items }));
-      return true;
-    } catch (e) {
-      if (e?.name === "TransactionCanceledException") {
-        const codes = (e.CancellationReasons ?? []).map((r) => r.Code).filter((c) => c && c !== "None");
-        if (codes.length > 0 && codes.every((c) => c === "ConditionalCheckFailed")) return false;
-      }
-      throw e;
-    }
-  }
-  async function scan({ pkPrefix } = {}) {
-    checkPrefix(pkPrefix);
-    const out = [];
-    let start;
-    do {
-      const r = await client.send(new ScanCommand({
-        TableName: table,
-        FilterExpression: "begins_with(#pk, :p)",
-        ExpressionAttributeNames: { "#pk": "pk" },
-        ExpressionAttributeValues: { ":p": pkPrefix },
-        ConsistentRead: true,
-        ExclusiveStartKey: start
-      }));
-      const t = now2();
-      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
-      start = r.LastEvaluatedKey;
-    } while (start);
-    return out;
-  }
-  return { get: get2, put, query, delete: del, deletePartition, addWithCaps, scan };
 }
 
 // src/handler.mjs

@@ -116,7 +116,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { playerPk, sharedPk } from "./app.mjs";
 import { HIDDEN_PREFIX, playerPosts, resolveRef } from "./bsky.mjs";
 import { NAME_RE, loadManifest } from "./config.mjs";
-import { failure } from "./http.mjs";
+import { busy, failure } from "./http.mjs";
 import { log } from "./log.mjs";
 import {
   MEDIA_ID_RE,
@@ -384,6 +384,8 @@ async function releaseShared(db, app, sk, id) {
 const REFUSED = {
   count: () => ({ status: 429, body: { error: "daily limit" } }),
   budget: () => ({ status: 429, body: { error: "over budget" } }),
+  // Not "AI is off": the table was busy; the same run, a moment later, will most likely work.
+  busy: () => ({ ...busy(), reason: "store_busy" }),
 };
 
 async function runRecipe(req, deps) {

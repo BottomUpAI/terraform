@@ -21,6 +21,7 @@ export const REASONS = new Set([
   "relationships_failed", // a public getRelationships read (blocks) failed
   "closeness_unavailable", // the player's own records couldn't all be read; the moot list kept the follows order, or what was read
   "store_failed", // a table or bucket write failed
+  "store_busy", // the table was busy (a transaction conflict or throttling) and the write was tried again; as a failure, it stayed busy through every try
   "revoke_failed", // signing the token out failed (best effort)
   "avatar_unavailable", // a reference "avatar" job had no avatar the edit call takes (none, a GIF, or a failed read); it drew from the prompt alone
   "refused", // OpenAI refused a job's request on its content (a fixed error code); the job failed
