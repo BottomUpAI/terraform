@@ -20209,12 +20209,16 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts2.count, added: counts2.added, removed: counts2.removed, files: extra.file_outcomes?.join(",") });
     return { ...result, outcome, ...reason ? { reason } : {}, ...counts2 };
   };
+  const superseded = () => {
+    log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: "audience_superseded" });
+    return { ...result, outcome: "superseded" };
+  };
   const removeDropped = async (otherNow = /* @__PURE__ */ new Set()) => {
     if (files.length === 0 || !prevMembers || !files.every((f) => fileRes.get(f.key).outcome === "ok")) return 0;
     const prevSet2 = new Set(Array.isArray(prevMembers.dids) ? prevMembers.dids : []);
     const setItem = await db.get(audiencePk(app), FILE_SET_SK);
     const fg = (x) => JSON.stringify(Object.entries(x ?? {}).sort());
-    if (!setItem || setItem.sig !== sourcesSig(spec) || fg(setItem.file_gen) !== fg(prevMembers.file_gen) || !Array.isArray(setItem.dids)) return 0;
+    if (!setItem || setItem.sig !== sourcesSig(spec) || setItem.rev !== prevMembers.fset_rev || fg(setItem.file_gen) !== fg(prevMembers.file_gen) || !Array.isArray(setItem.dids)) return 0;
     const was = new Set(setItem.dids);
     const fileNow = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
     const gone = [...was].filter((x) => prevSet2.has(x) && !fileNow.has(x) && !otherNow.has(x));
@@ -20253,7 +20257,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
       if (!unblock && prevDenied?.sig === blocksSig(spec) && Array.isArray(prevDenied.dids)) {
         for (const d of prevDenied.dids) if (!kept2.has(d)) kept2.add(d), freed++;
       }
-      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(kept2), count: kept2.size, sig: blocksSig(spec), built_at: at });
+      if (!await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(kept2), count: kept2.size, sig: blocksSig(spec), built_at: at, rev: (prevDenied?.rev ?? 0) + 1 }, { ifRev: prevDenied?.rev ?? null })) return superseded();
       deniedCount = kept2.size;
       if (freed > 0) blocksTrouble = ["held", "audience_shrunk", { denied: kept2.size, denied_would_free: freed }];
       deniedHeld = blocksTrouble;
@@ -20261,12 +20265,13 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     }
   }
   let fileDeniedCount;
+  let denyHold = null;
   if (files.length > 0) {
     const read3 = files.filter((f) => fileRes.get(f.key).deny);
     const fresh = new Set(read3.flatMap((f) => [...fileRes.get(f.key).deny]));
     if (spec.owner_did) fresh.delete(spec.owner_did);
     const prevFD = await db.get(audiencePk(app), FILE_DENIED_SK);
-    const prevIds = Array.isArray(prevFD?.dids) ? prevFD.dids : [];
+    const prevIds = Array.isArray(prevFD?.dids) ? prevFD.dids.filter((x) => x !== spec.owner_did) : [];
     if (read3.length > 0) {
       const kept2 = new Set(fresh);
       let freed = 0;
@@ -20277,13 +20282,12 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
       const grew = [...fresh].filter((x) => !had.has(x)).length;
       const room = Math.max(FILE_DENY_GROWTH, Math.ceil(prevIds.length * 0.1));
       if (grew > room && !accept && !unblock) {
-        const h = ["held", "audience_growth", { file_denied_would_add: grew, ...prevFD ? { file_denied: prevIds.length } : {} }];
-        return finish2(h[0], h[1], { ...deniedCount === void 0 ? {} : { denied: deniedCount }, ...h[2] });
-      }
-      if (kept2.size > MAX_FILE_DENIED) {
+        denyHold = { file_denied_would_add: grew, ...prevFD ? { file_denied: prevIds.length } : {} };
+        fileDeniedCount = prevFD ? prevIds.length : void 0;
+      } else if (kept2.size > MAX_FILE_DENIED) {
         if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept2.size }];
       } else {
-        await db.put({ pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept2), count: kept2.size, built_at: at });
+        if (!await db.put({ pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept2), count: kept2.size, built_at: at, rev: (prevFD?.rev ?? 0) + 1 }, { ifRev: prevFD?.rev ?? null })) return superseded();
         fileDeniedCount = kept2.size;
         if (freed > 0 && read3.length === files.length) {
           const h = ["held", "audience_shrunk", { file_denied_would_free: freed }];
@@ -20312,9 +20316,11 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   const removed = prev ? [...prevSet].filter((d) => !union.has(d)).length : 0;
   const perAdded = perSource.map((s) => [...s].filter((d) => !prevSet.has(d)).length);
   const info = { ...blockCounts, count: union.size, added, removed, per_source: counts, per_added: perAdded };
+  const tripped = (i) => perAdded[i] > spec.max_add || sameSources && prev.per_source[i] > 0 && (counts[i] === 0 || prev.per_source[i] >= 10 && counts[i] < Math.ceil(prev.per_source[i] * SHRINK_FLOOR));
   const heldKeepingRemovals = async (reason, over) => {
     const others = spec.sources.map((s, i) => s.kind === "file" ? -1 : i).filter((i) => i >= 0);
-    const otherTripped = others.length > 0 && (reason !== "audience_growth" || over.accept_refused === true || others.some((i) => perAdded[i] > spec.max_add));
+    const anyTripped = spec.sources.some((_, i) => tripped(i));
+    const otherTripped = others.some(tripped) || others.length > 0 && !anyTripped && reason !== "audience_growth" || others.length > 0 && over.accept_refused === true;
     let removedNow = 0;
     if (files.length > 0 && !otherTripped) removedNow = await removeDropped(new Set(others.flatMap((i) => [...perSource[i]])));
     return finish2("held", reason, { ...over, ...files.length > 0 ? { removed_now: removedNow } : {} });
@@ -20331,15 +20337,18 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     if (perAdded.some((n) => n > spec.max_add) || added > spec.max_add * 2) return heldKeepingRemovals("audience_growth", info);
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return heldKeepingRemovals("audience_shrunk", info);
+  if (denyHold) return heldKeepingRemovals("audience_growth", { ...info, ...denyHold });
   const fileGen = files.length > 0 ? Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) : void 0;
+  const rev = (prev?.rev ?? 0) + 1;
   const stored = await db.put(
-    { pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, rev: (prev?.rev ?? 0) + 1, ...fileGen ? { file_gen: fileGen } : {} },
+    { pk: audiencePk(app), sk: MEMBERS_SK, dids: sorted(union), count: union.size, sig, per_source: counts, built_at: at, rev, ...fileGen ? { file_gen: fileGen, fset_rev: rev } : {} },
     { ifRev: prev?.rev ?? null }
   );
-  if (!stored) return finish2("failed", "store_failed", info);
+  if (!stored) return superseded();
   if (files.length > 0) {
     const named = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
-    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, sig, file_gen: fileGen, built_at: at });
+    const curSet = await db.get(audiencePk(app), FILE_SET_SK);
+    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, sig, file_gen: fileGen, built_at: at, rev }, { ifRev: curSet?.rev ?? null });
   }
   if (deniedHeld) return finish2(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish2("ok", void 0, info);

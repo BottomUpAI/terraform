@@ -716,3 +716,152 @@ test("a file's deny that grows by more than 25 (or 10%) in one refresh is held, 
   stored.members.add(OWNER);
   assert.equal(withAudience({ allowlist: new Set([OWNER]) }, sp, stored).allowlist.has(OWNER), true);
 });
+
+// --- Review round 3 ---------------------------------------------------------------------------------------
+
+const stalled = (s, sk) => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  let hit = false;
+  const db = { ...s.db, put: async (i, o) => (i.sk === sk && !hit && ((hit = true), await gate), s.db.put(i, o)) };
+  return { db, release: () => release() };
+};
+const tick = () => new Promise((r) => setTimeout(r, 20));
+
+test("ADV1: a deny-growth hold still removes the person the file dropped, and its status carries the count an accept needs", async (t) => {
+  const s = await seeded(t);
+  put(s, file(range(1, 20), { deny: range(300, 330), generated_at: iso(NOW - 60) }));
+  const r = await refresh(s);
+  assert.equal(r.outcome, "held");
+  assert.equal(r.reason, "audience_growth");
+  assert.equal(r.file_denied_would_add, 30);
+  assert.equal(r.count, 19, "the count to give as expect_count");
+  assert.equal(r.removed_now, 1);
+  assert.deepEqual(await members(s), range(1, 20));
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 0, "the deny itself waits");
+  assert.equal((await refresh(s, { accept: true, expectCount: r.count })).outcome, "ok");
+  assert.equal((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).count, 30);
+});
+
+test("a deny-growth hold in a mixed config still removes a person only the file had (no other source tripped), and none when a list did", async (t) => {
+  silent(t);
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const sp = parseAudience({ lists: [L], audience_files: [KEY] }, APP);
+  const s = setup(file(range(0, 10)));
+  s.deps.bsky = { get: async () => ({ items: range(50, 60).map((did) => ({ subject: { did } })) }) };
+  await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  put(s, file(range(1, 10), { deny: range(300, 330), generated_at: iso(NOW - 60) }));
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.reason, "audience_growth");
+  assert.equal(r.removed_now, 1);
+  // A list that shrank to nothing trips the hold: no removal.
+  s.deps.bsky = { get: async () => ({ items: [] }) };
+  put(s, file(range(2, 10), { deny: range(300, 330), generated_at: iso(NOW - 50) }));
+  const q = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(q.removed_now, 0);
+});
+
+test("ADV2: a stalled scheduled refresh can't revert an accept_unblock of the file deny; it is superseded, not failed", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 20), { deny: [d(500)] }));
+  await refresh(s);
+  put(s, file(range(0, 20), { deny: [], generated_at: iso(NOW - 60) }));
+  const st = stalled(s, FILE_DENIED_SK);
+  const B = refreshApp({ ...s.deps, db: st.db }, APP, spec(), { sleep: noSleep });
+  await tick();
+  await refresh(s, { unblock: true });
+  assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, []);
+  const okStatus = await status(s);
+  st.release();
+  const b = await B;
+  assert.equal(b.outcome, "superseded");
+  assert.deepEqual((await s.db.get(audiencePk(APP), FILE_DENIED_SK)).dids, [], "the unblock survived");
+  assert.deepEqual(await status(s), okStatus, "the winner's status stands");
+});
+
+test("a stalled refresh can't revert an accept_unblock of the block lists' denied set either", async (t) => {
+  silent(t);
+  const OWNER = d(9000);
+  const B1 = `at://${OWNER}/app.bsky.graph.list/b1`;
+  const sp = parseAudience({ lists: [`at://${d(9001)}/app.bsky.graph.list/l1`], block_lists: [B1], owner_did: OWNER }, APP);
+  const db = memoryDb({ clock: fixedClock(NOW) });
+  let denied = [d(1), d(2)];
+  const bsky = { get: async (nsid, p) => ({ items: (p.list === B1 ? denied : range(0, 5)).map((did) => ({ subject: { did } })) }) };
+  const deps = { db, bsky, clock: fixedClock(NOW) };
+  await refreshApp(deps, APP, sp, { sleep: noSleep });
+  denied = [d(2)];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  let hit = false;
+  const slow = { ...db, put: async (i, o) => (i.sk === "denied" && !hit && ((hit = true), await gate), db.put(i, o)) };
+  const A = refreshApp({ ...deps, db: slow }, APP, sp, { sleep: noSleep });
+  await tick();
+  await refreshApp(deps, APP, sp, { sleep: noSleep, accept: true, expectCount: 5, unblock: true });
+  assert.deepEqual((await db.get(audiencePk(APP), "denied")).dids, [d(2)]);
+  release();
+  assert.equal((await A).outcome, "superseded");
+  assert.deepEqual((await db.get(audiencePk(APP), "denied")).dids, [d(2)]);
+});
+
+test("ADV3: an accept that wins a race against a slow refresh keeps its ok status, and the slow one is superseded (no fail_streak)", async (t) => {
+  silent(t);
+  const s = await seeded(t);
+  put(s, file(range(0, 22), { generated_at: iso(NOW - 60) }));
+  const st = stalled(s, MEMBERS_SK);
+  const B = refreshApp({ ...s.deps, db: st.db }, APP, spec(), { sleep: noSleep });
+  await tick();
+  assert.equal((await refresh(s, { accept: true, expectCount: 22 })).outcome, "ok");
+  st.release();
+  const b = await B;
+  assert.equal(b.outcome, "superseded");
+  const stt = await status(s);
+  assert.equal(stt.outcome, "ok");
+  assert.equal(stt.fail_streak, 0);
+  assert.equal((await members(s)).length, 22);
+});
+
+test("ADV4: an owner DID that an earlier version stored in filedenied is not a hold every hour", async (t) => {
+  silent(t);
+  const OWNER = d(9000);
+  const sp = parseAudience({ audience_files: [KEY], block_lists: [`at://${OWNER}/app.bsky.graph.list/b1`], owner_did: OWNER }, APP);
+  const s = setup(file(range(0, 5), { deny: [OWNER] }));
+  s.deps.bsky = { get: async () => ({ items: [] }) };
+  await s.db.put({ pk: audiencePk(APP), sk: FILE_DENIED_SK, dids: [OWNER], count: 1, built_at: NOW - 9 }); // legacy: no rev
+  const r1 = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  const r2 = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r1.outcome, "ok");
+  assert.equal(r2.outcome, "ok");
+});
+
+test("ADV6: a late fileset write from an older refresh can't flip the tie: removals still work afterwards", async (t) => {
+  silent(t);
+  const s = setup(file(range(0, 20)));
+  await refresh(s);
+  put(s, file(range(0, 22), { generated_at: iso(NOW - 120) }));
+  const st = stalled(s, FILE_SET_SK);
+  const A = refreshApp({ ...s.deps, db: st.db }, APP, spec(), { sleep: noSleep });
+  await tick();
+  put(s, file(range(0, 23), { generated_at: iso(NOW - 60) }));
+  await refresh(s);
+  st.release();
+  await A;
+  const m = await s.db.get(audiencePk(APP), MEMBERS_SK);
+  const fs = await s.db.get(audiencePk(APP), FILE_SET_SK);
+  assert.equal(fs.rev, m.fset_rev, "the fileset is the newer list's");
+  assert.equal(fs.count, 23);
+  put(s, file([...range(1, 23), ...range(700, 730)].sort(), { generated_at: iso(NOW - 30) }));
+  assert.equal((await refresh(s)).removed_now, 1);
+});
+
+test("a mixed config's hold that only the file caused (its shrink) is not blamed on a list, and removals still obey the writer-fault bound", async (t) => {
+  silent(t);
+  const L = `at://${d(9001)}/app.bsky.graph.list/l1`;
+  const sp = parseAudience({ lists: [L], audience_files: [KEY] }, APP);
+  const s = setup(file(range(0, 40)));
+  s.deps.bsky = { get: async () => ({ items: range(50, 60).map((did) => ({ subject: { did } })) }) };
+  await refreshApp(s.deps, APP, sp, { sleep: noSleep, accept: true, expectCount: 50 });
+  put(s, file(range(0, 24), { generated_at: iso(NOW - 60) }));
+  const r = await refreshApp(s.deps, APP, sp, { sleep: noSleep });
+  assert.equal(r.reason, "audience_shrunk");
+  assert.equal(r.removed_now, 0, "the file shrank under 70%: a likely writer fault waits for the accept");
+});
