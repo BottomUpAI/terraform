@@ -93,6 +93,18 @@ test("a config with data_apps:[12] does not take the main platform down: other a
   assert.ok(data.status >= 400 && data.status < 500, `data on the main Lambda is refused (${data.status})`);
 });
 
+test("a config with a bad data_registry or data_deny does not take the main platform down either", async () => {
+  const baseline = testPlatform({ config: testConfig() }).platform;
+  for (const extra of [{ data_registry: "yes" }, { data_deny: [12] }, { data_registry: 1, data_deny: "x", data_apps: [] }]) {
+    const { platform } = testPlatform({ config: testConfig(extra) });
+    const me = await platform.handle(request({ path: "/_platform/v1/me" }));
+    assert.equal(me.status, 401, JSON.stringify(extra));
+    for (const path of ["/_platform/v1/auth/login", "/_platform/v1/store", "/_platform/v1/ai/budget"]) {
+      assert.equal((await platform.handle(request({ path }))).status, (await baseline.handle(request({ path }))).status, path);
+    }
+  }
+});
+
 test("the main Lambda on a data-only app: every platform route fails closed, none crashes", async () => {
   const manifest = Buffer.from(JSON.stringify(base(["data.quakes"])));
   const { platform } = testPlatform({ manifest });
