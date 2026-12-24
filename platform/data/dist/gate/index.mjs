@@ -1376,12 +1376,12 @@ function checkConfig(c) {
   if (c.data_apps !== void 0) nameList(c.data_apps) ? dataApps = c.data_apps : dataAppsOk = false;
   if (c.data_deny !== void 0) nameList(c.data_deny) ? dataDeny = c.data_deny : dataAppsOk = false;
   if (c.data_registry !== void 0) typeof c.data_registry === "boolean" ? dataRegistry = c.data_registry : dataAppsOk = false;
-  for (const k of Object.keys(c)) if (/^data(_|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
+  for (const k of Object.keys(c)) if (/^data([_-]|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
   return {
     platform_enabled: c.platform_enabled,
     apps,
-    data_apps: Object.freeze([...dataApps]),
-    data_deny: Object.freeze([...dataDeny]),
+    data_apps: Object.freeze(dataAppsOk ? [...dataApps] : []),
+    data_deny: Object.freeze(dataAppsOk ? [...dataDeny] : []),
     data_registry: dataRegistry && dataAppsOk,
     data_apps_ok: dataAppsOk
   };
@@ -1644,7 +1644,7 @@ function createGate(deps) {
     const now = nowMs();
     lookup.tokens = Math.min(LOOKUP_BURST, lookup.tokens + Math.max(0, now - lookup.at) / 1e3 * LOOKUP_PER_SECOND);
     lookup.at = now;
-    if (lookup.tokens < 1) return false;
+    if (!(lookup.tokens >= 1)) return false;
     lookup.tokens -= 1;
     return true;
   };
@@ -1776,7 +1776,6 @@ function createGate(deps) {
     if (status === "data_config_bad") return fail(503, "platform unavailable", entry, "data_unavailable");
     if (status === "denied") return fail(403, "data not enabled", entry, "data_denied");
     if (status === "not_listed") return fail(403, "data not enabled", entry, "data_not_enabled");
-    entry.via = status === "ok" ? "listed" : "registry";
     const source = catalog.sources.get(id);
     const list = source ? void 0 : catalog.lists.get(id);
     if (!source && !list) return fail(404, "unknown source", entry);
@@ -1806,6 +1805,7 @@ function createGate(deps) {
     const allowed = source ? uses.includes(`data.${id}`) : uses.some((u) => u.startsWith("data."));
     if (!allowed) return fail(403, "data not enabled", entry, "data_not_enabled");
     const member = uses.includes("auth");
+    entry.via = status === "ok" ? "listed" : "registry";
     const rawBad = typeof req.rawQuery === "string" && (RAW_QUERY_REFUSED.test(req.rawQuery) || req.rawQuery !== "" && !RAW_QUERY_SHAPE.test(req.rawQuery));
     if (list) {
       if (rawBad || (req.queryPairs ?? Object.keys(req.query ?? {})).length > 0) return fail(400, "bad params", entry, "data_bad_params");

@@ -115,7 +115,7 @@ test("a malformed data key turns data off for every app (503), listed ones too, 
   }
 });
 
-test("registry-mode log lines say via:registry; a listed app says via:listed; a refused one says neither", async () => {
+test("log lines say via:registry or via:listed once the manifest allowed the call; a refusal says neither", async () => {
   const w = world({ config: cfg({ data_apps: [APP] }), manifests: manifests({ [APP]: ["data.quakes"] }) });
   await w.setRow({ age: 10 });
   const lines = await withLog(async () => {
@@ -123,7 +123,7 @@ test("registry-mode log lines say via:registry; a listed app says via:listed; a 
     await w.gate.handle(asApp(APP));
     await w.gate.handle(asApp("nobody-home"));
   });
-  assert.deepEqual(lines.map((l) => [l.app, l.status, l.via]), [[NEW, 200, "registry"], [APP, 200, "listed"], ["nobody-home", 403, "registry"]]);
+  assert.deepEqual(lines.map((l) => [l.app, l.status, l.via]), [[NEW, 200, "registry"], [APP, 200, "listed"], ["nobody-home", 403, undefined]]);
 });
 
 test("an unregistered name with the registry on logs no registry_missing line (a stranger's host name is routine); a listed one still does", async () => {
@@ -255,4 +255,23 @@ test("the container remembers at most maxMissing missing names, dropping lapsed 
   assert.ok(w.gate.stats().missing <= 4);
   for (let i = 10; i < 20; i++) await w.gate.handle(asApp(`made-up-${i}`));
   assert.ok(w.gate.stats().missing <= 4);
+});
+
+test("a refusal for a busy lookup is logged as data_limited, and a stranger asking for an unknown source says via nothing", async () => {
+  const w = world({ config: cfg(), manifests: manifests() });
+  const lines = await withLog(async () => {
+    for (let i = 0; i < LOOKUP_BURST + 1; i++) await w.gate.handle(asApp(`made-up-${i}`));
+    await w.gate.handle(asApp("someone", { source: "no-such-source" }));
+  });
+  const busy = lines.filter((l) => l.status === 429);
+  assert.equal(busy.length, 1);
+  assert.equal(busy[0].reason, "data_limited");
+  assert.ok(lines.every((l) => l.via === undefined), "nothing was allowed, so no via");
+});
+
+test("the lookup budget does not open when the clock goes backwards", async () => {
+  const w = world({ config: cfg(), manifests: manifests() });
+  for (let i = 0; i < LOOKUP_BURST; i++) await w.gate.handle(asApp(`made-up-${i}`));
+  w.vt.ms -= 3_600_000;
+  refused(await w.gate.handle(asApp("made-up-x1")), 429, "busy");
 });

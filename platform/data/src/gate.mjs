@@ -10,7 +10,8 @@
 //   5. the in-container limiter has a token                   else 429 busy
 //   6. config readable; platform_enabled (503 closed); the app not enabled:false (410 closed); the data keys well formed
 //      (else 503); the app not in data_deny (403); the app in data_apps, or data_registry on (else 403)
-//      -- so a stranger cannot tell an unknown source from a known one
+//      -- so a stranger cannot tell whether an app exists. (The list of sources is not secret: the builder's prompt shows it, so
+//      an unknown source id is a plain 404 for any host name that gets this far; step 6 runs before it for every other refusal.)
 //   7. the source (or list) is in the catalog                 else 404
 //   8. the registry manifest has data.<id> (any data.* for a list)   else 403. The registry is written only by the builds
 //      deploy role, so with data_registry on this line is what switches an app's data on; a registry read that is
@@ -108,7 +109,7 @@ export function createGate(deps) {
     const now = nowMs();
     lookup.tokens = Math.min(LOOKUP_BURST, lookup.tokens + (Math.max(0, now - lookup.at) / 1000) * LOOKUP_PER_SECOND);
     lookup.at = now;
-    if (lookup.tokens < 1) return false;
+    if (!(lookup.tokens >= 1)) return false; // also false for a NaN, so a broken clock closes the budget, never opens it
     lookup.tokens -= 1;
     return true;
   };
@@ -269,7 +270,6 @@ export function createGate(deps) {
     if (status === "data_config_bad") return fail(503, "platform unavailable", entry, "data_unavailable");
     if (status === "denied") return fail(403, "data not enabled", entry, "data_denied");
     if (status === "not_listed") return fail(403, "data not enabled", entry, "data_not_enabled");
-    entry.via = status === "ok" ? "listed" : "registry";
 
     const source = catalog.sources.get(id);
     const list = source ? undefined : catalog.lists.get(id);
@@ -306,6 +306,7 @@ export function createGate(deps) {
     const allowed = source ? uses.includes(`data.${id}`) : uses.some((u) => u.startsWith("data."));
     if (!allowed) return fail(403, "data not enabled", entry, "data_not_enabled");
     const member = uses.includes("auth");
+    entry.via = status === "ok" ? "listed" : "registry"; // how data came to be on, set only once the manifest has said yes
 
     // The edge keys on the raw query, so only one spelling of a value may reach the cache: no %-escapes, no +, no non-ASCII
     // (a stranger could otherwise mint endless edge keys for one row). The handler always sets rawQuery.

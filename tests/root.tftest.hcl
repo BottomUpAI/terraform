@@ -2120,3 +2120,33 @@ run "apps_config_other_top_level_keys_still_fine" {
     apps_config = jsonencode({ platform_enabled = false, apps = {}, database_note = "x" })
   }
 }
+
+run "apps_alarm_topic_arn_short_account" {
+  command = plan
+
+  variables {
+    apps_alarm_topic_arn = "arn:aws:sns:us-east-1:12345678901:apps-alarms"
+  }
+
+  expect_failures = [var.apps_alarm_topic_arn]
+}
+
+run "apps_alarm_topic_arn_trailing_junk" {
+  command = plan
+
+  variables {
+    apps_alarm_topic_arn = "arn:aws:sns:us-east-1:123456789012:apps-alarms:sub"
+  }
+
+  expect_failures = [var.apps_alarm_topic_arn]
+}
+
+run "apps_config_data_key_typo_dash" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, "data-deny" = ["aurora-desk"] })
+  }
+
+  expect_failures = [var.apps_config]
+}

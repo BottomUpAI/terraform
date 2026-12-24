@@ -168,3 +168,14 @@ test("a top-level key that looks like a data switch but is not one turns data of
     assert.equal((await load(cfg({ [key]: 1 }))).data_apps_ok, true, `${key} is not a data key`);
   }
 });
+test("dataStatus: the documented order holds between the older switches and the deny list (410, 503, 403)", () => {
+  const c = (o) => ({ platform_enabled: true, apps: {}, data_apps: ["a1"], data_deny: ["a1"], data_registry: true, ...o });
+  assert.equal(dataStatus(c({ apps: { a1: app({ enabled: false }) } }), "a1"), "app_disabled", "410 before the deny's 403");
+  assert.equal(dataStatus(c({ data_apps_ok: false }), "a1"), "data_config_bad", "503 before the deny's 403");
+  assert.equal(dataStatus(c({ platform_enabled: false }), "a1"), "platform_disabled");
+  assert.equal(dataStatus(c(), "a1"), "denied");
+});
+test("a bad data key empties every data list it came with (nothing is half-read)", async () => {
+  const c = await load(cfg({ data_apps: ["my-app"], data_deny: ["x1-app"], data_registry: "yes" }));
+  assert.deepEqual([c.data_apps, c.data_deny, c.data_registry, c.data_apps_ok], [[], [], false, false]);
+});

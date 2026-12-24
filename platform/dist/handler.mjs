@@ -20415,12 +20415,12 @@ function checkConfig(c) {
   if (c.data_apps !== void 0) nameList(c.data_apps) ? dataApps = c.data_apps : dataAppsOk = false;
   if (c.data_deny !== void 0) nameList(c.data_deny) ? dataDeny = c.data_deny : dataAppsOk = false;
   if (c.data_registry !== void 0) typeof c.data_registry === "boolean" ? dataRegistry = c.data_registry : dataAppsOk = false;
-  for (const k of Object.keys(c)) if (/^data(_|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
+  for (const k of Object.keys(c)) if (/^data([_-]|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
   return {
     platform_enabled: c.platform_enabled,
     apps,
-    data_apps: Object.freeze([...dataApps]),
-    data_deny: Object.freeze([...dataDeny]),
+    data_apps: Object.freeze(dataAppsOk ? [...dataApps] : []),
+    data_deny: Object.freeze(dataAppsOk ? [...dataDeny] : []),
     data_registry: dataRegistry && dataAppsOk,
     data_apps_ok: dataAppsOk
   };

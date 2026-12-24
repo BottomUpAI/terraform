@@ -96,12 +96,12 @@ function checkConfig(c) {
   if (c.data_registry !== undefined) (typeof c.data_registry === "boolean" ? (dataRegistry = c.data_registry) : (dataAppsOk = false));
   // A top-level key that looks like a data switch but is not one (data_denny, Data_registry, data_app) is a typo in an off
   // switch or an on switch: read as neither, data is off for everyone until it is fixed.
-  for (const k of Object.keys(c)) if (/^data(_|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
+  for (const k of Object.keys(c)) if (/^data([_-]|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
   return {
     platform_enabled: c.platform_enabled,
     apps,
-    data_apps: Object.freeze([...dataApps]),
-    data_deny: Object.freeze([...dataDeny]),
+    data_apps: Object.freeze(dataAppsOk ? [...dataApps] : []),
+    data_deny: Object.freeze(dataAppsOk ? [...dataDeny] : []),
     data_registry: dataRegistry && dataAppsOk,
     data_apps_ok: dataAppsOk,
   };
