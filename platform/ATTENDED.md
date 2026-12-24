@@ -91,4 +91,12 @@ Off: `503 {"error":"AI is off"}`. On: `202` (a job started) and the job finishes
 
 ## 4. When the money runs out (what a player sees)
 
-The meter refuses before spending, and the refusals are clean (tested in `test/ai.test.mjs`): a player at their day cap, or an app at its month cap, gets `429 {"error":"over budget"}` (or `"daily limit"` at the 20 image / 40 text count), no lock is left, no job, no OpenAI call; `GET /ai/budget` answers `{images:0, texts:0}`; other players and other apps are unaffected. A tripped meter (an actual cost over its reserve) or a meter that can't be read answers `503 {"error":"AI is off"}` until cleared by hand (a tripped one only; an unreadable one that is just busy answers `503 {"error":"busy"}` and works on the next try) (README, "Clear a tripped meter"). The app's page must show these as "out of AI for today/this month", not as an error.
+The meter refuses before spending, and the refusals are clean (tested in `test/ai.test.mjs`): a player at their day cap, or an app at its month cap, gets `429 {"error":"over budget"}` (or `"daily limit"` at the 20 image / 40 text count), no lock is left, no job, no OpenAI call; `GET /ai/budget` answers `{images:0, texts:0}`; other players and other apps are unaffected. A tripped meter (an actual cost over its reserve) or a meter that can't be read answers `503 {"error":"AI is off"}` until cleared by hand (a tripped one only; a meter whose table was busy, a transaction conflict, answers `503 {"error":"busy"}` and works on the next try) (README, "Clear a tripped meter"). The app's page must show these as "out of AI for today/this month", not as an error.
+
+
+## AI jobs at once (parallel slots)
+
+- Per player: `ai_slots` in the app's entry of `APPS_CONFIG` (1 to 4; absent is 3; anything else is 1, the old one-at-a-time). Lowering it to 1 turns parallel jobs off for that app at the next config read (60 s) with no deploy.
+- Across the platform: `CEILINGS.ai_jobs_at_once` (16) in `src/config.mjs`. It must stay at least 9 under `reserved_concurrent_executions` in `apps.tf` (25): every running job is a worker holding one, and page requests need the rest. `test/load.test.mjs` checks this against apps.tf.
+- Check on the table: `ai#global` holds at most 16 items (`slot#0` to `slot#15`: job id, app, expiry; no player), a player's partition at most four `lock#ai*` items and one `inflight#*` per running job. A slot nobody freed (a killed worker) goes by itself at its `expires_at`, 10 minutes after the run.
+- Busy answers are not errors: `429 {"error":"busy"}` (the platform's 16 are taken) and `503 {"error":"busy"}` (the table was busy) both mean "ask again in a few seconds"; neither is "AI is off".

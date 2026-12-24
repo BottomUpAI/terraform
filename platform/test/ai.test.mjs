@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { playerPk } from "../src/app.mjs";
-import { dynamoDb } from "../src/db.mjs";
+import { dynamoDb, memoryDb } from "../src/db.mjs";
 import { fakeDocClient } from "./fake-doc-client.mjs";
 import { MOOTS_SK, POSTS_SK, dropStale } from "../src/bsky.mjs";
 import { purgeApp } from "../scripts/purge-app.mjs";
@@ -107,9 +107,11 @@ function aiConfig() {
 
 const MISSING = Symbol("missing");
 
-async function aiPlatform({ makeDb, manifest = MANIFEST, key = "sk-test-not-a-real-key", openai = fakeOpenAI(), moots = [MOOT, BARE], posts = [{ text: POST_TEXT }], avatars = fakeAvatars(), env = {} } = {}) {
+async function aiPlatform({ makeDb, manifest = MANIFEST, key = "sk-test-not-a-real-key", openai = fakeOpenAI(), moots = [MOOT, BARE], posts = [{ text: POST_TEXT }], avatars = fakeAvatars(), env = {}, slots = 1 } = {}) {  // slots: null leaves the config silent
   const lambda = fakeLambda();
-  const p = testPlatform({ makeDb, env: { ...ENV, ...env }, config: aiConfig(), manifest: JSON.stringify(manifest), openai, lambda, avatars });
+  const config = aiConfig();
+  if (slots !== null) config.apps[APP].ai_slots = slots;
+  const p = testPlatform({ makeDb, env: { ...ENV, ...env }, config, manifest: JSON.stringify(manifest), openai, lambda, avatars });
   p.s3.objects[`${BUCKET}/registry/${OTHER_APP}.json`] = JSON.stringify(manifest);
   if (key !== MISSING) p.ssm.params[ENV.OPENAI_KEY_PARAM] = key;
   const cookies = await signIn(p.db, p.clock);
@@ -599,7 +601,8 @@ async function repeatedWorkerEvent(t, makeDb) {
   const p = await aiPlatform({ makeDb });
   const job = body(await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
   const [event] = p.lambda.events.splice(0);
-  assert.deepEqual(event, { worker: "ai", app: APP, did: DID_A, job });
+  assert.deepEqual({ ...event, gen: undefined }, { worker: "ai", app: APP, did: DID_A, job, gen: undefined });
+  assert.match(event.gen, /^gen#creature#/);
   // Twice at once, then once more after it finished.
   await Promise.all([p.platform.work(event), p.platform.work(event)]);
   await p.platform.work(structuredClone(event));
@@ -662,7 +665,7 @@ test("budget refusals, the budget call, and a failed invoke", async (t) => {
   const r = await p.run({ recipe: "sign" });
   assert.equal(r.status, 429);
   assert.equal(await p.db.get(p.pk, LOCK_SK), null);
-  assert.deepEqual(body(await p.get("/_platform/v1/ai/budget")), { images: 0, texts: 0 });
+  assert.deepEqual(body(await p.get("/_platform/v1/ai/budget")), { images: 0, texts: 0, slots: 1 });
   // A failed self-invoke fails the job, gives the reserve back and frees the lock.
   p.s3.objects[`${BUCKET}/registry/${APP}.json`] = JSON.stringify(MANIFEST);
   p.clock.advance(61);
@@ -690,7 +693,7 @@ test("a player who runs out and an app that runs out are both refused cleanly, a
   assert.deepEqual(await p.db.query(p.pk, { skPrefix: "job#" }), []);
   assert.equal(p.lambda.events.length, 0);
   assert.equal(p.openai.calls.length, 0);
-  assert.deepEqual(body(await p.get("/_platform/v1/ai/budget")), { images: 0, texts: 0 });
+  assert.deepEqual(body(await p.get("/_platform/v1/ai/budget")), { images: 0, texts: 0, slots: 1 });
   // Another player of the same app is not affected.
   const b = await signIn(p.db, p.clock, { cookie: "cookie-b", did: DID_B, handle: "player-b.test" });
   await p.db.put({ pk: playerPk(APP, DID_B), sk: MOOTS_SK, moots: [MOOT], expires_at: p.clock.now() + DAY });
@@ -708,7 +711,7 @@ test("a player who runs out and an app that runs out are both refused cleanly, a
     assert.equal(out.status, 429);
     assert.deepEqual(body(out), { error: "over budget" });
   }
-  assert.deepEqual(body(await p.get("/_platform/v1/ai/budget")), { images: 0, texts: 0 });
+  assert.deepEqual(body(await p.get("/_platform/v1/ai/budget")), { images: 0, texts: 0, slots: 1 });
   const other = await signIn(p.db, p.clock, { cookie: "cookie-other", app: OTHER_APP });
   const runOther = (b) => p.platform.handle(request({ method: "POST", path: "/_platform/v1/ai/run", headers: { ...SAME_SITE, origin: SAME_SITE.origin.replace(APP, OTHER_APP), "x-akmon-app": OTHER_APP }, cookies: other, body: JSON.stringify(b) }));
   const res = await runOther({ recipe: "sign" });
@@ -1174,7 +1177,7 @@ test("shared: a job erased before its worker starts lets go of its claim", async
     const p = await refPlatform();
     const job = body(await p.run({ recipe: "portrait", ref: MOOT.ref })).job;
     const sk = (await sharedItems(p))[0].sk;
-    assert.deepEqual(p.lambda.events[0], { worker: "ai", app: APP, did: DID_A, job, shared: sk });
+    assert.deepEqual({ ...p.lambda.events[0], gen: undefined }, { worker: "ai", app: APP, did: DID_A, job, shared: sk, gen: undefined });
     const r = how === "erase"
       ? await p.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: p.cookies }))
       : await p.platform.handle(request({ method: "POST", path: `/_platform/v1/bsky/moots/${MOOT.ref}/hide`, headers: SAME_SITE, cookies: p.cookies }));
@@ -1609,7 +1612,7 @@ test("a truncated themes answer says so, and an OpenAI 4xx is not charged", asyn
   assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, "text_truncated");
   t.mock.restoreAll();
   const lines2 = jobLogs(t);
-  const rejected = textOpenAI(() => { throw Object.assign(new Error("OpenAI answered 400"), { status: 400 }); });
+  const rejected = textOpenAI(() => { throw Object.assign(new Error("OpenAI answered 400"), { status: 400, openai: true }); });
   const q = await aiPlatform({ openai: rejected });
   await q.run({ recipe: "sign" });
   await q.drain();
@@ -1666,12 +1669,13 @@ test("other reasons a text answer has no text, each its own code", async (t) => 
 
 test("OpenAI errors get a code: 429, 5xx, another status, a timeout, no answer; never the error's text", async (t) => {
   const cases = [
-    [Object.assign(new Error("OpenAI answered 429 secret-prompt-text"), { status: 429 }), "openai_rate_limited"],
-    [Object.assign(new Error("OpenAI answered 503"), { status: 503 }), "openai_unavailable"],
-    [Object.assign(new Error("OpenAI answered 401"), { status: 401 }), "openai_rejected"],
-    [Object.assign(new Error("OpenAI did not answer"), { timedOut: true }), "openai_timeout"],
-    [Object.assign(new Error("OpenAI did not answer"), { timedOut: false }), "openai_unreachable"],
+    [Object.assign(new Error("OpenAI answered 429 secret-prompt-text"), { status: 429, openai: true }), "openai_rate_limited"],
+    [Object.assign(new Error("OpenAI answered 503"), { status: 503, openai: true }), "openai_unavailable"],
+    [Object.assign(new Error("OpenAI answered 401"), { status: 401, openai: true }), "openai_rejected"],
+    [Object.assign(new Error("OpenAI did not answer"), { timedOut: true, openai: true }), "openai_timeout"],
+    [Object.assign(new Error("OpenAI did not answer"), { timedOut: false, openai: true }), "openai_unreachable"],
     [new Error("something else"), undefined],
+    [Object.assign(new Error("posts read"), { status: 503 }), undefined], // not from OpenAI: never called an outage
   ];
   for (const [err, reason] of cases) {
     const lines = jobLogs(t);
@@ -1722,4 +1726,353 @@ test("textFailure: codes and numbers only", () => {
   assert.deepEqual(e.tokens, { out: 160, reasoning: 150 });
   assert.ok(!JSON.stringify(e.tokens).includes("private"));
   assert.deepEqual(textFailure({ status: "completed" }).tokens, { out: undefined, reasoning: undefined });
+});
+
+// ---- Parallel slots: several jobs at once per player, a platform-wide cap, nothing else changed ----
+
+const GLOBAL = "ai#global";
+const creature = (ref = MOOT.ref, mood = "calm") => ({ recipe: "creature", ref, params: { mood } });
+const globalHeld = async (p) => (await p.db.query(GLOBAL)).map((i) => i.job);
+const slotJobs = async (p) => (await p.db.query(p.pk, { skPrefix: LOCK_SK })).map((i) => i.job);
+// Fills the global pool with jobs of other players.
+async function fillGlobal(p, n) {
+  for (let k = 0; k < n; k++) await p.db.put({ pk: GLOBAL, sk: `other#${k}`, job: `other-${k}`, app: "x", expires_at: p.clock.now() + 600 });
+}
+const moreMoots = (n) => Array.from({ length: n }, (_, i) => ({ ref: `mootRef${String(i).padStart(9, "0")}`, did: `did:plc:${"m".repeat(23)}${i % 10}`.slice(0, 32), handle: `m${i}.test`, display_name: `M${i}`, avatar: null }));
+
+test("slots: three runs at once, the fourth waits on one of them, a finished job frees its slot", async (t) => {
+  quietly(t);
+  const moots = moreMoots(5);
+  const p = await aiPlatform({ slots: 3, moots });
+  const runs = [];
+  for (const m of moots.slice(0, 3)) runs.push(await p.run(creature(m.ref)));
+  assert.deepEqual(runs.map((r) => r.status), [202, 202, 202]);
+  const jobs = runs.map((r) => body(r).job);
+  assert.equal(new Set(jobs).size, 3);
+  assert.deepEqual((await slotJobs(p)).sort(), [...jobs].sort());
+  assert.equal(p.lambda.events.length, 3);
+  const fourth = await p.run(creature(moots[3].ref));
+  assert.equal(fourth.status, 429);
+  assert.ok(jobs.includes(body(fourth).job), "it names a job that is running");
+  assert.equal(p.lambda.events.length, 3, "nothing started");
+  assert.equal(await p.spent() > 0, true);
+  const spentBefore = await p.spent();
+  // One finishes (the others stay queued): its slot is free, the others' are not.
+  await p.platform.work(p.lambda.events.shift());
+  assert.equal((await slotJobs(p)).length, 2);
+  assert.equal((await globalHeld(p)).length, 2);
+  assert.equal((await p.run(creature(moots[3].ref))).status, 202);
+  await p.drain();
+  assert.deepEqual(await slotJobs(p), []);
+  assert.deepEqual(await globalHeld(p), []);
+  for (const j of jobs) assert.equal(body(await p.get(`/_platform/v1/ai/jobs/${j}`)).status, "done");
+  void spentBefore;
+});
+
+test("slots: the same run asked twice at once is one job (no second reserve, count or call)", async (t) => {
+  quietly(t);
+  const p = await aiPlatform({ slots: 3 });
+  const a = await p.run(creature());
+  const spent = await p.spent();
+  const b = await p.run(creature());
+  assert.equal(b.status, 429);
+  assert.deepEqual(body(b), { job: body(a).job });
+  assert.equal(await p.spent(), spent);
+  assert.equal(p.lambda.events.length, 1);
+  assert.equal((await slotJobs(p)).length, 1);
+  await p.drain();
+  // Done: asking again is a free reuse.
+  const c = await p.run(creature());
+  assert.equal(c.status, 200);
+  assert.equal(body(c).job, body(a).job);
+  // A different mood is a different run.
+  assert.equal((await p.run(creature(MOOT.ref, "restless"))).status, 202);
+});
+
+test("slots: the meter is as before: three jobs reserve and count three times, nothing more", async (t) => {
+  quietly(t);
+  const moots = moreMoots(3);
+  const one = await aiPlatform({ slots: 1, moots });
+  await one.run(creature(moots[0].ref));
+  const per = await one.spent();
+  const p = await aiPlatform({ slots: 3, moots });
+  for (const m of moots) await p.run(creature(m.ref));
+  assert.equal(await p.spent(), 3 * per);
+  const day = await p.db.get(p.pk, "meter#day#2027-01-15");
+  assert.equal(day.images, 3);
+  await p.drain();
+  const after = await p.db.get(p.pk, "meter#day#2027-01-15");
+  assert.equal(after.images, 3);
+});
+
+test("slots: an app's config sets the number (default 3, ceiling 4, anything else 1)", async (t) => {
+  quietly(t);
+  const moots = moreMoots(6);
+  const free = async (slots) => {
+    const p = await aiPlatform({ slots, moots });
+    let n = 0;
+    for (const m of moots) if ((await p.run(creature(m.ref))).status === 202) n++;
+    return { n, budget: body(await p.get("/_platform/v1/ai/budget")).slots };
+  };
+  assert.deepEqual(await free(null), { n: 3, budget: 3 });
+  assert.deepEqual(await free(1), { n: 1, budget: 1 });
+  assert.deepEqual(await free(4), { n: 4, budget: 4 });
+  assert.deepEqual(await free(9), { n: 4, budget: 4 });
+  assert.deepEqual(await free(0), { n: 1, budget: 1 });
+  assert.deepEqual(await free("lots"), { n: 1, budget: 1 });
+  assert.deepEqual(await free(2.5), { n: 1, budget: 1 });
+});
+
+test("slots: a refused or failed start gives back its slot, its in-flight mark and its global slot", async (t) => {
+  quietly(t);
+  // Over budget: the reserve is refused after the slots were taken.
+  const p = await aiPlatform({ slots: 3 });
+  p.deps.config = null;
+  const cfg = JSON.parse(p.ssm.params[ENV.CONFIG_PARAM]);
+  cfg.apps[APP].caps = { ai_usd_per_app_month: 0, ai_usd_per_player_day: 0 };
+  p.ssm.params[ENV.CONFIG_PARAM] = JSON.stringify(cfg);
+  p.clock.advance(61);
+  const r = await p.run(creature());
+  assert.equal(r.status, 429);
+  assert.deepEqual(await p.db.query(p.pk, { skPrefix: "lock#" }), []);
+  assert.deepEqual(await p.db.query(p.pk, { skPrefix: "inflight#" }), []);
+  assert.deepEqual(await globalHeld(p), []);
+  // A failed self-invoke.
+  const q = await aiPlatform({ slots: 3 });
+  q.lambda.invokeSelf = async () => { throw new Error("no"); };
+  assert.equal((await q.run(creature())).status, 503);
+  assert.deepEqual(await q.db.query(q.pk, { skPrefix: "lock#" }), []);
+  assert.deepEqual(await q.db.query(q.pk, { skPrefix: "inflight#" }), []);
+  assert.deepEqual(await globalHeld(q), []);
+});
+
+test("slots: a failed job frees them too, and a crashed one frees them when they expire", async (t) => {
+  quietly(t);
+  const moots = moreMoots(4);
+  // (A failed job keeps its reserve, so the player's day cap is raised for this test.)
+  const manifest = { ...MANIFEST, caps: { ai_usd_per_player_day: 5 } };
+  const p = await aiPlatform({ slots: 3, moots, manifest, openai: fakeOpenAI({ fail: (path) => path === "images/generations" }) });
+  const cfg = JSON.parse(p.ssm.params[ENV.CONFIG_PARAM]);
+  cfg.apps[APP].caps.ai_usd_per_player_day = 5;
+  p.ssm.params[ENV.CONFIG_PARAM] = JSON.stringify(cfg);
+  for (const m of moots.slice(0, 3)) await p.run(creature(m.ref));
+  await p.platform.work(p.lambda.events.shift()); // one fails
+  assert.equal((await slotJobs(p)).length, 2);
+  // The other two never finish (their workers were killed): their slots, in-flight marks and global slots stay...
+  p.lambda.events.length = 0;
+  assert.equal((await p.run(creature(moots[3].ref))).status, 202);
+  assert.equal((await p.run(creature(moots[3].ref, "restless"))).status, 429);
+  // ...until they run out.
+  p.clock.advance(601);
+  assert.equal((await p.run(creature(moots[3].ref, "restless"))).status, 202);
+  assert.equal((await slotJobs(p)).length, 1, "only the new one is live");
+  assert.equal((await globalHeld(p)).length, 1);
+});
+
+test("slots: the platform-wide cap turns a run away with 429 busy and retry-after; the first job of each player gets in last", async (t) => {
+  const lines = jobLogs(t);
+  const moots = moreMoots(4);
+  const p = await aiPlatform({ slots: 4, moots });
+  // 11 jobs of other players are running (16 is the cap).
+  await fillGlobal(p, 11);
+  assert.equal((await p.run(creature(moots[0].ref))).status, 202, "a player's first job: in while fewer than 16 are running");
+  assert.equal((await p.run(creature(moots[1].ref))).status, 202, "second: in while fewer than 13 (12 held)");
+  // 13 held now: the third job (needs fewer than 10) is turned away; the platform is busy.
+  const third = await p.run(creature(moots[2].ref));
+  assert.equal(third.status, 429);
+  assert.deepEqual(body(third), { error: "busy" });
+  assert.equal(third.headers["retry-after"], "3");
+  assert.equal(lines.at(-1).reason, "ai_busy");
+  // Nothing was held or charged for it.
+  assert.equal((await slotJobs(p)).length, 2);
+  assert.equal((await p.db.query(p.pk, { skPrefix: "inflight#" })).length, 2);
+  // Another player's first job still gets in at 13 held.
+  const b = await signIn(p.db, p.clock, { cookie: "cookie-b", did: DID_B, handle: "player-b.test" });
+  assert.equal((await p.run({ recipe: "sign" }, b)).status, 202);
+  // Everything done; 16 of other players' jobs running: not even a first job gets in.
+  await p.drain();
+  await fillGlobal(p, 16);
+  const spentAfter = await p.spent();
+  const full = await p.run(creature(moots[2].ref));
+  assert.equal(full.status, 429);
+  assert.deepEqual(body(full), { error: "busy" });
+  assert.equal(await p.spent(), spentAfter, "a turned-away run reserves and counts nothing");
+  assert.deepEqual(await slotJobs(p), []);
+  // The platform clears: the same run goes through.
+  p.clock.advance(601);
+  assert.equal((await p.run(creature(moots[2].ref))).status, 202);
+});
+
+test("slots: the global item names the job and the app, never the player; erasing a player keeps their slots", async (t) => {
+  quietly(t);
+  const p = await aiPlatform({ slots: 3 });
+  await p.run(creature());
+  const [g] = await p.db.query(GLOBAL);
+  assert.deepEqual(Object.keys(g).sort(), ["app", "expires_at", "job", "pk", "sk"]);
+  assert.equal(g.app, APP);
+  assert.ok(!JSON.stringify(g).includes("did:"));
+  await p.run({ recipe: "sign" });
+  const del = await p.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: p.cookies }));
+  assert.equal(del.status, 204);
+  assert.equal((await p.db.query(p.pk, { skPrefix: LOCK_SK })).length, 2, "an erase can't free a slot");
+});
+
+test("slots: two runs at the same instant never share a slot (dynamoDb stand-in)", async (t) => {
+  quietly(t);
+  const moots = moreMoots(6);
+  const p = await aiPlatform({ slots: 3, moots, makeDb: (clock) => dynamoDb({ client: fakeDocClient(), table: "t", clock }) });
+  const rs = await Promise.all(moots.map((m) => p.run(creature(m.ref))));
+  assert.equal(rs.filter((r) => r.status === 202).length, 3);
+  assert.equal(rs.filter((r) => r.status === 429).length, 3);
+  assert.equal(new Set(await slotJobs(p)).size, 3);
+});
+
+// ---- OpenAI rate limits: wait as asked, twice at most, only for a rate limit ----
+
+const rateLimited = (over = {}) => Object.assign(new Error("OpenAI answered 429"), { status: 429, openai: true, retryable: true, retryAfterMs: 1500, ...over });
+
+test("a rate-limited text call is tried again after OpenAI's wait, and succeeds; nothing is charged twice", async (t) => {
+  const lines = jobLogs(t);
+  let n = 0;
+  const waits = [];
+  const real = fakeOpenAI();
+  const openai = { calls: real.calls, post: async (path, req, key) => { if (path === "responses" && ++n <= 2) { real.calls.push({ path, body: req, key }); throw rateLimited(); } return real.post(path, req, key); } };
+  const p = await aiPlatform({ openai });
+  p.deps.sleep = async (ms) => { waits.push(ms); };
+  const job = body(await p.run({ recipe: "sign" })).job;
+  const reserved = (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
+  await p.drain();
+  assert.equal(body(await p.get(`/_platform/v1/ai/jobs/${job}`)).status, "done");
+  assert.deepEqual(waits, [1500, 1500]);
+  const end = lines.find((l) => l.call === "worker ai" && l.outcome === "done");
+  assert.equal(end.rate_retries, 2);
+  // Charged for the one answered call: 200 in, 50 out.
+  assert.equal(end.cost_usd, (200 * 0.1 + 50 * 0.5) / 1e6);
+  assert.ok(end.cost_usd * 1e6 < reserved);
+});
+
+test("a rate limit that persists fails the job after two retries with reason openai_rate_limited and no charge", async (t) => {
+  const lines = jobLogs(t);
+  const waits = [];
+  const p = await aiPlatform({ openai: textOpenAI(() => { throw rateLimited({ retryAfterMs: null }); }) });
+  p.deps.sleep = async (ms) => { waits.push(ms); };
+  await p.run({ recipe: "sign" });
+  await p.drain();
+  assert.equal(waits.length, 2);
+  assert.ok(waits.every((w) => w >= 2000 && w < 4000));
+  const end = lines.find((l) => l.call === "worker ai" && l.outcome === "failed");
+  assert.equal(end.reason, "openai_rate_limited");
+  assert.equal(end.cost_usd, 0);
+});
+
+test("a 429 that is not a rate limit (spend or billing), a 5xx, a timeout are never repeated", async (t) => {
+  for (const err of [rateLimited({ retryable: false }), Object.assign(new Error("x"), { status: 503 }), Object.assign(new Error("x"), { timedOut: true })]) {
+    jobLogs(t);
+    let n = 0;
+    const p = await aiPlatform({ openai: textOpenAI(() => { n++; throw err; }) });
+    p.deps.sleep = async () => { throw new Error("must not wait"); };
+    await p.run({ recipe: "sign" });
+    await p.drain();
+    assert.equal(n, 1);
+    t.mock.restoreAll();
+  }
+});
+
+test("openaiApi: a 429 rate limit is retryable with its wait; a spend limit or x-should-retry false is not", async () => {
+  const mk = (fetch) => openaiApi({ fetch, base: "https://example.test/v1/" });
+  const answer = (code, headers = {}) => async () => new Response(JSON.stringify({ error: { code, message: "prompt text must not matter" } }), { status: 429, headers });
+  const a = await mk(answer("rate_limit_exceeded", { "retry-after-ms": "1200" })).post("responses", {}, "k").catch((e) => e);
+  assert.equal(a.status, 429);
+  assert.equal(a.retryable, true);
+  assert.equal(a.retryAfterMs, 1200);
+  const b = await mk(answer("slow_down", { "retry-after": "3" })).post("responses", {}, "k").catch((e) => e);
+  assert.equal(b.retryAfterMs, 3000);
+  const c = await mk(answer("rate_limit_exceeded", { "retry-after": "9999" })).post("responses", {}, "k").catch((e) => e);
+  assert.equal(c.retryAfterMs, 20000);
+  for (const [code, h] of [["insufficient_quota", {}], ["project_spend_limit_exceeded", {}], ["rate_limit_exceeded", { "x-should-retry": "false" }], [null, {}]]) {
+    const e = await mk(answer(code, h)).post("responses", {}, "k").catch((x) => x);
+    assert.equal(e.status, 429);
+    assert.equal(e.retryable, false, String(code));
+  }
+});
+
+
+test("slots: a refill after the first slot freed is still the player's third job for the platform-wide tiers", async (t) => {
+  quietly(t);
+  const moots = moreMoots(4);
+  const p = await aiPlatform({ slots: 4, moots });
+  for (const m of moots.slice(0, 3)) assert.equal((await p.run(creature(m.ref))).status, 202);
+  await p.platform.work(p.lambda.events.shift()); // the job in slot 0 finishes; slots 1 and 2 stay
+  // 12 others + the player's 2 = 14 running. The next job is the player's third: it needs fewer than 10.
+  await fillGlobal(p, 12);
+  assert.equal((await globalHeld(p)).length, 14);
+  const r = await p.run(creature(moots[3].ref));
+  assert.equal(r.status, 429);
+  assert.deepEqual(body(r), { error: "busy" });
+});
+
+test("slots: a job deleted before its worker starts (hidden moot, erase) gives its slots back", async (t) => {
+  quietly(t);
+  const p = await aiPlatform({ slots: 3 });
+  const job = body(await p.run(creature())).job;
+  assert.equal((await globalHeld(p)).length, 1);
+  await p.db.delete(p.pk, `job#${job}`); // what a hide, a login that drops the moot, or an erase does
+  await p.drain();
+  assert.deepEqual(await slotJobs(p), []);
+  assert.deepEqual(await globalHeld(p), []);
+  assert.deepEqual(await p.db.query(p.pk, { skPrefix: "inflight#" }), []);
+  assert.equal((await p.run(creature())).status, 202, "the same run starts again at once");
+});
+
+test("money: only a text call's 4xx is unbilled; an image call's error, and any 5xx, keep the whole reserve", async (t) => {
+  for (const [recipe, ask, path, status, unbilled] of [
+    ["sign", { recipe: "sign" }, "responses", 400, true],
+    ["sign", { recipe: "sign" }, "responses", 500, false],
+    ["sign", { recipe: "sign" }, "responses", 408, false],
+    ["creature", { recipe: "creature", ref: BARE.ref, params: { mood: "calm" } }, "images/generations", 400, false],
+    ["creature", { recipe: "creature", ref: BARE.ref, params: { mood: "calm" } }, "images/generations", 500, false],
+  ]) {
+    jobLogs(t);
+    const real = fakeOpenAI();
+    const openai = { calls: real.calls, post: async (p, req, key) => { if (p === path) throw Object.assign(new Error(`OpenAI answered ${status}`), { status, openai: true }); return real.post(p, req, key); } };
+    const p = await aiPlatform({ openai });
+    const job = body(await p.run(ask)).job;
+    const reserved = (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
+    await p.drain();
+    assert.equal(await p.spent(), unbilled ? 0 : reserved, `${recipe} ${status}`);
+    t.mock.restoreAll();
+  }
+});
+
+test("money: the motif step's reserve holds its reasoning room (image job, avatar, effort low vs none)", async (t) => {
+  quietly(t);
+  const reserve = async (effort) => {
+    const p = await aiPlatform({ env: { TEXT_REASONING_EFFORT: effort } });
+    const job = body(await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
+    return (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
+  };
+  assert.equal((await reserve("low")) - (await reserve("none")), REASONING_ROOM.low * 0.5);
+});
+
+test("the room for each effort is fixed (a table change is a decision, not an accident)", () => {
+  assert.deepEqual({ ...REASONING_ROOM }, { none: 0, low: 2000, medium: 6000, high: 12000, xhigh: 25000, max: 25000 });
+});
+
+test("a run whose meter write stays in conflict is 503 busy (not 'AI is off'), logged store_busy, and leaves nothing behind", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (l) => lines.push(JSON.parse(l)));
+  const conflict = Object.assign(new Error("cancelled"), { name: "TransactionCanceledException", CancellationReasons: [{ Code: "TransactionConflict" }] });
+  const makeDb = (clock) => {
+    const db = memoryDb({ clock });
+    return { ...db, addWithCaps: async (ops) => { if (ops.some((o) => o.pk.startsWith("meter#"))) throw conflict; return db.addWithCaps(ops); } };
+  };
+  const p = await aiPlatform({ makeDb });
+  const r = await p.run({ recipe: "sign" });
+  assert.equal(r.status, 503);
+  assert.deepEqual(body(r), { error: "busy" });
+  assert.equal(r.headers["retry-after"], "1");
+  assert.equal(lines.at(-1).reason, "store_busy");
+  assert.equal(await p.db.get(p.pk, LOCK_SK), null, "no lock left");
+  assert.deepEqual(await p.db.query(p.pk, { skPrefix: "job#" }), []);
+  assert.equal(p.lambda.events.length, 0);
 });

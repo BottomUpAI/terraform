@@ -34,7 +34,7 @@ const SESSION_PTR_PREFIX = "session#";
 // A function, not a constant: app.mjs and this module import each other.
 const clearCookie = () => `${SESSION_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
 // What an erase leaves in the partition (see the header). A function for the same reason.
-const kept = (sk) => sk.startsWith("meter#day#") || sk === LOCK_SK;
+const kept = (sk) => sk.startsWith("meter#day#") || sk.startsWith(LOCK_SK);
 
 /** The pointer a login writes in the player's partition: its sk is the session's pk. */
 export const sessionPointer = (app, did, cookie, expiresAt) => ({ pk: playerPk(app, did), sk: sessionPk(cookie), expires_at: expiresAt });

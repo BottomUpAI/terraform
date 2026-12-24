@@ -111,6 +111,16 @@ variable "apps_config" {
     error_message = "caps.ai_usd_per_app_month must be a number from 0 to 100 and caps.ai_usd_per_player_day from 0 to 5."
   }
 
+  # AI jobs one player may run at once in an app (platform/src/ai.mjs); absent means 3. The Lambda reads anything
+  # else as 1, so a typo would quietly turn parallel jobs off: refuse it at plan time instead.
+  validation {
+    condition = try(alltrue([
+      for app in values(jsondecode(var.apps_config).apps) :
+      !can(app.ai_slots) ? true : can(regex("^[1-4]$", jsonencode(app.ai_slots)))
+    ]), false)
+    error_message = "ai_slots, when an app has it, must be a whole number from 1 to 4."
+  }
+
   # An app's audience (platform/src/audience.mjs, parseAudience): the same rules, so a
   # typo fails the plan here and never reaches the Lambda, which would refuse the whole config.
   # Only Nathan's config can set it; an app's manifest has no such field.
@@ -375,7 +385,7 @@ resource "aws_lambda_function" "apps_platform" {
   # with 10 a burst of 30 sign-ins left them all busy, so a third of page requests (login, callback,
   # polls) were throttled (platform/test/load.test.mjs). AWS keeps 100 of the account's concurrency
   # unreserved, so the account limit must allow it (platform/AUDIENCE.md, step 3). Reserving costs nothing.
-  reserved_concurrent_executions = 25
+  reserved_concurrent_executions = 25 # platform/src/config.mjs CEILINGS.ai_jobs_at_once (16) must stay 9 under this; test/load.test.mjs checks
   filename                       = data.archive_file.apps_platform.output_path
   source_code_hash               = data.archive_file.apps_platform.output_base64sha256
 

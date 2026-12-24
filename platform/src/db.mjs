@@ -44,7 +44,9 @@ import {
 // DynamoDB cancels a transaction (TransactionCanceledException) whose items another
 // transaction is writing at that instant (TransactionConflict), or that it has no
 // capacity for (ThrottlingError, ProvisionedThroughputExceeded). A cancelled transaction
-// applied nothing. The same holds for a request refused before it ran (the names below).
+// applied nothing. The same holds for a request refused before it ran (the names below), but the
+// SDK retries those itself first (3 tries), so in production they arrive with attempts > 1 and
+// isBusy refuses them: in practice only the cancellations above reach the retry loop.
 // A timeout, a 5xx or a dropped connection says nothing about whether it ran, so those are
 // never retried here.
 const RETRY_CANCEL_CODES = new Set(["TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"]);

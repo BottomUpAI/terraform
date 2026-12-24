@@ -12,7 +12,20 @@ import { MAX_MANIFEST_BYTES, validateManifest } from "./manifest.mjs";
 
 // The public, fixed ceilings (the same as apps_ceilings in apps.tf). Config can
 // lower a cap, never raise it past these.
-export const CEILINGS = Object.freeze({ month_usd: 100, app_month_usd: 100, player_day_usd: 5, images_per_player_day: 100, texts_per_player_day: 200 });
+export const CEILINGS = Object.freeze({
+  month_usd: 100,
+  app_month_usd: 100,
+  player_day_usd: 5,
+  images_per_player_day: 100,
+  texts_per_player_day: 200,
+  // AI jobs one player may have running at once, the most any app's config can set (ai.mjs).
+  ai_slots_per_player: 4,
+  // AI jobs running at once across every player and app: each is a worker holding one of the Lambda's
+  // reserved concurrent executions (apps.tf: 25), and page requests need the rest (test/load.test.mjs).
+  ai_jobs_at_once: 16,
+});
+// What an app gets when its config doesn't say: three at once, under the ceiling.
+export const DEFAULT_AI_SLOTS = 3;
 
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
 const CACHE_SECONDS = 60;
@@ -63,7 +76,7 @@ function checkConfig(c) {
     // a block list that was typed wrong must not be ignored.
     const audience = a.audience === undefined ? undefined : parseAudience(a.audience);
     if (audience === null) return null;
-    apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...(a.caps ?? {}) }, ...(audience ? { audience } : {}) };
+    apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...(a.caps ?? {}) }, ...(audience ? { audience } : {}), ...(a.ai_slots !== undefined ? { ai_slots: a.ai_slots } : {}) };
   }
   return { platform_enabled: c.platform_enabled, apps };
 }
@@ -91,6 +104,9 @@ export function appSettings(config, name) {
   return {
     enabled: a ? a.enabled === true : true,
     allowlist: new Set(a?.allowlist_dids ?? []),
+    // AI jobs at once per player: the config's `ai_slots` (a whole number 1 to the ceiling; anything else is 1,
+    // the old one-at-a-time), or DEFAULT_AI_SLOTS when the config says nothing.
+    ai_slots: a?.ai_slots === undefined ? DEFAULT_AI_SLOTS : Number.isInteger(a.ai_slots) && a.ai_slots >= 1 ? Math.min(a.ai_slots, CEILINGS.ai_slots_per_player) : 1,
     // The audience Nathan's config names, if any (audience.mjs adds the stored people to the allowlist).
     audience: a?.audience ?? null,
     caps: {
