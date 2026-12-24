@@ -28,6 +28,7 @@ export const REASONS = new Set([
   "audience_shrunk", // a source or the list shrank too far at once; the last good list stays
   "audience_growth", // a source added more people at once than allowed, or there was no list to compare with; held
   "audience_too_big", // the audience would pass its fixed size limit; held
+  "bad_rev", // a stored revision is not a whole number: conditional writes can never match it; a person must look
   "internal",
 ]);
 

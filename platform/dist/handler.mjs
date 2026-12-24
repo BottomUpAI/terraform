@@ -20022,6 +20022,8 @@ var REASONS = /* @__PURE__ */ new Set([
   // a source added more people at once than allowed, or there was no list to compare with; held
   "audience_too_big",
   // the audience would pass its fixed size limit; held
+  "bad_rev",
+  // a stored revision is not a whole number: conditional writes can never match it; a person must look
   "internal"
 ]);
 function log(fields) {
@@ -20065,6 +20067,7 @@ var MEMBERS_SK = "members";
 var DENIED_SK = "denied";
 var STATUS_SK = "status";
 var FILE_DENIED_SK = "filedenied";
+var SUPERSEDED_SK = "superseded";
 var FILE_SET_SK = "fileset";
 function parseAudience(raw, app) {
   if (!isObject(raw)) return null;
@@ -20183,7 +20186,7 @@ async function readFile(deps, app, key, lastGen, now2, ctx) {
   return judgeFile(bytes, app, now2, lastGen);
 }
 var sorted = (set) => [...set].sort();
-async function refreshApp(deps, app, spec, { accept = false, expectCount, unblock = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
+async function refreshApp(deps, app, spec, { accept = false, expectCount, expectDenyAdd, unblock = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
   const { db, bsky, clock } = deps;
   const at = clock.now();
   const ctx = { signal: AbortSignal.timeout(deadlineMs), sleep };
@@ -20192,14 +20195,21 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   const result = { at, outcome: "ok" };
   const files = filesOf(spec);
   const fileRes = /* @__PURE__ */ new Map();
-  let prevMembers;
+  const prevMembers = await db.get(audiencePk(app), MEMBERS_SK);
+  const prevDenied = spec.block_lists.length > 0 ? await db.get(audiencePk(app), DENIED_SK) : void 0;
+  const prevFD = files.length > 0 ? await db.get(audiencePk(app), FILE_DENIED_SK) : void 0;
+  let knownRev = prevMembers?.rev ?? null;
+  let noRecheck = false;
   let extra = {};
   if (files.length > 0) {
-    prevMembers = await db.get(audiencePk(app), MEMBERS_SK);
     for (const f of files) fileRes.set(f.key, await readFile(deps, app, f.key, prevMembers?.file_gen?.[f.key], at, ctx));
     extra = { file_outcomes: files.map((f) => fileRes.get(f.key).outcome) };
   }
   const finish2 = async (outcome, reason, over = {}) => {
+    if (!noRecheck && outcome !== "ok") {
+      const cur = await db.get(audiencePk(app), MEMBERS_SK);
+      if ((cur?.rev ?? null) !== knownRev) return superseded();
+    }
     const counts2 = { ...extra, ...over };
     const streak = outcome === "ok" ? 0 : failStreak + 1;
     const status = { pk: audiencePk(app), sk: STATUS_SK, at, outcome, fail_streak: streak, ...counts2, ...reason ? { reason } : {} };
@@ -20209,10 +20219,23 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: outcome === "ok" ? "audience_ok" : `audience_${outcome}`, reason, members: counts2.count, added: counts2.added, removed: counts2.removed, files: extra.file_outcomes?.join(",") });
     return { ...result, outcome, ...reason ? { reason } : {}, ...counts2 };
   };
-  const superseded = () => {
+  const superseded = async () => {
+    const cur = await db.get(audiencePk(app), STATUS_SK);
+    const was = await db.get(audiencePk(app), SUPERSEDED_SK);
+    const n = was && was.status_at === (cur?.at ?? 0) && Number.isSafeInteger(was.n) ? was.n + 1 : 1;
+    await db.put({ pk: audiencePk(app), sk: SUPERSEDED_SK, n, status_at: cur?.at ?? 0, at });
+    if (n >= 2) {
+      noRecheck = true;
+      return finish2("failed", "audience_failed", { superseded_streak: n });
+    }
     log({ at: new Date(at * 1e3).toISOString(), app, call: "audience refresh", outcome: "audience_superseded" });
     return { ...result, outcome: "superseded" };
   };
+  const badRev = (item) => item && typeof item === "object" && Object.hasOwn(item, "rev") && !(Number.isSafeInteger(item.rev) && item.rev >= 0);
+  if ([prevMembers, prevDenied, prevFD].some(badRev)) {
+    noRecheck = true;
+    return finish2("failed", "bad_rev");
+  }
   const removeDropped = async (otherNow = /* @__PURE__ */ new Set()) => {
     if (files.length === 0 || !prevMembers || !files.every((f) => fileRes.get(f.key).outcome === "ok")) return 0;
     const prevSet2 = new Set(Array.isArray(prevMembers.dids) ? prevMembers.dids : []);
@@ -20229,7 +20252,9 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     const out = new Set(gone);
     const kept2 = [...prevSet2].filter((x) => !out.has(x));
     const ok = await db.put({ ...prevMembers, dids: sorted(kept2), count: kept2.length, built_at: at, rev: (prevMembers.rev ?? 0) + 1 }, { ifRev: prevMembers.rev ?? null });
-    return ok ? gone.length : 0;
+    if (!ok) return null;
+    knownRev = (prevMembers.rev ?? 0) + 1;
+    return gone.length;
   };
   const fileOnly = files.length > 0 && files.length === spec.sources.length;
   let deniedCount;
@@ -20246,7 +20271,6 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
         denyOk = false;
       }
     }
-    const prevDenied = await db.get(audiencePk(app), DENIED_SK);
     if (!denyOk) {
       blocksTrouble = ["failed", "audience_failed", { block_lists_unread: true }];
     } else if (itemBytes([...denied]) > MAX_ITEM_BYTES) {
@@ -20266,11 +20290,11 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   }
   let fileDeniedCount;
   let denyHold = null;
+  let denyPending = null;
   if (files.length > 0) {
     const read3 = files.filter((f) => fileRes.get(f.key).deny);
     const fresh = new Set(read3.flatMap((f) => [...fileRes.get(f.key).deny]));
     if (spec.owner_did) fresh.delete(spec.owner_did);
-    const prevFD = await db.get(audiencePk(app), FILE_DENIED_SK);
     const prevIds = Array.isArray(prevFD?.dids) ? prevFD.dids.filter((x) => x !== spec.owner_did) : [];
     if (read3.length > 0) {
       const kept2 = new Set(fresh);
@@ -20281,13 +20305,18 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
       const had = new Set(prevIds);
       const grew = [...fresh].filter((x) => !had.has(x)).length;
       const room = Math.max(FILE_DENY_GROWTH, Math.ceil(prevIds.length * 0.1));
-      if (grew > room && !accept && !unblock) {
+      const over = grew > room;
+      const released = over && (accept || unblock) && Number.isSafeInteger(expectDenyAdd) && grew <= expectDenyAdd + FILE_DENY_GROWTH;
+      if (over && !released) {
         denyHold = { file_denied_would_add: grew, ...prevFD ? { file_denied: prevIds.length } : {} };
         fileDeniedCount = prevFD ? prevIds.length : void 0;
+        Object.assign(extra, denyHold);
       } else if (kept2.size > MAX_FILE_DENIED) {
         if (!blocksTrouble) blocksTrouble = ["failed", "audience_too_big", { file_denied: kept2.size }];
       } else {
-        if (!await db.put({ pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept2), count: kept2.size, built_at: at, rev: (prevFD?.rev ?? 0) + 1 }, { ifRev: prevFD?.rev ?? null })) return superseded();
+        const item = { pk: audiencePk(app), sk: FILE_DENIED_SK, dids: sorted(kept2), count: kept2.size, built_at: at, rev: (prevFD?.rev ?? 0) + 1 };
+        if (released) denyPending = item;
+        else if (!await db.put(item, { ifRev: prevFD?.rev ?? null })) return superseded();
         fileDeniedCount = kept2.size;
         if (freed > 0 && read3.length === files.length) {
           const h = ["held", "audience_shrunk", { file_denied_would_free: freed }];
@@ -20297,19 +20326,25 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     } else if (prevFD) fileDeniedCount = prevIds.length;
   }
   const blockCounts = { ...deniedCount === void 0 ? {} : { denied: deniedCount }, ...fileDeniedCount === void 0 ? {} : { file_denied: fileDeniedCount } };
-  if (blocksTrouble) return finish2(blocksTrouble[0], blocksTrouble[1], { ...blocksTrouble[2], ...fileOnly ? { removed_now: await removeDropped() } : {} });
+  if (blocksTrouble) {
+    const n = fileOnly ? await removeDropped() : void 0;
+    if (n === null) return superseded();
+    return finish2(blocksTrouble[0], blocksTrouble[1], { ...blocksTrouble[2], ...n === void 0 ? {} : { removed_now: n } });
+  }
   if (spec.sources.length === 0) return deniedHeld ? finish2(deniedHeld[0], deniedHeld[1], { count: 0, ...blockCounts, ...deniedHeld[2] }) : finish2("ok", void 0, { count: 0, ...blockCounts });
   if (files.some((f) => fileRes.get(f.key).outcome !== "ok")) return finish2("failed", "audience_failed", { ...blockCounts });
   const perSource = [];
   try {
     for (const s of spec.sources) perSource.push(s.kind === "file" ? fileRes.get(s.key).dids : await sourceMembers(bsky, s, ctx));
   } catch (err) {
-    return finish2("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read", ...fileOnly ? { removed_now: await removeDropped() } : {} });
+    const n = fileOnly ? await removeDropped() : void 0;
+    if (n === null) return superseded();
+    return finish2("failed", "audience_failed", { ...blockCounts, appview_reason: err?.reason === "appview_malformed" ? "malformed" : "read", ...n === void 0 ? {} : { removed_now: n } });
   }
   const union = new Set(perSource.flatMap((s) => [...s]));
   const counts = perSource.map((s) => s.size);
   const sig = sourcesSig(spec);
-  const prev = prevMembers ?? await db.get(audiencePk(app), MEMBERS_SK);
+  const prev = prevMembers;
   const prevSet = new Set(Array.isArray(prev?.dids) ? prev.dids : []);
   const sameSources = prev?.sig === sig && Array.isArray(prev.per_source) && prev.per_source.length === counts.length;
   const added = [...union].filter((d) => !prevSet.has(d)).length;
@@ -20320,9 +20355,14 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   const heldKeepingRemovals = async (reason, over) => {
     const others = spec.sources.map((s, i) => s.kind === "file" ? -1 : i).filter((i) => i >= 0);
     const anyTripped = spec.sources.some((_, i) => tripped(i));
-    const otherTripped = others.some(tripped) || others.length > 0 && !anyTripped && reason !== "audience_growth" || others.length > 0 && over.accept_refused === true;
+    const fileBlamed = over.file_denied_would_add !== void 0;
+    const otherTripped = others.some(tripped) || others.length > 0 && !anyTripped && !fileBlamed || others.length > 0 && over.accept_refused === true;
     let removedNow = 0;
-    if (files.length > 0 && !otherTripped) removedNow = await removeDropped(new Set(others.flatMap((i) => [...perSource[i]])));
+    if (files.length > 0 && !otherTripped) {
+      const n = await removeDropped(new Set(others.flatMap((i) => [...perSource[i]])));
+      if (n === null) return superseded();
+      removedNow = n;
+    }
     return finish2("held", reason, { ...over, ...files.length > 0 ? { removed_now: removedNow } : {} });
   };
   if (union.size > MAX_MEMBERS || itemBytes([...union]) > MAX_ITEM_BYTES) return heldKeepingRemovals("audience_too_big", info);
@@ -20338,6 +20378,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   }
   if (union.size === 0 && prevSet.size > 0 && !accept) return heldKeepingRemovals("audience_shrunk", info);
   if (denyHold) return heldKeepingRemovals("audience_growth", { ...info, ...denyHold });
+  if (denyPending && !await db.put(denyPending, { ifRev: prevFD?.rev ?? null })) return superseded();
   const fileGen = files.length > 0 ? Object.fromEntries(files.map((f) => [f.key, fileRes.get(f.key).gen])) : void 0;
   const rev = (prev?.rev ?? 0) + 1;
   const stored = await db.put(
@@ -20345,15 +20386,21 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     { ifRev: prev?.rev ?? null }
   );
   if (!stored) return superseded();
+  knownRev = rev;
   if (files.length > 0) {
     const named = new Set(files.flatMap((f) => [...fileRes.get(f.key).dids]));
-    const curSet = await db.get(audiencePk(app), FILE_SET_SK);
-    await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, sig, file_gen: fileGen, built_at: at, rev }, { ifRev: curSet?.rev ?? null });
+    try {
+      const curSet = await db.get(audiencePk(app), FILE_SET_SK);
+      const wrote = !badRev(curSet) && await db.put({ pk: audiencePk(app), sk: FILE_SET_SK, dids: sorted(named), count: named.size, sig, file_gen: fileGen, built_at: at, rev }, { ifRev: curSet?.rev ?? null });
+      if (!wrote && !((await db.get(audiencePk(app), FILE_SET_SK))?.rev >= rev)) extra.fileset_write_failed = true;
+    } catch {
+      extra.fileset_write_failed = true;
+    }
   }
   if (deniedHeld) return finish2(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish2("ok", void 0, info);
 }
-async function refreshAudiences(deps, { app, accept = false, expectCount, unblock = false, sleep } = {}) {
+async function refreshAudiences(deps, { app, accept = false, expectCount, expectDenyAdd, unblock = false, sleep } = {}) {
   const config = await loadConfig(deps.ssm, deps.clock, deps.env.CONFIG_PARAM);
   const out = {};
   if (!config) return { error: "config unreadable" };
@@ -20368,7 +20415,7 @@ async function refreshAudiences(deps, { app, accept = false, expectCount, unbloc
       continue;
     }
     try {
-      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, expectCount, unblock: unblock === true, sleep, deadlineMs: left });
+      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, expectCount, expectDenyAdd, unblock: unblock === true, sleep, deadlineMs: left });
     } catch {
       log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: name, call: "audience refresh", outcome: "audience_failed", reason: "store_failed" });
       out[name] = { outcome: "failed", reason: "store_failed" };
@@ -36321,11 +36368,12 @@ function createHandler(makePlatform) {
     if (event?.requestContext?.http) return toUrlResult(await platform.handle(fromUrlEvent(event)));
     if (typeof event?.worker === "string") return void await platform.work(event);
     if (event && typeof event.audience_refresh === "object" && event.audience_refresh !== null && !Array.isArray(event.audience_refresh)) {
-      const { app, accept, expect_count: expectCount, accept_unblock: unblock } = event.audience_refresh;
+      const { app, accept, expect_count: expectCount, expect_deny_add: expectDenyAdd, accept_unblock: unblock } = event.audience_refresh;
       return platform.audiences({
         ...typeof app === "string" ? { app } : {},
         accept: accept === true,
         ...Number.isSafeInteger(expectCount) ? { expectCount } : {},
+        ...Number.isSafeInteger(expectDenyAdd) ? { expectDenyAdd } : {},
         unblock: unblock === true
       });
     }
