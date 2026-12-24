@@ -1,0 +1,87 @@
+{
+  "id": "tides-next",
+  "summary": "NOAA CO-OPS predicted highs and lows at a harbour, the next 48 hours and more (from the start of today, UTC)",
+  "method": "GET",
+  "upstream": [
+    {
+      "hosts": [
+        "api.tidesandcurrents.noaa.gov"
+      ],
+      "url": "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=predictions&datum=MLLW&units=metric&time_zone=gmt&format=json&application=akmon-platform&interval=hilo&station={station}&begin_date={today_utc}&range=72",
+      "accept": [
+        "application/json"
+      ]
+    }
+  ],
+  "pick": {
+    "events": {
+      "from": "predictions[*]",
+      "limit": 40,
+      "fields": {
+        "t": {
+          "from": "t",
+          "type": "time",
+          "transforms": [
+            "to_iso_time"
+          ]
+        },
+        "kind": {
+          "from": "type",
+          "type": "string",
+          "max_len": 4,
+          "transforms": [
+            {
+              "map": {
+                "H": "high",
+                "L": "low"
+              }
+            }
+          ]
+        },
+        "level_m": {
+          "from": "v",
+          "type": "number",
+          "transforms": [
+            "to_number"
+          ]
+        }
+      },
+      "required": true
+    }
+  },
+  "params": {
+    "station": {
+      "list": "stations",
+      "default": "9414290"
+    }
+  },
+  "limits": {
+    "max_bytes": 8192,
+    "timeout_s": 3,
+    "min_interval_s": 600,
+    "max_variants": 64
+  },
+  "cache": {
+    "ttl_s": 21600,
+    "max_stale_s": 172800,
+    "on_error": "serve_stale"
+  },
+  "licence": {
+    "name": "US Government public domain (NOAA CO-OPS)",
+    "url": "https://tidesandcurrents.noaa.gov/disclaimers.html",
+    "credit": "Water levels: NOAA CO-OPS",
+    "rules": "Show the credit. Do not edit the data and present it as official government material.",
+    "redistribute": true
+  },
+  "key": null,
+  "client": {
+    "user_agent": "akmon-platform/1",
+    "rate_note": "API asks for an application name and no heavy use; predictions are computed, one fetch per station per 6 hours"
+  },
+  "reviewed": {
+    "date": "2026-12-23",
+    "by": "council review, live-data PR",
+    "terms_read": "2026-12-23"
+  },
+  "fixture": "tides-next.upstream.json"
+}

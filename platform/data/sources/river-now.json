@@ -1,0 +1,132 @@
+{
+  "id": "river-now",
+  "summary": "USGS river gauge: flow and gage height",
+  "method": "GET",
+  "upstream": [
+    {
+      "hosts": [
+        "api.waterdata.usgs.gov"
+      ],
+      "url": "https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-{site}&parameter_code=00060,00065&f=json&limit=10",
+      "accept": [
+        "application/json"
+      ]
+    }
+  ],
+  "pick": {
+    "t": {
+      "from": "features[*].properties.time",
+      "type": "time",
+      "required": true,
+      "transforms": [
+        "first",
+        "to_iso_time"
+      ]
+    },
+    "flow_cfs": {
+      "from": "features",
+      "type": "number",
+      "transforms": [
+        {
+          "find": {
+            "path": "properties.parameter_code",
+            "equals": "00060"
+          }
+        },
+        {
+          "get": "properties.value"
+        },
+        "to_number",
+        {
+          "null_if": -999999
+        }
+      ]
+    },
+    "flow_t": {
+      "from": "features",
+      "type": "time",
+      "transforms": [
+        {
+          "find": {
+            "path": "properties.parameter_code",
+            "equals": "00060"
+          }
+        },
+        {
+          "get": "properties.time"
+        },
+        "to_iso_time"
+      ]
+    },
+    "stage_ft": {
+      "from": "features",
+      "type": "number",
+      "transforms": [
+        {
+          "find": {
+            "path": "properties.parameter_code",
+            "equals": "00065"
+          }
+        },
+        {
+          "get": "properties.value"
+        },
+        "to_number",
+        {
+          "null_if": -999999
+        }
+      ]
+    },
+    "stage_t": {
+      "from": "features",
+      "type": "time",
+      "transforms": [
+        {
+          "find": {
+            "path": "properties.parameter_code",
+            "equals": "00065"
+          }
+        },
+        {
+          "get": "properties.time"
+        },
+        "to_iso_time"
+      ]
+    }
+  },
+  "params": {
+    "site": {
+      "list": "gauges",
+      "default": "11162500"
+    }
+  },
+  "limits": {
+    "max_bytes": 16384,
+    "timeout_s": 3,
+    "min_interval_s": 300,
+    "max_variants": 64
+  },
+  "cache": {
+    "ttl_s": 900,
+    "max_stale_s": 21600,
+    "on_error": "serve_stale"
+  },
+  "licence": {
+    "name": "US Government public domain (USGS-authored data)",
+    "url": "https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits",
+    "credit": "Streamflow: U.S. Geological Survey (provisional data)",
+    "rules": "Show the credit. Say the data is provisional. Null means no reading: show it as missing. Each reading has its own time (flow_t, stage_t); show each one's age from its own time, never from t, which is only the first feature's.",
+    "redistribute": true
+  },
+  "key": null,
+  "client": {
+    "user_agent": "akmon-platform/1",
+    "rate_note": "keyless API, rate limited per IP per hour (limit not published; a key only raises it); gauges update every 15 minutes to hourly; one fetch per gauge per 15 minutes"
+  },
+  "reviewed": {
+    "date": "2026-12-23",
+    "by": "council review, live-data PR",
+    "terms_read": "2026-12-24"
+  },
+  "fixture": "river-now.upstream.json"
+}

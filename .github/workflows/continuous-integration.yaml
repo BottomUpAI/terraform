@@ -61,6 +61,20 @@ jobs:
           git diff --exit-code platform/dist
           test -z "$(git status --porcelain platform/dist)"
 
+      # Every live data source file and list is checked by the same validator the bundles use
+      # (fixed hosts, anchored params, limits, licence): a bad file fails here, not at the gate.
+      - name: Live data source files are valid
+        run: |
+          node --input-type=module -e "import { loadCatalogFromDisk } from './platform/data/src/catalog-disk.mjs'; const c = await loadCatalogFromDisk('platform/data'); if (c.ids.length === 0) throw new Error('no sources'); console.log(c.ids.length + ' sources: ' + c.ids.join(', '))"
+
+      # The build above also writes the two data bundles, which Terraform zips (apps_data.tf).
+      - name: The committed live data bundles match the source
+        run: |
+          git diff --exit-code platform/data/dist
+          test -z "$(git status --porcelain platform/data/dist)"
+          test -s platform/data/dist/gate/index.mjs
+          test -s platform/data/dist/fetcher/index.mjs
+
       - name: Read Terraform Version
         id: read-terraform-version
         uses: bitterbridge/github-actions/read-terraform-version@v0.0.56

@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://akmon.invalid/platform/data/source.schema.json",
+  "title": "A live-data source file (platform/data/sources/<id>.json)",
+  "description": "The shape, for readers and editors. src/validate-source.mjs is the authority: it also checks what a schema cannot (the url host equals hosts, every placeholder is declared, patterns cannot match . or .., max_variants covers every combination, list references exist, output keys do not collide across parts).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "summary", "method", "upstream", "params", "limits", "cache", "licence", "key", "client", "reviewed", "fixture"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,30}$" },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "method": { "const": "GET" },
+    "upstream": {
+      "type": "array", "minItems": 1, "maxItems": 3,
+      "description": "One part, or up to three whose outputs are merged. A single part may keep pick at the top level instead; a merged source keeps a pick in each part.",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["hosts", "url", "accept"],
+        "properties": {
+          "hosts": { "type": "array", "minItems": 1, "maxItems": 1, "items": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" } },
+          "url": { "type": "string", "pattern": "^https://[a-z0-9][A-Za-z0-9._~\\-/?&=,{}]*$", "maxLength": 300 },
+          "accept": { "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$" } },
+          "pick": { "$ref": "#/$defs/pick" },
+          "optional": { "const": true, "description": "only on a part after the first: if it fails (or is still running at the deadline) its declared outputs are null and the source still succeeds; such a part may not declare a required output" }
+        }
+      }
+    },
+    "pick": { "$ref": "#/$defs/pick" },
+    "params": {
+      "type": "object", "maxProperties": 4,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_]{0,23}$" },
+      "additionalProperties": { "$ref": "#/$defs/param" }
+    },
+    "limits": {
+      "type": "object", "additionalProperties": false, "required": ["max_bytes", "timeout_s", "min_interval_s", "max_variants"],
+      "properties": {
+        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+        "timeout_s": { "type": "number", "exclusiveMinimum": 0, "maximum": 3 },
+        "min_interval_s": { "type": "integer", "minimum": 30 },
+        "max_variants": { "type": "integer", "minimum": 1, "maximum": 64 }
+      }
+    },
+    "cache": {
+      "type": "object", "additionalProperties": false, "required": ["ttl_s", "max_stale_s", "on_error"],
+      "properties": {
+        "ttl_s": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "max_stale_s": { "type": "integer", "maximum": 604800 },
+        "on_error": { "const": "serve_stale" }
+      }
+    },
+    "licence": {
+      "type": "object", "additionalProperties": false, "required": ["name", "url", "credit", "rules", "redistribute"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "url": { "type": "string", "pattern": "^https://" },
+        "credit": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "notice": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "rules": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "redistribute": { "const": true }
+      }
+    },
+    "key": { "const": null },
+    "client": {
+      "type": "object", "additionalProperties": false, "required": ["user_agent", "rate_note"],
+      "properties": {
+        "user_agent": { "type": "string", "pattern": "^[A-Za-z0-9._/-]{1,60}$" },
+        "rate_note": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "reviewed": {
+      "type": "object", "additionalProperties": false, "required": ["date", "by", "terms_read"],
+      "properties": {
+        "date": { "type": "string", "format": "date" },
+        "by": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "terms_read": { "type": "string", "format": "date" }
+      }
+    },
+    "fixture": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,30}\\.upstream\\.json$" }
+  },
+  "$defs": {
+    "path": { "type": "string", "maxLength": 120, "description": "dot-separated keys [A-Za-z0-9_@-]+ (never __proto__, constructor, prototype) with [n], [-n] or [*]; the first piece may be only brackets" },
+    "transform": {
+      "oneOf": [
+        { "enum": ["to_number", "first", "last", "to_iso_time", "to_iso_time_utc"] },
+        { "type": "object", "additionalProperties": false, "required": ["scale"], "properties": { "scale": { "type": "number" } } },
+        { "type": "object", "additionalProperties": false, "required": ["round"], "properties": { "round": { "type": "integer", "minimum": 0, "maximum": 6 } } },
+        { "type": "object", "additionalProperties": false, "required": ["map"], "properties": { "map": { "type": "object", "minProperties": 1, "maxProperties": 16 } } },
+        { "type": "object", "additionalProperties": false, "required": ["find"], "properties": { "find": { "type": "object", "additionalProperties": false, "required": ["path", "equals"], "properties": { "path": { "$ref": "#/$defs/path" }, "equals": { "type": ["string", "number", "boolean"] } } } } },
+        { "type": "object", "additionalProperties": false, "required": ["get"], "properties": { "get": { "$ref": "#/$defs/path" } } },
+        { "type": "object", "additionalProperties": false, "required": ["null_if"], "properties": { "null_if": { "type": "number", "description": "the value a source sends for no reading (USGS: -999999) becomes null" } } }
+      ]
+    },
+    "field": {
+      "type": "object", "additionalProperties": false, "required": ["from", "type"],
+      "properties": {
+        "from": { "$ref": "#/$defs/path" },
+        "type": { "enum": ["string", "number", "integer", "bool", "time"] },
+        "max_len": { "type": "integer", "minimum": 1, "maximum": 500, "description": "required for strings, refused otherwise" },
+        "transforms": { "type": "array", "minItems": 1, "maxItems": 6, "items": { "$ref": "#/$defs/transform" } },
+        "required": { "const": true, "description": "top-level entries only (the validator refuses it inside a group or list): when it resolves to null the whole answer is no_match, so a 200 in a wrong shape never replaces a good row" }
+      }
+    },
+    "group": {
+      "type": "object", "additionalProperties": false, "required": ["fields"],
+      "description": "With a from ending in [*] this is a list and limit (1-100) is required; otherwise an object and limit is refused. Field paths are relative to the element or object. For an object (no [*]), from may be left out: the fields are then relative to the document root.",
+      "properties": {
+        "from": { "$ref": "#/$defs/path" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "required": { "const": true, "description": "top-level entries only: a list needs at least one kept element unless the input array was empty; a group needs one non-null value" },
+        "fields": { "type": "object", "minProperties": 1, "maxProperties": 16, "propertyNames": { "pattern": "^[a-z][a-z0-9_]{0,31}$" }, "additionalProperties": { "$ref": "#/$defs/field" } }
+      }
+    },
+    "pick": {
+      "type": "object", "minProperties": 1, "maxProperties": 16,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_]{0,31}$" },
+      "additionalProperties": { "oneOf": [{ "$ref": "#/$defs/field" }, { "$ref": "#/$defs/group" }] }
+    },
+    "list": {
+      "type": "object", "additionalProperties": false, "required": ["id", "title", "items"],
+      "description": "lists/<name>.json: an enumeration a param may draw its values from",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,30}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "items": {
+          "type": "array", "minItems": 1, "maxItems": 64,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "name"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,16}$" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+              "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+              "url_values": { "type": "object", "maxProperties": 4, "additionalProperties": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,32}$" } }
+            }
+          }
+        }
+      }
+    },
+    "param": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["enum"], "properties": { "enum": { "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true, "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,32}$" } }, "default": { "type": "string" } } },
+        { "type": "object", "additionalProperties": false, "required": ["list"], "properties": { "list": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,30}$" }, "default": { "type": "string" } } },
+        { "type": "object", "additionalProperties": false, "required": ["pattern", "max_len"], "properties": { "pattern": { "type": "string", "minLength": 3, "maxLength": 100 }, "max_len": { "type": "integer", "minimum": 1, "maximum": 64 }, "default": { "type": "string" } } }
+      ]
+    }
+  }
+}

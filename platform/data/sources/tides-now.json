@@ -1,0 +1,97 @@
+{
+  "id": "tides-now",
+  "summary": "NOAA CO-OPS water level at a harbour, now",
+  "method": "GET",
+  "upstream": [
+    {
+      "hosts": [
+        "api.tidesandcurrents.noaa.gov"
+      ],
+      "url": "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=water_level&datum=MLLW&units=metric&time_zone=gmt&format=json&application=akmon-platform&station={station}&date=latest",
+      "accept": [
+        "application/json"
+      ]
+    }
+  ],
+  "pick": {
+    "station": {
+      "from": "metadata",
+      "fields": {
+        "id": {
+          "from": "id",
+          "type": "string",
+          "max_len": 8
+        },
+        "name": {
+          "from": "name",
+          "type": "string",
+          "max_len": 60
+        },
+        "lat": {
+          "from": "lat",
+          "type": "number",
+          "transforms": [
+            "to_number"
+          ]
+        },
+        "lon": {
+          "from": "lon",
+          "type": "number",
+          "transforms": [
+            "to_number"
+          ]
+        }
+      }
+    },
+    "t": {
+      "from": "data[0].t",
+      "type": "time",
+      "transforms": [
+        "to_iso_time"
+      ]
+    },
+    "level_m": {
+      "from": "data[0].v",
+      "type": "number",
+      "transforms": [
+        "to_number"
+      ],
+      "required": true
+    }
+  },
+  "params": {
+    "station": {
+      "list": "stations",
+      "default": "9414290"
+    }
+  },
+  "limits": {
+    "max_bytes": 8192,
+    "timeout_s": 3,
+    "min_interval_s": 60,
+    "max_variants": 64
+  },
+  "cache": {
+    "ttl_s": 360,
+    "max_stale_s": 10800,
+    "on_error": "serve_stale"
+  },
+  "licence": {
+    "name": "US Government public domain (NOAA CO-OPS)",
+    "url": "https://tidesandcurrents.noaa.gov/disclaimers.html",
+    "credit": "Water levels: NOAA CO-OPS",
+    "rules": "Show the credit. Do not edit the data and present it as official government material.",
+    "redistribute": true
+  },
+  "key": null,
+  "client": {
+    "user_agent": "akmon-platform/1",
+    "rate_note": "API asks for an application name and no heavy use; one fetch per station per 6 minutes at most"
+  },
+  "reviewed": {
+    "date": "2026-12-23",
+    "by": "council review, live-data PR",
+    "terms_read": "2026-12-23"
+  },
+  "fixture": "tides-now.upstream.json"
+}

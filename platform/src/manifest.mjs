@@ -16,6 +16,12 @@
 import { createHash } from "node:crypto";
 
 export const MAX_MANIFEST_BYTES = 32 * 1024;
+// `data.<id>` in uses names a live-data source (plans/live-data.md); at most this many per app.
+export const MAX_DATA_USES = 4;
+// Any well-formed id is accepted here, known or not: a source removed from the catalog later must not make the
+// manifests that name it fail (login, store and "Delete my data" would 404 for that app). Only the gate (its
+// catalog) and the builder (sources.json) refuse an unknown id.
+const DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 const MANIFEST_KEYS = new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 const USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
@@ -148,16 +154,19 @@ export function validateManifest(data, rawBytesLength) {
   if (!isText(data.title, 1, 80)) problems.push("title must be a string of 1-80 characters");
   const rawUses = data.uses;
   let uses = new Set();
+  const isDataUse = (u) => u.startsWith("data.") && DATA_ID.test(u.slice(5));
   if (
     !Array.isArray(rawUses) ||
     rawUses.length === 0 ||
-    !rawUses.every((u) => typeof u === "string" && USES.includes(u)) ||
+    !rawUses.every((u) => typeof u === "string" && (USES.includes(u) || isDataUse(u))) ||
     new Set(rawUses).size !== rawUses.length
   ) {
-    problems.push(`uses must list some of ${USES.join(", ")}, each once`);
+    problems.push(`uses must list some of ${USES.join(", ")}, or data.<source>, each once`);
   } else {
     uses = new Set(rawUses);
-    if (!uses.has("auth")) problems.push("uses must include auth to use the others");
+    if (rawUses.filter((u) => u.startsWith("data.")).length > MAX_DATA_USES) problems.push(`uses may name at most ${MAX_DATA_USES} data sources`);
+    // data.* alone needs no login; anything else in uses still does.
+    if (!uses.has("auth") && rawUses.some((u) => !u.startsWith("data."))) problems.push("uses must include auth to use the others");
   }
   if (uses.has("ai") && !has("recipes")) problems.push("an app that uses ai needs recipes");
   const recipes = [];

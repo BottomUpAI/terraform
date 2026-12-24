@@ -111,6 +111,27 @@ variable "apps_config" {
     error_message = "caps.ai_usd_per_app_month must be a number from 0 to 100 and caps.ai_usd_per_player_day from 0 to 5."
   }
 
+  # Live data (apps_data.tf): the apps it is switched on for. Optional; absent means none. The same rules as
+  # platform/src/config.mjs (a list of distinct app names, at most 64), so a typo fails the plan and not the Lambda.
+  # Every entry must be a JSON string: regex() and tostring() coerce a number or a bool (12 and true would match the
+  # name pattern as "12" and "true"), so each entry is also checked to equal its own tostring() (a number or a bool
+  # does not, since == does not coerce), and not to be null (tostring(null) is null, and null == null). The list is
+  # walked as the decoded tuple, never through tolist(), which would turn a mixed tuple into strings first.
+  validation {
+    condition = try(
+      !can(jsondecode(var.apps_config).data_apps) ? true : (
+        length(jsondecode(var.apps_config).data_apps) <= 64 &&
+        length(distinct(jsondecode(var.apps_config).data_apps)) == length(jsondecode(var.apps_config).data_apps) &&
+        alltrue([
+          for n in jsondecode(var.apps_config).data_apps :
+          try(n != null && n == tostring(n) && can(regex("^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$", n)), false)
+        ])
+      ),
+      false
+    )
+    error_message = "data_apps, when apps_config has it, must be a list of at most 64 distinct app names, each a JSON string matching ^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$."
+  }
+
   # AI jobs one player may run at once in an app (platform/src/ai.mjs); absent means 3. The Lambda reads anything
   # else as 1, so a typo would quietly turn parallel jobs off: refuse it at plan time instead.
   validation {

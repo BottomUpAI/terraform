@@ -1,6 +1,9 @@
 // Bundles src/handler.mjs into dist/handler.mjs, which Terraform zips for the
 // apps-platform Lambda (apps.tf). The bundle is committed; CI rebuilds it and
 // fails if it differs, so dist/ always matches src/.
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 // @atproto-labs/fetch-node (under the OAuth client) imports undici 6, 7 and 8
@@ -36,3 +39,55 @@ await build({
   legalComments: "none",
   logLevel: "info",
 });
+
+// The live data service (data/): two more small Lambdas, each its own bundle in its own directory so
+// Terraform zips only that one (apps_data.tf). Both import the virtual module `catalog:data`, which is the
+// reviewed list: every file in data/sources and data/lists, read here at build time and turned into a
+// frozen catalog by data/src/catalog.mjs. Nothing at run time can add to it, and a new source is one new
+// file there. The committed bundles are checked by CI like dist/handler.mjs.
+const here = dirname(fileURLToPath(import.meta.url));
+const dataDir = join(here, "data");
+
+const readJsonDir = (dir) => {
+  const out = {};
+  for (const f of readdirSync(dir).filter((n) => n.endsWith(".json")).sort()) {
+    out[f.slice(0, -".json".length)] = JSON.parse(readFileSync(join(dir, f), "utf8"));
+  }
+  return out;
+};
+
+const catalogPlugin = {
+  name: "catalog-data",
+  setup(b) {
+    b.onResolve({ filter: /^catalog:data$/ }, () => ({ path: "catalog:data", namespace: "catalog-data" }));
+    b.onLoad({ filter: /.*/, namespace: "catalog-data" }, () => {
+      const sources = readJsonDir(join(dataDir, "sources"));
+      const lists = readJsonDir(join(dataDir, "lists"));
+      return {
+        contents:
+          `import { buildCatalog } from ${JSON.stringify(resolve(dataDir, "src/catalog.mjs"))};\n` +
+          `export default buildCatalog({ sources: ${JSON.stringify(sources)}, lists: ${JSON.stringify(lists)} });\n`,
+        loader: "js",
+        resolveDir: dataDir,
+      };
+    });
+  },
+};
+
+for (const [entry, outfile] of [
+  ["data/src/gate-main.mjs", "data/dist/gate/index.mjs"],
+  ["data/src/fetcher-main.mjs", "data/dist/fetcher/index.mjs"],
+]) {
+  await build({
+    entryPoints: [entry],
+    outfile,
+    bundle: true,
+    platform: "node",
+    target: "node22",
+    format: "esm",
+    external: ["@aws-sdk/*"],
+    plugins: [catalogPlugin],
+    legalComments: "none",
+    logLevel: "info",
+  });
+}

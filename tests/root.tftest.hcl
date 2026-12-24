@@ -1267,3 +1267,599 @@ run "apps_config_not_json" {
 
   expect_failures = [var.apps_config]
 }
+
+# --- Live data (apps_data.tf) ---------------------------------------------------
+
+run "apps_data" {
+  command = plan
+
+  override_data {
+    target = data.aws_route53_zone.build
+    values = { zone_id = "Z05771993PCEFB6U1GKLW", name = "bitterbridge.net" }
+  }
+
+  override_data {
+    target = data.aws_caller_identity.current
+    values = { account_id = "123456789012" }
+  }
+
+  override_resource {
+    target          = aws_s3_bucket.build
+    override_during = plan
+    values = {
+      arn                         = "arn:aws:s3:::build.bitterbridge.net"
+      bucket                      = "build.bitterbridge.net"
+      bucket_regional_domain_name = "build.bitterbridge.net.s3.us-east-1.amazonaws.com"
+    }
+  }
+
+  override_resource {
+    target          = aws_s3_bucket.apps
+    override_during = plan
+    values = {
+      arn    = "arn:aws:s3:::apps.build.bitterbridge.net"
+      bucket = "apps.build.bitterbridge.net"
+    }
+  }
+
+  override_resource {
+    target          = aws_dynamodb_table.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:dynamodb:us-east-1:123456789012:table/apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_lambda_function.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:lambda:us-east-1:123456789012:function:apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_cloudwatch_log_group.apps_platform
+    override_during = plan
+    values = {
+      arn = "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/apps-platform"
+    }
+  }
+
+  override_resource {
+    target          = aws_dynamodb_table.apps_data_cache
+    override_during = plan
+    values = {
+      arn = "arn:aws:dynamodb:us-east-1:123456789012:table/apps-data-cache"
+    }
+  }
+
+  override_resource {
+    target          = aws_lambda_function.apps_data_fetcher
+    override_during = plan
+    values = {
+      arn = "arn:aws:lambda:us-east-1:123456789012:function:apps-data-fetcher"
+    }
+  }
+
+  override_resource {
+    target          = aws_lambda_function.apps_data_gate
+    override_during = plan
+    values = {
+      arn = "arn:aws:lambda:us-east-1:123456789012:function:apps-data-gate"
+    }
+  }
+
+  override_resource {
+    target          = aws_cloudwatch_log_group.apps_data_gate
+    override_during = plan
+    values = {
+      arn = "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/apps-data-gate"
+    }
+  }
+
+  override_resource {
+    target          = aws_cloudwatch_log_group.apps_data_fetcher
+    override_during = plan
+    values = {
+      arn = "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/apps-data-fetcher"
+    }
+  }
+
+  override_resource {
+    target          = aws_lambda_function_url.apps_data_gate
+    override_during = plan
+    values = {
+      function_url = "https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.us-east-1.on.aws/"
+    }
+  }
+
+  assert {
+    condition = (
+      aws_dynamodb_table.apps_data_cache.name == "apps-data-cache" &&
+      aws_dynamodb_table.apps_data_cache.billing_mode == "PAY_PER_REQUEST" &&
+      aws_dynamodb_table.apps_data_cache.hash_key == "pk" &&
+      aws_dynamodb_table.apps_data_cache.range_key == "sk" &&
+      aws_dynamodb_table.apps_data_cache.ttl[0].attribute_name == "expires_at" &&
+      aws_dynamodb_table.apps_data_cache.ttl[0].enabled &&
+      aws_dynamodb_table.apps_data_cache.point_in_time_recovery[0].enabled == false &&
+      toset([for a in aws_dynamodb_table.apps_data_cache.attribute : "${a.name}:${a.type}"]) == toset(["pk:S", "sk:S"])
+    )
+    error_message = "the cache table is on-demand, pk/sk strings, TTL on expires_at, no point-in-time recovery"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_function.apps_data_gate.runtime == "nodejs22.x" &&
+      aws_lambda_function.apps_data_fetcher.runtime == "nodejs22.x" &&
+      tolist(aws_lambda_function.apps_data_gate.architectures) == tolist(["arm64"]) &&
+      tolist(aws_lambda_function.apps_data_fetcher.architectures) == tolist(["arm64"]) &&
+      aws_lambda_function.apps_data_gate.handler == "index.handler" &&
+      aws_lambda_function.apps_data_fetcher.handler == "index.handler" &&
+      aws_lambda_function.apps_data_gate.memory_size == 128 &&
+      aws_lambda_function.apps_data_gate.timeout == 5 &&
+      aws_lambda_function.apps_data_fetcher.memory_size == 256 &&
+      aws_lambda_function.apps_data_fetcher.timeout == 10
+    )
+    error_message = "gate 128 MB / 5 s, fetcher 256 MB / 10 s, nodejs22.x on arm64"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_function.apps_data_gate.reserved_concurrent_executions == 10 &&
+      aws_lambda_function.apps_data_fetcher.reserved_concurrent_executions == 3 &&
+      aws_lambda_function.apps_platform.reserved_concurrent_executions == 25
+    )
+    error_message = "reserved concurrency: gate 10, fetcher 3 (25 for apps-platform, unchanged: 38 in all, the runbook checks the account limit)"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_function.apps_data_gate.environment[0].variables == tomap({
+        TABLE               = "apps-data-cache"
+        BUCKET              = "apps.build.bitterbridge.net"
+        CONFIG_PARAM        = "/apps/config"
+        ORIGIN_SECRET_PARAM = "/apps/origin-secret"
+        FETCHER_FUNCTION    = "apps-data-fetcher"
+      }) &&
+      aws_lambda_function.apps_data_fetcher.environment[0].variables == tomap({ TABLE = "apps-data-cache" })
+    )
+    error_message = "the gate and the fetcher get exactly their environment (the fetcher only the table)"
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_log_group.apps_data_gate.retention_in_days == 30 &&
+      aws_cloudwatch_log_group.apps_data_fetcher.retention_in_days == 30 &&
+      aws_cloudwatch_log_group.apps_data_gate.name == "/aws/lambda/apps-data-gate" &&
+      aws_cloudwatch_log_group.apps_data_fetcher.name == "/aws/lambda/apps-data-fetcher"
+    )
+    error_message = "log groups keep 30 days"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_function_url.apps_data_gate.authorization_type == "NONE" &&
+      aws_lambda_permission.apps_data_gate_url.action == "lambda:InvokeFunctionUrl" &&
+      aws_lambda_permission.apps_data_gate_url.principal == "*" &&
+      aws_lambda_permission.apps_data_gate_url.function_url_auth_type == "NONE" &&
+      aws_lambda_permission.apps_data_gate_url.function_name == "apps-data-gate" &&
+      aws_lambda_permission.apps_data_gate_url_invoke.action == "lambda:InvokeFunction" &&
+      aws_lambda_permission.apps_data_gate_url_invoke.principal == "*" &&
+      aws_lambda_permission.apps_data_gate_url_invoke.invoked_via_function_url == true &&
+      aws_lambda_permission.apps_data_gate_url_invoke.function_name == "apps-data-gate"
+    )
+    error_message = "the gate's URL is NONE auth with the same permission pair as apps-platform"
+  }
+
+  # The gate: exactly these actions, no wildcard action, no wildcard resource except the key pattern kms already uses in apps.tf.
+  assert {
+    condition = (
+      toset(flatten([for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement : s.Action])) == toset([
+        "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:ConditionCheckItem",
+        "s3:GetObject", "ssm:GetParameter", "kms:Decrypt", "lambda:InvokeFunction", "logs:CreateLogStream", "logs:PutLogEvents",
+      ]) &&
+      alltrue([for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement : s.Effect == "Allow" && !anytrue([for a in flatten([s.Action]) : strcontains(a, "*")])]) &&
+      toset(flatten([
+        for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement :
+        flatten([s.Resource]) if contains(flatten([s.Action]), "dynamodb:GetItem")
+      ])) == toset(["arn:aws:dynamodb:us-east-1:123456789012:table/apps-data-cache"]) &&
+      toset(flatten([
+        for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement :
+        flatten([s.Resource]) if contains(flatten([s.Action]), "ssm:GetParameter")
+      ])) == toset(["arn:aws:ssm:us-east-1:123456789012:parameter/apps/config", "arn:aws:ssm:us-east-1:123456789012:parameter/apps/origin-secret"]) &&
+      toset(flatten([
+        for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement :
+        flatten([s.Resource]) if contains(flatten([s.Action]), "s3:GetObject")
+      ])) == toset(["arn:aws:s3:::apps.build.bitterbridge.net/registry/*"]) &&
+      toset(flatten([
+        for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement :
+        flatten([s.Resource]) if contains(flatten([s.Action]), "lambda:InvokeFunction")
+      ])) == toset(["arn:aws:lambda:us-east-1:123456789012:function:apps-data-fetcher"]) &&
+      # The only resource with a * is the kms key pattern, and it is limited to SSM.
+      toset([
+        for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement :
+        s.Sid if anytrue([for r in flatten([s.Resource]) : strcontains(r, "*")])
+      ]) == toset(["Registry", "SecureStrings", "Logs"]) &&
+      one([for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement : s if s.Sid == "SecureStrings"]).Condition.StringEquals["kms:ViaService"] == "ssm.us-east-1.amazonaws.com" &&
+      flatten([one([for s in jsondecode(aws_iam_role_policy.apps_data_gate.policy).Statement : s if s.Sid == "SecureStrings"]).Action]) == ["kms:Decrypt"]
+    )
+    error_message = "the gate role has exactly the contract's actions on exactly its resources"
+  }
+
+  # The fetcher: the table and its logs, nothing else. The one delete is the lock free, only on "data#lock" items.
+  assert {
+    condition = (
+      toset(flatten([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s.Action])) == toset([
+        "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:ConditionCheckItem",
+        "dynamodb:DeleteItem", "logs:CreateLogStream", "logs:PutLogEvents",
+      ]) &&
+      !anytrue([
+        for a in flatten([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s.Action]) :
+        anytrue([for p in ["ssm:", "s3:", "kms:", "lambda:", "secretsmanager:", "*"] : strcontains(a, p)])
+      ]) &&
+      toset(flatten([
+        for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement :
+        flatten([s.Resource]) if contains(flatten([s.Action]), "dynamodb:GetItem")
+      ])) == toset(["arn:aws:dynamodb:us-east-1:123456789012:table/apps-data-cache"]) &&
+      alltrue([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s.Effect == "Allow"])
+    )
+    error_message = "the fetcher role has the cache table and logs only: no ssm, s3, kms, invoke"
+  }
+
+  assert {
+    condition = (
+      # DeleteItem appears in exactly one statement, alone, on the table, with the leading-key condition.
+      length([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s if contains(flatten([s.Action]), "dynamodb:DeleteItem")]) == 1 &&
+      flatten([one([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s if contains(flatten([s.Action]), "dynamodb:DeleteItem")]).Action]) == ["dynamodb:DeleteItem"] &&
+      one([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s if contains(flatten([s.Action]), "dynamodb:DeleteItem")]).Resource == "arn:aws:dynamodb:us-east-1:123456789012:table/apps-data-cache" &&
+      one([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s if contains(flatten([s.Action]), "dynamodb:DeleteItem")]).Condition == {
+        "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["data#lock"] }
+      } &&
+      # Every other statement has no condition.
+      alltrue([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : !can(s.Condition) if !contains(flatten([s.Action]), "dynamodb:DeleteItem")]) &&
+      # No batch or table-level delete either.
+      !anytrue([for a in flatten([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s.Action]) : contains(["dynamodb:BatchWriteItem", "dynamodb:DeleteTable", "dynamodb:TransactWriteItems"], a)])
+    )
+    error_message = "the fetcher may DeleteItem only on data#lock items (ForAllValues:StringEquals dynamodb:LeadingKeys), nothing else deletes"
+  }
+
+  assert {
+    condition = (
+      toset([for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement : s.Sid]) == toset(["Table", "FreeLock", "Logs"]) &&
+      toset(flatten([
+        for s in jsondecode(aws_iam_role_policy.apps_data_fetcher.policy).Statement :
+        flatten([s.Resource]) if s.Sid == "Logs"
+      ])) == toset(["arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/apps-data-fetcher:*"])
+    )
+    error_message = "the fetcher may write only its own log group"
+  }
+
+  # Async invokes: no 6-hour queue, no retries (an emergency stop must not replay hours of refreshes).
+  assert {
+    condition = (
+      aws_lambda_function_event_invoke_config.apps_data_fetcher.function_name == "apps-data-fetcher" &&
+      aws_lambda_function_event_invoke_config.apps_data_fetcher.maximum_event_age_in_seconds == 60 &&
+      aws_lambda_function_event_invoke_config.apps_data_fetcher.maximum_retry_attempts == 0
+    )
+    error_message = "the fetcher's async invoke config: events older than 60 s are dropped, no retries"
+  }
+
+  # The new behavior comes before /_platform/* (the first match wins, in config order).
+  assert {
+    condition = (
+      [for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b.path_pattern] == ["/_platform/v1/data/*", "/_platform/*"]
+    )
+    error_message = "/_platform/v1/data/* is ordered before /_platform/*"
+  }
+
+  assert {
+    condition = (
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/data/*"]).target_origin_id == "apps-data" &&
+      toset(one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/data/*"]).allowed_methods) == toset(["GET", "HEAD"]) &&
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/data/*"]).viewer_protocol_policy == "https-only" &&
+      one(one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/data/*"]).function_association).event_type == "viewer-request"
+    )
+    error_message = "the data behavior is GET/HEAD, HTTPS only, to apps-data, with the same viewer-request function"
+  }
+
+  assert {
+    condition = (
+      aws_cloudfront_cache_policy.build_data.min_ttl == 0 &&
+      aws_cloudfront_cache_policy.build_data.default_ttl == 60 &&
+      aws_cloudfront_cache_policy.build_data.max_ttl == 300 &&
+      aws_cloudfront_cache_policy.build_data.parameters_in_cache_key_and_forwarded_to_origin[0].enable_accept_encoding_gzip &&
+      aws_cloudfront_cache_policy.build_data.parameters_in_cache_key_and_forwarded_to_origin[0].enable_accept_encoding_brotli &&
+      aws_cloudfront_cache_policy.build_data.parameters_in_cache_key_and_forwarded_to_origin[0].cookies_config[0].cookie_behavior == "none" &&
+      aws_cloudfront_cache_policy.build_data.parameters_in_cache_key_and_forwarded_to_origin[0].headers_config[0].header_behavior == "whitelist" &&
+      toset(aws_cloudfront_cache_policy.build_data.parameters_in_cache_key_and_forwarded_to_origin[0].headers_config[0].headers[0].items) == toset(["x-akmon-app"])
+    )
+    error_message = "the cache policy: ttl 0/60/300, keyed on x-akmon-app, no cookies, gzip and brotli"
+  }
+
+  # Needs the seven source files (platform/data/sources/*.json): the union of their params.
+  assert {
+    condition = (
+      aws_cloudfront_cache_policy.build_data.parameters_in_cache_key_and_forwarded_to_origin[0].query_strings_config[0].query_string_behavior == "whitelist" &&
+      toset(aws_cloudfront_cache_policy.build_data.parameters_in_cache_key_and_forwarded_to_origin[0].query_strings_config[0].query_strings[0].items) == toset(["window", "min", "station", "site"])
+    )
+    error_message = "the cache key's query names are the union of the sources' params: window, min, station, site"
+  }
+
+  assert {
+    condition = (
+      toset(aws_cloudfront_origin_request_policy.build_data.headers_config[0].headers[0].items) == toset(["x-akmon-app"]) &&
+      aws_cloudfront_origin_request_policy.build_data.headers_config[0].header_behavior == "whitelist" &&
+      aws_cloudfront_origin_request_policy.build_data.cookies_config[0].cookie_behavior == "none" &&
+      aws_cloudfront_origin_request_policy.build_data.query_strings_config[0].query_string_behavior == "none"
+    )
+    error_message = "the origin request policy lists only x-akmon-app, never the viewer address (the keyed query names reach the origin through the cache policy)"
+  }
+
+  assert {
+    condition = (
+      aws_cloudfront_response_headers_policy.build_data.security_headers_config[0].content_security_policy[0].content_security_policy == "default-src 'none'; frame-ancestors 'none'" &&
+      length(aws_cloudfront_response_headers_policy.build_data.security_headers_config[0].content_type_options) == 1 &&
+      aws_cloudfront_response_headers_policy.build_data.security_headers_config[0].strict_transport_security[0].access_control_max_age_sec == 63072000 &&
+      [for i in aws_cloudfront_response_headers_policy.build_data.custom_headers_config[0].items : lower(i.header)] == ["x-robots-tag"] &&
+      !anytrue([for i in aws_cloudfront_response_headers_policy.build_data.custom_headers_config[0].items : lower(i.header) == "cache-control"])
+    )
+    error_message = "the data headers policy sets nosniff, HSTS, CSP none and noindex, and does not touch Cache-Control"
+  }
+
+  # Nothing that exists changed.
+  assert {
+    condition = (
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/*"]).target_origin_id == "apps-platform" &&
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/*"]).cache_policy_id == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" &&
+      toset(one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/*"]).allowed_methods) == toset(["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]) &&
+      aws_iam_role.apps_platform.name == "apps-platform" &&
+      toset(flatten([for s in jsondecode(aws_iam_role_policy.apps_platform.policy).Statement : s.Sid])) == toset(["Table", "Media", "ListMedia", "Registry", "ReadParameters", "WriteAppKeys", "SecureStrings", "Worker", "Logs"]) &&
+      aws_dynamodb_table.apps_platform.name == "apps-platform"
+    )
+    error_message = "the existing /_platform/* behavior, origin and apps-platform role are unchanged"
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.apps_data_gate_invocations.alarm_name == "apps-data-gate-invocations" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_invocations.metric_name == "Invocations" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_invocations.dimensions == tomap({ FunctionName = "apps-data-gate" }) &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_invocations.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_invocations.period == 3600 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_invocations.threshold == 50000 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_invocations.comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.alarm_name == "apps-data-fetch-invocations" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.namespace == "AppsData" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.metric_name == "DataFetchAttempts" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.period == 3600 &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.threshold == 360 &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_calls.alarm_name == "apps-data-fetch-calls" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_calls.namespace == "AWS/Lambda" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_calls.metric_name == "Invocations" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_calls.dimensions == tomap({ FunctionName = "apps-data-fetcher" }) &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_calls.period == 3600 &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_calls.threshold == 2400 &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_calls.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.log_group_name == "/aws/lambda/apps-data-fetcher" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.pattern == "?\"fetched\" ?\"failed\"" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].name == "DataFetchAttempts" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].namespace == "AppsData" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].value == "1" &&
+      aws_cloudwatch_log_metric_filter.apps_data_lock_stuck.log_group_name == "/aws/lambda/apps-data-fetcher" &&
+      aws_cloudwatch_log_metric_filter.apps_data_lock_stuck.pattern == "\"lock_not_freed\"" &&
+      aws_cloudwatch_log_metric_filter.apps_data_lock_stuck.metric_transformation[0].name == "DataLockStuck" &&
+      aws_cloudwatch_log_metric_filter.apps_data_lock_stuck.metric_transformation[0].namespace == "AppsData" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.alarm_name == "apps-data-lock-stuck" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.namespace == "AppsData" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.metric_name == "DataLockStuck" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.period == 300 &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.threshold == 1 &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      aws_cloudwatch_metric_alarm.apps_data_lock_stuck.treat_missing_data == "notBreaching" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.alarm_name == "apps-data-fetch-throttles" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.metric_name == "Throttles" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.threshold == 1 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_errors.alarm_name == "apps-data-gate-errors" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_errors.metric_name == "Errors" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_errors.dimensions == tomap({ FunctionName = "apps-data-gate" }) &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_errors.threshold == 5 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.alarm_name == "apps-data-gate-5xx" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.namespace == "AWS/Lambda" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.metric_name == "Url5xxCount" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.dimensions == tomap({ FunctionName = "apps-data-gate" }) &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.period == 300 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.threshold == 5 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.comparison_operator == "GreaterThanOrEqualToThreshold"
+    )
+    error_message = "the seven data alarms, the two metric filters, and their thresholds"
+  }
+
+  assert {
+    condition = alltrue([
+      for a in [
+        aws_cloudwatch_metric_alarm.apps_data_gate_invocations,
+        aws_cloudwatch_metric_alarm.apps_data_fetch_invocations,
+        aws_cloudwatch_metric_alarm.apps_data_fetch_calls,
+        aws_cloudwatch_metric_alarm.apps_data_fetch_throttles,
+        aws_cloudwatch_metric_alarm.apps_data_gate_errors,
+        aws_cloudwatch_metric_alarm.apps_data_gate_5xx,
+        aws_cloudwatch_metric_alarm.apps_data_lock_stuck,
+      ] : a.treat_missing_data == "notBreaching" && length(a.alarm_actions) == 0
+    ])
+    error_message = "the data alarms treat missing data as fine and notify no one without a topic"
+  }
+}
+
+run "apps_data_alarm_actions_use_the_topic" {
+  command = plan
+
+  variables {
+    apps_alarm_topic_arn = "arn:aws:sns:us-east-1:123456789012:alarms"
+  }
+
+  assert {
+    condition = alltrue([
+      for a in [
+        aws_cloudwatch_metric_alarm.apps_data_gate_invocations,
+        aws_cloudwatch_metric_alarm.apps_data_fetch_invocations,
+        aws_cloudwatch_metric_alarm.apps_data_fetch_calls,
+        aws_cloudwatch_metric_alarm.apps_data_fetch_throttles,
+        aws_cloudwatch_metric_alarm.apps_data_gate_errors,
+        aws_cloudwatch_metric_alarm.apps_data_gate_5xx,
+        aws_cloudwatch_metric_alarm.apps_data_lock_stuck,
+      ] : a.alarm_actions == toset(["arn:aws:sns:us-east-1:123456789012:alarms"])
+    ])
+    error_message = "the data alarms notify the topic"
+  }
+}
+
+# data_apps: optional, a list of distinct app names, at most 64 (platform/src/config.mjs).
+run "apps_config_data_apps_valid" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { aurora-desk = { enabled = true, allowlist_dids = [] } }
+      data_apps        = ["aurora-desk", "box-breathing"]
+    })
+  }
+
+  assert {
+    condition     = jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).data_apps == ["aurora-desk", "box-breathing"]
+    error_message = "data_apps reaches SSM as written"
+  }
+}
+
+run "apps_config_data_apps_empty_valid" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_apps = [] })
+  }
+}
+
+run "apps_config_data_apps_64_valid" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_apps = [for i in range(64) : "app-${format("%02d", i)}"] })
+  }
+
+  # 64 names are about 640 bytes: this must not be refused as too big for SSM either.
+}
+
+run "apps_config_data_apps_duplicate" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_apps = ["aurora-desk", "aurora-desk"] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_bad_name" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_apps = ["Aurora_Desk"] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_65_names" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_apps = [for i in range(65) : "app-${format("%02d", i)}"] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_not_a_list" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_apps = "aurora-desk" })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_a_map" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_apps = { aurora-desk = true } })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_a_non_string" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_apps = [7] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_entry_number" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_apps\":[12]}"
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_entry_bool" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_apps\":[true]}"
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_entry_null" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_apps\":[null]}"
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_entry_a_list" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_apps\":[[\"a\"]]}"
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_apps_entry_mixed" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_apps\":[\"aurora-desk\", 12]}"
+  }
+
+  expect_failures = [var.apps_config]
+}
