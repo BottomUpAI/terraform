@@ -35945,7 +35945,7 @@ function cleanName(v) {
   return Array.from(text3).slice(0, MAX_NAME).join("").trim();
 }
 function clean2(answer) {
-  if (typeof answer !== "object" || answer === null || !Array.isArray(answer.actors)) throw new Error("malformed");
+  if (typeof answer !== "object" || answer === null || !Array.isArray(answer.actors)) throw Object.assign(new Error("malformed"), { noBackoff: true });
   const out = [];
   const seen = /* @__PURE__ */ new Set();
   for (const a of answer.actors.slice(0, ASK_FOR * 2)) {
@@ -35971,11 +35971,18 @@ function publicTypeahead({ fetch = globalThis.fetch, base = TYPEAHEAD, timeoutMs
         });
         throw new Error("typeahead failed");
       }
-      return JSON.parse((await readCapped(res, MAX_ANSWER_BYTES5)).toString("utf8"));
+      const text3 = (await readCapped(res, MAX_ANSWER_BYTES5)).toString("utf8");
+      try {
+        return JSON.parse(text3);
+      } catch {
+        throw Object.assign(new Error("malformed"), { noBackoff: true });
+      }
     }
   };
 }
 function addressKey(ip) {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
+  if (mapped) return mapped[1];
   if (!ip.includes(":")) return ip;
   const [head, tail = ""] = ip.toLowerCase().split("::");
   const a = head.split(":").filter(Boolean);
@@ -35986,25 +35993,27 @@ function addressKey(ip) {
 var empty2 = () => ({ status: 200, body: { suggestions: [] } });
 var caches3 = /* @__PURE__ */ new WeakMap();
 var backoff = /* @__PURE__ */ new WeakMap();
-async function lookup2(typeahead, clock, q, allowCall) {
+async function lookup2(typeahead, clock, who, q, allowCall) {
   let cache2 = caches3.get(typeahead);
   if (!cache2) caches3.set(typeahead, cache2 = /* @__PURE__ */ new Map());
   const now2 = clock.now();
-  const hit = cache2.get(q);
+  const key = `${who}\0${q}`;
+  const hit = cache2.get(key);
   if (hit && now2 - hit.at < hit.ttl) return hit.promise;
-  cache2.delete(q);
+  cache2.delete(key);
   if ((backoff.get(typeahead) ?? 0) > now2 || !await allowCall()) return [];
-  const again = cache2.get(q);
+  const again = cache2.get(key);
   if (again && clock.now() - again.at < again.ttl) return again.promise;
+  if ((backoff.get(typeahead) ?? 0) > clock.now()) return [];
   for (const [k, v] of cache2) if (now2 - v.at >= v.ttl) cache2.delete(k);
   while (cache2.size >= CACHE_MAX) cache2.delete(cache2.keys().next().value);
   const entry = { at: now2, ttl: CACHE_SECONDS4, promise: null };
-  entry.promise = Promise.resolve().then(() => typeahead.search(q)).then(clean2).catch(() => {
+  entry.promise = Promise.resolve().then(() => typeahead.search(q)).then(clean2).catch((err) => {
     entry.ttl = FAILURE_CACHE_SECONDS;
-    backoff.set(typeahead, clock.now() + BACKOFF_SECONDS);
+    if (!err?.noBackoff) backoff.set(typeahead, clock.now() + BACKOFF_SECONDS);
     return [];
   });
-  cache2.set(q, entry);
+  cache2.set(key, entry);
   return entry.promise;
 }
 async function suggestRoute(req, deps) {
@@ -36023,7 +36032,7 @@ async function suggestRoute(req, deps) {
         return false;
       }
     };
-    return { status: 200, body: { suggestions: await lookup2(deps.typeahead, deps.clock, q, allowCall) } };
+    return { status: 200, body: { suggestions: await lookup2(deps.typeahead, deps.clock, addressKey(req.ip), q, allowCall) } };
   } catch {
     return empty2();
   }

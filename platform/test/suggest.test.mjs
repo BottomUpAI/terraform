@@ -178,14 +178,14 @@ test("a failing upstream is not asked again for 15 s, whatever q; a good answer 
   assert.equal(t.deps.typeahead.calls.length, 3);
 });
 
-test("two askers of one q at once share one upstream call", async () => {
+test("one visitor's two requests for one q at once share one upstream call", async () => {
   let release;
   const gate = new Promise((r) => (release = r));
   const t = setup(async () => {
     await gate;
     return { actors: [actor("one.test", "One")] };
   });
-  const both = Promise.all([ask(t.platform, "on"), ask(t.platform, "on", { ip: "192.0.2.77" })]);
+  const both = Promise.all([ask(t.platform, "on"), ask(t.platform, "on")]);
   await new Promise((r) => setImmediate(r));
   release();
   const [a, b] = await both;
@@ -230,7 +230,7 @@ test("the suggest counters never use up the login route's limit, and the login's
   assert.equal(body(await ask(t2.platform, "free")).suggestions.length, 1);
 });
 
-test("a per-app limit on upstream calls: many addresses can't make Bluesky work harder, and cached answers cost nothing against it", async () => {
+test("a per-app limit on upstream calls: many addresses can't make Bluesky work harder, and a visitor's cached answers cost nothing against it", async () => {
   const t = setup((q) => ({ actors: [actor(`${q}.test`, q)] }));
   const addr = (i) => `10.${i % 250}.${Math.floor(i / 250)}.1`;
   let served = 0;
@@ -239,14 +239,16 @@ test("a per-app limit on upstream calls: many addresses can't make Bluesky work 
   }
   assert.equal(served, APP_MISSES_PER_MINUTE);
   assert.equal(t.deps.typeahead.calls.length, APP_MISSES_PER_MINUTE);
-  // Past the limit, an answer already in the cache is still served, from any address.
-  assert.equal(body(await ask(t.platform, "x0", { ip: "203.0.113.5" })).suggestions.length, 1);
+  // Past the limit, the visitor's own cached answer is still served; another visitor gets nothing for it.
+  assert.equal(body(await ask(t.platform, "x0", { ip: addr(0) })).suggestions.length, 1);
+  assert.equal(body(await ask(t.platform, "x0", { ip: "203.0.113.5" })).suggestions.length, 0);
   assert.deepEqual(body(await ask(t.platform, "never-asked", { ip: "203.0.113.6" })), { suggestions: [] });
   assert.equal(t.deps.typeahead.calls.length, APP_MISSES_PER_MINUTE);
 });
 
 test("an IPv6 address is counted by its /64", async () => {
   assert.equal(addressKey("192.0.2.10"), "192.0.2.10");
+  assert.equal(addressKey("::ffff:192.0.2.10"), "192.0.2.10");
   assert.equal(addressKey("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), addressKey("2001:DB8:1:2::1"));
   assert.equal(addressKey("2001:db8:1:2::"), "2001:db8:1:2:0:0:0:0".split(":").slice(0, 4).join(":") + "::/64");
   assert.notEqual(addressKey("2001:db8:1:2::1"), addressKey("2001:db8:1:3::1"));
@@ -291,6 +293,36 @@ test("a page on another site gets an empty list; the app's own origin is fine", 
   assert.deepEqual(body(await ask(t.platform, "amy", { headers: { origin: `https://other-app.${DOMAIN}` } })), { suggestions: [] });
   assert.equal(body(await ask(t.platform, "amy", { headers: SAME_SITE })).suggestions.length, 1);
   assert.equal(t.deps.typeahead.calls.length, 1);
+});
+
+test("nobody learns what another visitor typed: a q someone else asked is not answered from the cache, whatever the counters say", async () => {
+  const t = setup((q) => ({ actors: [actor(`${q}.test`, q)] }));
+  await ask(t.platform, "alice", { ip: "192.0.2.1" });
+  assert.equal(t.deps.typeahead.calls.length, 1);
+  await ask(t.platform, "alice", { ip: "192.0.2.2" }); // another visitor: its own upstream call, not alice's cached answer
+  assert.equal(t.deps.typeahead.calls.length, 2);
+  // With the app's upstream allowance spent, a q only another visitor asked gets nothing, same as a q nobody asked.
+  for (let i = 0; i < APP_MISSES_PER_MINUTE; i++) await ask(t.platform, `fill${i}`, { ip: `10.1.${i % 250}.${Math.floor(i / 250)}` });
+  const asked = body(await ask(t.platform, "alice", { ip: "192.0.2.3" }));
+  const never = body(await ask(t.platform, "zebra", { ip: "192.0.2.4" }));
+  assert.deepEqual(asked, never);
+  assert.deepEqual(asked, { suggestions: [] });
+});
+
+test("a bad body from Bluesky does not switch suggestions off; a failing status does", async () => {
+  const bad = setup({ nope: 1 });
+  await ask(bad.platform, "aa");
+  await ask(bad.platform, "bb");
+  assert.equal(bad.deps.typeahead.calls.length, 2);
+  const t = testPlatform();
+  t.deps.typeahead = publicTypeahead({ fetch: async () => new Response("{not json", { status: 200 }) });
+  assert.deepEqual(body(await ask(t.platform, "aa")), { suggestions: [] });
+  const t2 = testPlatform();
+  let calls = 0;
+  t2.deps.typeahead = publicTypeahead({ fetch: async () => { calls++; return new Response("{}", { status: 429 }); } });
+  await ask(t2.platform, "aa");
+  await ask(t2.platform, "bb");
+  assert.equal(calls, 1);
 });
 
 test("the platform's off switches apply: closed, app disabled, no origin secret, unknown app; and only GET", async () => {

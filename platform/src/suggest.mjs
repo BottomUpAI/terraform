@@ -57,7 +57,7 @@ export function cleanName(v) {
 
 /** What an upstream answer is worth: at most MAX_RESULTS of { handle, displayName }, in Bluesky's order. Throws on a wrong shape. */
 export function clean(answer) {
-  if (typeof answer !== "object" || answer === null || !Array.isArray(answer.actors)) throw new Error("malformed");
+  if (typeof answer !== "object" || answer === null || !Array.isArray(answer.actors)) throw Object.assign(new Error("malformed"), { noBackoff: true });
   const out = [];
   const seen = new Set();
   for (const a of answer.actors.slice(0, ASK_FOR * 2)) {
@@ -84,13 +84,20 @@ export function publicTypeahead({ fetch = globalThis.fetch, base = TYPEAHEAD, ti
         await res.body?.cancel().catch(() => {});
         throw new Error("typeahead failed");
       }
-      return JSON.parse((await readCapped(res, MAX_ANSWER_BYTES)).toString("utf8"));
+      const text = (await readCapped(res, MAX_ANSWER_BYTES)).toString("utf8");
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw Object.assign(new Error("malformed"), { noBackoff: true });
+      }
     },
   };
 }
 
 /** The counter's address: an IPv4 address whole, an IPv6 one by its /64 (one household or one rented range is one address). */
 export function addressKey(ip) {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
+  if (mapped) return mapped[1];
   if (!ip.includes(":")) return ip;
   const [head, tail = ""] = ip.toLowerCase().split("::");
   const a = head.split(":").filter(Boolean);
@@ -108,28 +115,32 @@ const caches = new WeakMap();
 const backoff = new WeakMap(); // typeahead -> second until which no call goes out
 
 /** The list for q: from the cache, or one upstream call (`allowCall()` says whether the app may make one). */
-async function lookup(typeahead, clock, q, allowCall) {
+async function lookup(typeahead, clock, who, q, allowCall) {
   let cache = caches.get(typeahead);
   if (!cache) caches.set(typeahead, (cache = new Map()));
   const now = clock.now();
-  const hit = cache.get(q);
+  // Per visitor: what one visitor typed is never answered faster (or at all) to another.
+  const key = `${who}\0${q}`;
+  const hit = cache.get(key);
   if (hit && now - hit.at < hit.ttl) return hit.promise;
-  cache.delete(q);
+  cache.delete(key);
   if ((backoff.get(typeahead) ?? 0) > now || !(await allowCall())) return [];
-  const again = cache.get(q); // another asker of this q got here while the counter was read
+  const again = cache.get(key); // the same visitor's earlier request got here while the counter was read
   if (again && clock.now() - again.at < again.ttl) return again.promise;
+  if ((backoff.get(typeahead) ?? 0) > clock.now()) return [];
   for (const [k, v] of cache) if (now - v.at >= v.ttl) cache.delete(k);
   while (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
   const entry = { at: now, ttl: CACHE_SECONDS, promise: null };
   entry.promise = Promise.resolve()
     .then(() => typeahead.search(q))
     .then(clean)
-    .catch(() => {
+    .catch((err) => {
       entry.ttl = FAILURE_CACHE_SECONDS;
-      backoff.set(typeahead, clock.now() + BACKOFF_SECONDS);
+      // A refusal, an error status, a timeout or a network failure means the upstream is struggling; a bad body is no reason to stop asking.
+      if (!err?.noBackoff) backoff.set(typeahead, clock.now() + BACKOFF_SECONDS);
       return [];
     });
-  cache.set(q, entry);
+  cache.set(key, entry);
   return entry.promise;
 }
 
@@ -151,7 +162,7 @@ async function suggestRoute(req, deps) {
         return false;
       }
     };
-    return { status: 200, body: { suggestions: await lookup(deps.typeahead, deps.clock, q, allowCall) } };
+    return { status: 200, body: { suggestions: await lookup(deps.typeahead, deps.clock, addressKey(req.ip), q, allowCall) } };
   } catch {
     return empty();
   }
