@@ -76,6 +76,9 @@ jobs:
           GITHUB_TOKEN: ${{ steps.get-github-token.outputs.github-token }}
           # The apps platform config (apps.tf): sensitive, so a secret, not a file.
           TF_VAR_apps_config: ${{ secrets.APPS_CONFIG }}
+          # Where the apps platform's and the live data service's alarms tell someone (apps.tf): the SNS topic's ARN, set once
+          # as an Actions variable (not a secret). Empty or unset: the alarms exist and tell no one.
+          TF_VAR_apps_alarm_topic_arn: ${{ vars.APPS_ALARM_TOPIC_ARN }}
         with:
           working-directory: '.'
 
@@ -87,6 +90,9 @@ jobs:
           GITHUB_TOKEN: ${{ steps.get-github-token.outputs.github-token }}
           # The apps platform config (apps.tf): sensitive, so a secret, not a file.
           TF_VAR_apps_config: ${{ secrets.APPS_CONFIG }}
+          # Where the apps platform's and the live data service's alarms tell someone (apps.tf): the SNS topic's ARN, set once
+          # as an Actions variable (not a secret). Empty or unset: the alarms exist and tell no one.
+          TF_VAR_apps_alarm_topic_arn: ${{ vars.APPS_ALARM_TOPIC_ARN }}
         with:
           working-directory: '.'
           plan-file: ${{ steps.terraform-plan.outputs.plan-file }}

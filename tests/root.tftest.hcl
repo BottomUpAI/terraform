@@ -1863,3 +1863,221 @@ run "apps_config_data_apps_entry_mixed" {
 
   expect_failures = [var.apps_config]
 }
+
+# data_registry (a JSON boolean) and data_deny (the same list rules as data_apps): plans/live-data-switch.md.
+run "apps_config_data_registry_and_deny_valid" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps             = { aurora-desk = { enabled = true, allowlist_dids = [] } }
+      data_apps        = []
+      data_registry    = true
+      data_deny        = ["box-breathing"]
+    })
+  }
+
+  assert {
+    condition     = jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).data_registry == true && jsondecode(nonsensitive(aws_ssm_parameter.apps_config.value)).data_deny == ["box-breathing"]
+    error_message = "data_registry and data_deny reach SSM as written"
+  }
+}
+
+run "apps_config_data_registry_false_valid" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_registry = false, data_deny = [] })
+  }
+}
+
+run "apps_config_data_deny_64_valid" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_deny = [for i in range(64) : "app-${format("%02d", i)}"] })
+  }
+}
+
+run "apps_config_data_deny_65_names" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_deny = [for i in range(65) : "app-${format("%02d", i)}"] })
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_deny_duplicate" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_deny = ["aurora-desk", "aurora-desk"] })
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_deny_bad_name" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_deny = ["Aurora_Desk"] })
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_deny_not_a_list" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_deny = "aurora-desk" })
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_deny_a_map" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, data_deny = { aurora-desk = true } })
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_deny_entry_number" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_deny\":[12]}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_deny_entry_bool" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_deny\":[true]}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_deny_entry_null" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_deny\":[null]}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_deny_null" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_deny\":null}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_registry_string_true" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_registry\":\"true\"}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_registry_number_one" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_registry\":1}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_registry_null" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_registry\":null}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_registry_string_yes" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_registry\":\"yes\"}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_registry_a_list" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_registry\":[true]}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_registry_a_map" {
+  command = plan
+
+  variables {
+    apps_config = "{\"platform_enabled\":false,\"apps\":{},\"data_registry\":{}}"
+  }
+  expect_failures = [var.apps_config]
+}
+
+# The alarm topic: empty, or an SNS topic ARN in us-east-1.
+run "apps_alarm_topic_arn_empty_valid" {
+  command = plan
+
+  variables {
+    apps_alarm_topic_arn = ""
+  }
+}
+
+run "apps_alarm_topic_arn_valid" {
+  command = plan
+
+  variables {
+    apps_alarm_topic_arn = "arn:aws:sns:us-east-1:123456789012:apps-alarms"
+  }
+}
+
+run "apps_alarm_topic_arn_wrong_region" {
+  command = plan
+
+  variables {
+    apps_alarm_topic_arn = "arn:aws:sns:eu-west-1:123456789012:apps-alarms"
+  }
+
+  expect_failures = [var.apps_alarm_topic_arn]
+}
+
+run "apps_alarm_topic_arn_not_an_arn" {
+  command = plan
+
+  variables {
+    apps_alarm_topic_arn = "me@example.com"
+  }
+
+  expect_failures = [var.apps_alarm_topic_arn]
+}
+
+run "apps_alarm_topic_arn_a_queue" {
+  command = plan
+
+  variables {
+    apps_alarm_topic_arn = "arn:aws:sqs:us-east-1:123456789012:q"
+  }
+
+  expect_failures = [var.apps_alarm_topic_arn]
+}

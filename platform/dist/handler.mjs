@@ -19862,7 +19862,7 @@ var REASONS = /* @__PURE__ */ new Set([
   // the audience would pass its fixed size limit; held
   "internal"
 ]);
-FIELDS.push("source", "age_s", "fetch_ms");
+FIELDS.push("source", "age_s", "fetch_ms", "via");
 for (const code of [
   "not_listed",
   // the source is not in the catalog (or the event is not a fetch request)
@@ -19910,6 +19910,8 @@ for (const code of [
   // the fetcher: a newer row for the same key landed while this fetch ran; this result was dropped
   "lock_stuck",
   // the fetcher: its lock could not be freed (it lapses by itself in 10 s); a fixed reason apart from store_failed
+  "data_denied",
+  // the gate: the app is in data_deny
   "registry_missing"
   // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
@@ -20406,16 +20408,21 @@ function checkConfig(c) {
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...a.caps ?? {} }, ...audience ? { audience } : {}, ...a.ai_slots !== void 0 ? { ai_slots: a.ai_slots } : {} };
   }
   let dataApps = [];
+  let dataDeny = [];
+  let dataRegistry = false;
   let dataAppsOk = true;
-  if (c.data_apps !== void 0) {
-    const d = c.data_apps;
-    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) {
-      dataAppsOk = false;
-    } else {
-      dataApps = d;
-    }
-  }
-  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]), data_apps_ok: dataAppsOk };
+  const nameList = (d) => Array.isArray(d) && d.length <= MAX_DATA_APPS && d.every((n) => typeof n === "string" && NAME_RE.test(n)) && new Set(d).size === d.length;
+  if (c.data_apps !== void 0) nameList(c.data_apps) ? dataApps = c.data_apps : dataAppsOk = false;
+  if (c.data_deny !== void 0) nameList(c.data_deny) ? dataDeny = c.data_deny : dataAppsOk = false;
+  if (c.data_registry !== void 0) typeof c.data_registry === "boolean" ? dataRegistry = c.data_registry : dataAppsOk = false;
+  return {
+    platform_enabled: c.platform_enabled,
+    apps,
+    data_apps: Object.freeze([...dataApps]),
+    data_deny: Object.freeze([...dataDeny]),
+    data_registry: dataRegistry && dataAppsOk,
+    data_apps_ok: dataAppsOk
+  };
 }
 var MAX_DATA_APPS = 64;
 async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {

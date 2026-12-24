@@ -132,6 +132,31 @@ variable "apps_config" {
     error_message = "data_apps, when apps_config has it, must be a list of at most 64 distinct app names, each a JSON string matching ^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$."
   }
 
+  # Live data's other two keys (platform/src/config.mjs, plans/live-data-switch.md). data_deny: the same rules as data_apps.
+  # data_registry: a JSON true or false, nothing else (== does not coerce, so "true", 1 and null are refused). Absent means false.
+  validation {
+    condition = try(
+      !can(jsondecode(var.apps_config).data_deny) ? true : (
+        length(jsondecode(var.apps_config).data_deny) <= 64 &&
+        length(distinct(jsondecode(var.apps_config).data_deny)) == length(jsondecode(var.apps_config).data_deny) &&
+        alltrue([
+          for n in jsondecode(var.apps_config).data_deny :
+          try(n != null && n == tostring(n) && can(regex("^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$", n)), false)
+        ])
+      ),
+      false
+    )
+    error_message = "data_deny, when apps_config has it, must be a list of at most 64 distinct app names, each a JSON string matching ^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$."
+  }
+
+  validation {
+    condition = try(
+      !can(jsondecode(var.apps_config).data_registry) ? true : (jsondecode(var.apps_config).data_registry == true || jsondecode(var.apps_config).data_registry == false),
+      false
+    )
+    error_message = "data_registry, when apps_config has it, must be the JSON value true or false."
+  }
+
   # AI jobs one player may run at once in an app (platform/src/ai.mjs); absent means 3. The Lambda reads anything
   # else as 1, so a typo would quietly turn parallel jobs off: refuse it at plan time instead.
   validation {
@@ -178,6 +203,14 @@ variable "apps_alarm_topic_arn" {
   description = "An SNS topic ARN the audience alarms notify (a held or repeatedly failing audience refresh). Empty: the alarms exist and show in the console, and tell no one."
   type        = string
   default     = ""
+
+  # Empty, or an SNS topic ARN in this region: a typo fails the plan instead of silently telling no one. (The topic and its
+  # subscription are made once by hand: platform/data/ATTENDED.md, section 8. CloudWatch alarms in this account may
+  # publish to a topic in it under the topic's default policy.)
+  validation {
+    condition     = var.apps_alarm_topic_arn == "" || can(regex("^arn:aws:sns:us-east-1:[0-9]{12}:[A-Za-z0-9_-]{1,256}$", var.apps_alarm_topic_arn))
+    error_message = "apps_alarm_topic_arn must be empty or an SNS topic ARN in us-east-1 (arn:aws:sns:us-east-1:<account>:<name>)."
+  }
 }
 
 data "aws_caller_identity" "current" {}

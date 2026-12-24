@@ -743,7 +743,7 @@ var REASONS = /* @__PURE__ */ new Set([
   // the audience would pass its fixed size limit; held
   "internal"
 ]);
-FIELDS.push("source", "age_s", "fetch_ms");
+FIELDS.push("source", "age_s", "fetch_ms", "via");
 for (const code of [
   "not_listed",
   // the source is not in the catalog (or the event is not a fetch request)
@@ -791,6 +791,8 @@ for (const code of [
   // the fetcher: a newer row for the same key landed while this fetch ran; this result was dropped
   "lock_stuck",
   // the fetcher: its lock could not be freed (it lapses by itself in 10 s); a fixed reason apart from store_failed
+  "data_denied",
+  // the gate: the app is in data_deny
   "registry_missing"
   // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
@@ -1367,24 +1369,31 @@ function checkConfig(c) {
     apps[name] = { enabled: a.enabled, allowlist_dids: [...a.allowlist_dids], caps: { ...a.caps ?? {} }, ...audience ? { audience } : {}, ...a.ai_slots !== void 0 ? { ai_slots: a.ai_slots } : {} };
   }
   let dataApps = [];
+  let dataDeny = [];
+  let dataRegistry = false;
   let dataAppsOk = true;
-  if (c.data_apps !== void 0) {
-    const d = c.data_apps;
-    if (!Array.isArray(d) || d.length > MAX_DATA_APPS || !d.every((n) => typeof n === "string" && NAME_RE.test(n)) || new Set(d).size !== d.length) {
-      dataAppsOk = false;
-    } else {
-      dataApps = d;
-    }
-  }
-  return { platform_enabled: c.platform_enabled, apps, data_apps: Object.freeze([...dataApps]), data_apps_ok: dataAppsOk };
+  const nameList = (d) => Array.isArray(d) && d.length <= MAX_DATA_APPS && d.every((n) => typeof n === "string" && NAME_RE.test(n)) && new Set(d).size === d.length;
+  if (c.data_apps !== void 0) nameList(c.data_apps) ? dataApps = c.data_apps : dataAppsOk = false;
+  if (c.data_deny !== void 0) nameList(c.data_deny) ? dataDeny = c.data_deny : dataAppsOk = false;
+  if (c.data_registry !== void 0) typeof c.data_registry === "boolean" ? dataRegistry = c.data_registry : dataAppsOk = false;
+  return {
+    platform_enabled: c.platform_enabled,
+    apps,
+    data_apps: Object.freeze([...dataApps]),
+    data_deny: Object.freeze([...dataDeny]),
+    data_registry: dataRegistry && dataAppsOk,
+    data_apps_ok: dataAppsOk
+  };
 }
 var MAX_DATA_APPS = 64;
 function dataStatus(config, name) {
   if (config?.platform_enabled !== true) return "platform_disabled";
   if (Object.hasOwn(config.apps ?? {}, name) && config.apps[name].enabled === false) return "app_disabled";
   if (config.data_apps_ok === false) return "data_config_bad";
-  if (!Array.isArray(config.data_apps) || !config.data_apps.includes(name)) return "not_listed";
-  return "ok";
+  if (Array.isArray(config.data_deny) && config.data_deny.includes(name)) return "denied";
+  if (Array.isArray(config.data_apps) && config.data_apps.includes(name)) return "ok";
+  if (config.data_registry === true) return "registry";
+  return "not_listed";
 }
 async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
   return cachedRead(ssm, `config:${param}`, clock, async () => {
@@ -1595,6 +1604,9 @@ var LIST_CACHE_S = 300;
 var SHORT_LOCK_S = 2;
 var MEMBER_WINDOW_S = 3600;
 var NEGATIVE_MS = 6e4;
+var MAX_MISSING = 512;
+var LOOKUP_PER_SECOND = 5;
+var LOOKUP_BURST = 20;
 var RAW_QUERY_REFUSED = /[%+]|[^\x20-\x7e]/;
 var RAW_QUERY_SHAPE = /^[^=&]+=[^&]+(&[^=&]+=[^&]+)*$/;
 var sha256 = (s) => createHash2("sha256").update(s).digest();
@@ -1623,6 +1635,35 @@ function createGate(deps) {
   const endGateLock = (source, canonical, landed) => db.put({ pk: lockPk, sk: gateLockSk(source, canonical), expires_at: clock.now() + (landed ? 0 : SHORT_LOCK_S), done: true }).catch(() => {
   });
   const pollers = /* @__PURE__ */ new Set();
+  const lookup = { tokens: LOOKUP_BURST, at: nowMs() };
+  const lookupToken = () => {
+    const now = nowMs();
+    lookup.tokens = Math.min(LOOKUP_BURST, lookup.tokens + Math.max(0, now - lookup.at) / 1e3 * LOOKUP_PER_SECOND);
+    lookup.at = now;
+    if (lookup.tokens < 1) return false;
+    lookup.tokens -= 1;
+    return true;
+  };
+  const lookupBusy = Object.assign(new Error("lookup budget"), { name: "LookupBusy" });
+  const inflightReads = /* @__PURE__ */ new Map();
+  const registry = {
+    getObject(bucket, key) {
+      const id = `${bucket}/${key}`;
+      const pending = inflightReads.get(id);
+      if (pending) return pending;
+      if (!lookupToken()) return Promise.reject(lookupBusy);
+      const p = Promise.resolve().then(() => s3.getObject(bucket, key)).finally(() => inflightReads.delete(id));
+      inflightReads.set(id, p);
+      return p;
+    }
+  };
+  const remember = (app, value) => {
+    if (!missing.has(app) && missing.size >= MAX_MISSING) {
+      for (const [k, v] of missing) if (nowMs() >= v.until) missing.delete(k);
+      if (missing.size >= MAX_MISSING) missing.delete(missing.keys().next().value);
+    }
+    missing.set(app, value);
+  };
   const missing = /* @__PURE__ */ new Map();
   async function readUsable(source, canonical) {
     const row = await readRow(db, source, canonical);
@@ -1727,7 +1768,9 @@ function createGate(deps) {
     if (status === "platform_disabled") return fail(503, "closed", entry, "data_closed");
     if (status === "app_disabled") return fail(410, "closed", entry, "data_closed");
     if (status === "data_config_bad") return fail(503, "platform unavailable", entry, "data_unavailable");
+    if (status === "denied") return fail(403, "data not enabled", entry, "data_denied");
     if (status === "not_listed") return fail(403, "data not enabled", entry, "data_not_enabled");
+    entry.via = status === "ok" ? "listed" : "registry";
     const source = catalog.sources.get(id);
     const list = source ? void 0 : catalog.lists.get(id);
     if (!source && !list) return fail(404, "unknown source", entry);
@@ -1735,18 +1778,19 @@ function createGate(deps) {
     if (gone && nowMs() < gone.until) return fail(403, "data not enabled", entry, "data_not_enabled");
     let manifest;
     try {
-      manifest = await loadManifest(s3, app, clock, env.BUCKET);
+      manifest = await loadManifest(registry, app, clock, env.BUCKET);
     } catch (err) {
+      if (err === lookupBusy) return fail(429, "busy", entry, "data_limited", { "retry-after": "2" });
       if (err?.name !== "AccessDenied" && err?.$metadata?.httpStatusCode !== 403) return fail(503, "platform unavailable", entry, "data_unavailable");
       manifest = null;
     }
     if (manifest === null || manifest === void 0) {
       const logged = gone?.logged ?? -Infinity;
-      if (nowMs() - logged >= NEGATIVE_MS) {
+      if (status === "ok" && nowMs() - logged >= NEGATIVE_MS) {
         log({ at: new Date(clock.now() * 1e3).toISOString(), app, call: "data registry", outcome: "failed", reason: "registry_missing" });
-        missing.set(app, { until: nowMs() + NEGATIVE_MS, logged: nowMs() });
+        remember(app, { until: nowMs() + NEGATIVE_MS, logged: nowMs() });
       } else {
-        missing.set(app, { until: nowMs() + NEGATIVE_MS, logged });
+        remember(app, { until: nowMs() + NEGATIVE_MS, logged });
       }
       return fail(403, "data not enabled", entry, "data_not_enabled");
     }
@@ -1826,7 +1870,8 @@ function createGate(deps) {
         reason: entry.reason,
         source: entry.source,
         age_s: entry.age_s,
-        fetch_ms: entry.fetch_ms
+        fetch_ms: entry.fetch_ms,
+        via: entry.via
       });
       return out;
     }
