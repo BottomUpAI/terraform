@@ -1,6 +1,6 @@
 // One JSON line per event, with only these fields. Nothing a player wrote, no
 // prompts, posts, handles or IPs, ever reaches the logs.
-const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "members", "added", "removed"];
+const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "members", "added", "removed"];
 
 // Why something failed: a code from this fixed table, never an error's own
 // text (a library's message can carry handles, DIDs and URLs). Anything else
@@ -21,9 +21,20 @@ export const REASONS = new Set([
   "relationships_failed", // a public getRelationships read (blocks) failed
   "closeness_unavailable", // the player's own records couldn't all be read; the moot list kept the follows order, or what was read
   "store_failed", // a table or bucket write failed
+  "store_busy", // the table was busy (a transaction conflict or throttling) and the write was tried again; as a failure, it stayed busy through every try
   "revoke_failed", // signing the token out failed (best effort)
   "avatar_unavailable", // a reference "avatar" job had no avatar the edit call takes (none, a GIF, or a failed read); it drew from the prompt alone
   "refused", // OpenAI refused a job's request on its content (a fixed error code); the job failed
+  "text_truncated", // a text call's answer was cut at max_output_tokens (reasoning and answer used the limit), so it had no text
+  "text_incomplete", // a text call's answer was incomplete for another reason
+  "text_failed", // a text call's answer was failed or cancelled
+  "text_empty", // a text call completed with no text in it
+  "openai_rate_limited", // OpenAI answered 429
+  "openai_unavailable", // OpenAI answered 5xx
+  "openai_rejected", // OpenAI answered another error status (not a content refusal)
+  "openai_timeout", // OpenAI did not answer in time
+  "openai_unreachable", // the call to OpenAI failed before any answer
+  "no_answer_image", // an image call answered without a usable image
   "audience_failed", // the audience refresh couldn't read every source; the last good list stays
   "audience_shrunk", // a source or the list shrank too far at once; the last good list stays
   "audience_growth", // a source added more people at once than allowed, or there was no list to compare with; held

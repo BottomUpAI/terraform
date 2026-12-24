@@ -12,7 +12,7 @@ import { MOOTS_SK, POSTS_SK, dropStale } from "../src/bsky.mjs";
 import { purgeApp } from "../scripts/purge-app.mjs";
 import { FUNCTION_TIMEOUT_SECONDS, LOCK_SECONDS, LOCK_SK, MOTIF_INSTRUCTION, SAFETY_RULES, START_BY_SECONDS, THEMES_INSTRUCTION } from "../src/ai.mjs";
 import { avatarCid, avatarReader } from "../src/media.mjs";
-import { openaiApi, openaiKey } from "../src/openai.mjs";
+import { REASONING_ROOM, openaiApi, openaiKey, reasoningEffort, textFailure, textLimits } from "../src/openai.mjs";
 import { TRIPPED_KEY } from "../src/meter.mjs";
 import { APP, BUCKET, DID_A, DID_B, ENV, SAME_SITE, fixedClock, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
 
@@ -66,6 +66,22 @@ function fakeOpenAI({ vision = ANIMAL, themes = ["harbor lights", "old maps"], t
   };
 }
 
+// An answer for the text calls only: `answer(req)` returns the Responses answer (or throws).
+function textOpenAI(answer) {
+  const real = fakeOpenAI();
+  return {
+    calls: real.calls,
+    async post(path, req, key) {
+      if (path !== "responses" || req.text?.format) return real.post(path, req, key);
+      real.calls.push({ path, body: structuredClone(req), key });
+      return answer(req);
+    },
+  };
+}
+
+// What OpenAI sends when a reasoning model's limit is used up before any visible text.
+const TRUNCATED = { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [{ type: "reasoning", summary: [] }], usage: { input_tokens: 90, output_tokens: 100, output_tokens_details: { reasoning_tokens: 100 } } };
+
 function fakeAvatars({ type = "image/jpeg", fail = false } = {}) {
   const calls = [];
   return {
@@ -91,9 +107,9 @@ function aiConfig() {
 
 const MISSING = Symbol("missing");
 
-async function aiPlatform({ makeDb, manifest = MANIFEST, key = "sk-test-not-a-real-key", openai = fakeOpenAI(), moots = [MOOT, BARE], posts = [{ text: POST_TEXT }], avatars = fakeAvatars() } = {}) {
+async function aiPlatform({ makeDb, manifest = MANIFEST, key = "sk-test-not-a-real-key", openai = fakeOpenAI(), moots = [MOOT, BARE], posts = [{ text: POST_TEXT }], avatars = fakeAvatars(), env = {} } = {}) {
   const lambda = fakeLambda();
-  const p = testPlatform({ makeDb, env: { ...ENV }, config: aiConfig(), manifest: JSON.stringify(manifest), openai, lambda, avatars });
+  const p = testPlatform({ makeDb, env: { ...ENV, ...env }, config: aiConfig(), manifest: JSON.stringify(manifest), openai, lambda, avatars });
   p.s3.objects[`${BUCKET}/registry/${OTHER_APP}.json`] = JSON.stringify(manifest);
   if (key !== MISSING) p.ssm.params[ENV.OPENAI_KEY_PARAM] = key;
   const cookies = await signIn(p.db, p.clock);
@@ -1493,3 +1509,217 @@ if (process.env.DDB_ENDPOINT) {
     await sharedFlow(t, (clock) => dynamoDb({ client, table, clock }));
   });
 }
+
+
+// ---- Text jobs: reasoning room, and why one failed ----
+
+const jobLogs = (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (l) => lines.push(JSON.parse(l)));
+  return lines;
+};
+
+test("text calls set reasoning effort none and keep the recipe's max_tokens as the limit", async (t) => {
+  quietly(t);
+  const p = await aiPlatform();
+  await p.run({ recipe: "sign" });
+  await p.drain();
+  await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } });
+  await p.drain();
+  const calls = responsesCalls(p.openai);
+  assert.equal(calls.length, 2); // sign; the motif step
+  for (const c of calls) assert.deepEqual(c.body.reasoning, { effort: "none" });
+  assert.equal(calls[0].body.max_output_tokens, 100);
+  assert.equal(calls[1].body.max_output_tokens, 300);
+});
+
+test("a higher effort gets room for its reasoning on top of max_tokens, and the reserve counts it", async (t) => {
+  quietly(t);
+  const base = await aiPlatform();
+  const job0 = body(await base.run({ recipe: "sign" })).job;
+  const reserved0 = (await base.db.get(base.pk, `job#${job0}`)).reservation.reserved_micro;
+  const p = await aiPlatform({ env: { TEXT_REASONING_EFFORT: "low" } });
+  const job = body(await p.run({ recipe: "sign" })).job;
+  const reserved = (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
+  await p.drain();
+  const c = responsesCalls(p.openai)[0].body;
+  assert.deepEqual(c.reasoning, { effort: "low" });
+  assert.equal(c.max_output_tokens, 100 + REASONING_ROOM.low);
+  // 2000 more output tokens at $0.50 per million is $0.001.
+  assert.equal(reserved - reserved0, REASONING_ROOM.low * 0.5);
+  // The settle charges what OpenAI reported, under the reserve.
+  assert.ok((await p.spent()) < reserved);
+});
+
+test("every text call (recipe, motif, themes) carries the effort and room; the reserve counts all three", async (t) => {
+  quietly(t);
+  for (const effort of ["none", "low"]) {
+    const room = REASONING_ROOM[effort];
+    const p = await aiPlatform({ env: { TEXT_REASONING_EFFORT: effort } });
+    const job = body(await p.run({ recipe: "room" })).job; // the themes step, then the text call
+    const reserved = (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
+    await p.drain();
+    const themes = responsesCalls(p.openai).find((c) => c.body.text?.format?.name === "themes");
+    const text = responsesCalls(p.openai).find((c) => !c.body.text?.format);
+    assert.deepEqual(themes.body.reasoning, { effort });
+    assert.equal(themes.body.max_output_tokens, 300 + room);
+    assert.equal(text.body.max_output_tokens, 600 + room);
+    const motif = await aiPlatform({ env: { TEXT_REASONING_EFFORT: effort } });
+    await motif.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } });
+    await motif.drain();
+    const m = responsesCalls(motif.openai)[0].body;
+    assert.deepEqual(m.reasoning, { effort });
+    assert.equal(m.max_output_tokens, 300 + room);
+    if (effort === "none") continue;
+    // The reserve of the "room" job holds both steps' room: 2 x room output tokens at $0.50 per million.
+    const base = await aiPlatform();
+    const j0 = body(await base.run({ recipe: "room" })).job;
+    const r0 = (await base.db.get(base.pk, `job#${j0}`)).reservation.reserved_micro;
+    assert.equal(reserved - r0, 2 * room * 0.5);
+  }
+});
+
+test("the job keeps the effort its reserve was sized for, whatever the env says when it runs", async (t) => {
+  quietly(t);
+  const p = await aiPlatform({ env: { TEXT_REASONING_EFFORT: "low" } });
+  const job = body(await p.run({ recipe: "sign" })).job;
+  assert.equal((await p.db.get(p.pk, `job#${job}`)).effort, "low");
+  p.deps.env.TEXT_REASONING_EFFORT = "high"; // a deploy changes it while the job waits
+  await p.drain();
+  assert.deepEqual(responsesCalls(p.openai)[0].body.reasoning, { effort: "low" });
+  assert.equal(responsesCalls(p.openai)[0].body.max_output_tokens, 100 + REASONING_ROOM.low);
+  // A job made before the field existed ran with no room: it still does.
+  const old = await aiPlatform({ env: { TEXT_REASONING_EFFORT: "high" } });
+  const j = body(await old.run({ recipe: "sign" })).job;
+  const item = await old.db.get(old.pk, `job#${j}`);
+  delete item.effort;
+  await old.db.put(item);
+  await old.drain();
+  assert.deepEqual(responsesCalls(old.openai)[0].body.reasoning, { effort: "none" });
+});
+
+test("a truncated themes answer says so, and an OpenAI 4xx is not charged", async (t) => {
+  const lines = jobLogs(t);
+  const real = fakeOpenAI();
+  const openai = { calls: real.calls, post: async (path, req, key) => (req.text?.format?.name === "themes" ? (real.calls.push({ path, body: req, key }), TRUNCATED) : real.post(path, req, key)) };
+  const p = await aiPlatform({ openai });
+  const job = body(await p.run({ recipe: "room" })).job;
+  const reserved = (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
+  await p.drain();
+  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, "text_truncated");
+  t.mock.restoreAll();
+  const lines2 = jobLogs(t);
+  const rejected = textOpenAI(() => { throw Object.assign(new Error("OpenAI answered 400"), { status: 400 }); });
+  const q = await aiPlatform({ openai: rejected });
+  await q.run({ recipe: "sign" });
+  await q.drain();
+  const end = lines2.find((l) => l.call === "worker ai" && l.outcome === "failed");
+  assert.equal(end.reason, "openai_rejected");
+  assert.equal(end.cost_usd, 0, "a 400 is not billed, so the reserve goes back");
+  assert.equal(await q.spent(), 0);
+  void reserved;
+});
+
+test("reasoningEffort: an unknown or empty setting is none", () => {
+  assert.equal(reasoningEffort({}), "none");
+  assert.equal(reasoningEffort({ TEXT_REASONING_EFFORT: "" }), "none");
+  assert.equal(reasoningEffort({ TEXT_REASONING_EFFORT: "turbo" }), "none");
+  assert.equal(reasoningEffort({ TEXT_REASONING_EFFORT: " High " }), "high");
+  assert.equal(reasoningEffort({ TEXT_REASONING_EFFORT: "minimal" }), "none", "gpt-6-luna does not list minimal");
+  assert.deepEqual(textLimits(160, { TEXT_REASONING_EFFORT: "medium" }), { effort: "medium", maxOutput: 160 + REASONING_ROOM.medium });
+  assert.deepEqual(textLimits(160, {}), { effort: "none", maxOutput: 160 });
+});
+
+test("a text answer cut at max_output_tokens fails the job with reason text_truncated, charges its usage, logs numbers only", async (t) => {
+  const lines = jobLogs(t);
+  const p = await aiPlatform({ openai: textOpenAI(() => TRUNCATED) });
+  const job = body(await p.run({ recipe: "sign" })).job;
+  const reserved = (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
+  await p.drain();
+  assert.deepEqual(body(await p.get(`/_platform/v1/ai/jobs/${job}`)), { status: "failed" });
+  const end = lines.find((l) => l.call === "worker ai" && l.outcome === "failed");
+  assert.equal(end.reason, "text_truncated");
+  assert.equal(end.out_tokens, 100);
+  assert.equal(end.reasoning_tokens, 100);
+  // 90 in, 100 out: the call was answered, so it is charged what it used, not the whole reserve.
+  assert.equal(end.cost_usd, (90 * 0.1 + 100 * 0.5) / 1e6);
+  assert.ok(end.cost_usd * 1e6 < reserved);
+  assert.equal(await p.db.get(p.pk, LOCK_SK), null);
+});
+
+test("other reasons a text answer has no text, each its own code", async (t) => {
+  const cases = [
+    [{ status: "incomplete", incomplete_details: { reason: "content_filter" }, output: [] }, "text_incomplete"],
+    [{ status: "failed", output: [] }, "text_failed"],
+    [{ status: "completed", output: [{ type: "message", content: [{ type: "refusal", refusal: "no" }] }] }, "text_empty"],
+    [{ status: "completed", output: [] }, "text_empty"],
+  ];
+  for (const [answer, reason] of cases) {
+    const lines = jobLogs(t);
+    const p = await aiPlatform({ openai: textOpenAI(() => ({ ...answer, usage: { input_tokens: 10, output_tokens: 5 } })) });
+    await p.run({ recipe: "sign" });
+    await p.drain();
+    assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, reason);
+    t.mock.restoreAll();
+  }
+});
+
+test("OpenAI errors get a code: 429, 5xx, another status, a timeout, no answer; never the error's text", async (t) => {
+  const cases = [
+    [Object.assign(new Error("OpenAI answered 429 secret-prompt-text"), { status: 429 }), "openai_rate_limited"],
+    [Object.assign(new Error("OpenAI answered 503"), { status: 503 }), "openai_unavailable"],
+    [Object.assign(new Error("OpenAI answered 401"), { status: 401 }), "openai_rejected"],
+    [Object.assign(new Error("OpenAI did not answer"), { timedOut: true }), "openai_timeout"],
+    [Object.assign(new Error("OpenAI did not answer"), { timedOut: false }), "openai_unreachable"],
+    [new Error("something else"), undefined],
+  ];
+  for (const [err, reason] of cases) {
+    const lines = jobLogs(t);
+    const p = await aiPlatform({ openai: textOpenAI(() => { throw err; }) });
+    await p.run({ recipe: "sign" });
+    await p.drain();
+    const end = lines.find((l) => l.call === "worker ai" && l.outcome === "failed");
+    assert.equal(end.reason, reason);
+    assert.ok(!JSON.stringify(lines).includes("secret-prompt-text"));
+    t.mock.restoreAll();
+  }
+});
+
+test("a truncated motif step also says so", async (t) => {
+  const lines = jobLogs(t);
+  const real = fakeOpenAI();
+  const openai = { calls: real.calls, post: async (path, req, key) => (req.text?.format?.name === "motifs" ? (real.calls.push({ path, body: req, key }), TRUNCATED) : real.post(path, req, key)) };
+  const p = await aiPlatform({ openai });
+  await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } });
+  await p.drain();
+  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, "text_truncated");
+});
+
+test("an image answer without an image says no_answer_image", async (t) => {
+  const lines = jobLogs(t);
+  const real = fakeOpenAI();
+  const openai = { calls: real.calls, post: async (path, req, key) => (path === "images/generations" ? (real.calls.push({ path, body: req, key }), { data: [{}], usage: { input_tokens: 1, output_tokens: 1 } }) : real.post(path, req, key)) };
+  const p = await aiPlatform({ openai });
+  await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } });
+  await p.drain();
+  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, "no_answer_image");
+});
+
+test("openaiApi: an HTTP error carries its status, a timeout says so, neither carries the answer's text", async () => {
+  const mk = (fetch) => openaiApi({ fetch, base: "https://example.test/v1/" });
+  const http = (status, text) => async () => new Response(text, { status });
+  await assert.rejects(mk(http(429, "prompt: my secret")).post("responses", {}, "k"), (e) => e.status === 429 && !/secret/.test(e.message));
+  await assert.rejects(mk(http(502, "bad")).post("responses", {}, "k"), (e) => e.status === 502);
+  const timeout = async () => { throw Object.assign(new Error("The operation was aborted due to timeout https://x"), { name: "TimeoutError" }); };
+  await assert.rejects(mk(timeout).post("responses", {}, "k"), (e) => e.timedOut === true && !/https/.test(e.message));
+  const down = async () => { throw new TypeError("fetch failed: ECONNRESET 203.0.113.9"); };
+  await assert.rejects(mk(down).post("responses", {}, "k"), (e) => e.timedOut === false && !/203/.test(e.message));
+});
+
+test("textFailure: codes and numbers only", () => {
+  const e = textFailure({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: { output_tokens: 160, output_tokens_details: { reasoning_tokens: 150 } }, output: [{ text: "private" }] });
+  assert.equal(e.reason, "text_truncated");
+  assert.deepEqual(e.tokens, { out: 160, reasoning: 150 });
+  assert.ok(!JSON.stringify(e.tokens).includes("private"));
+  assert.deepEqual(textFailure({ status: "completed" }).tokens, { out: undefined, reasoning: undefined });
+});

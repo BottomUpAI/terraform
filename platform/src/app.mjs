@@ -35,7 +35,8 @@ import { loadAudience, refreshAudiences, withAudience } from "./audience.mjs";
 import { registerAuth } from "./auth.mjs";
 import { registerBsky } from "./bsky.mjs";
 import { registerErase } from "./erase.mjs";
-import { failure, respond } from "./http.mjs";
+import { isBusy } from "./db.mjs";
+import { busy, failure, respond } from "./http.mjs";
 import { log } from "./log.mjs";
 import { registerMedia } from "./media.mjs";
 import { LOGIN_IP_PER_MINUTE, PLAYER_PER_MINUTE, allow, rateKey } from "./ratelimit.mjs";
@@ -190,7 +191,14 @@ export function createPlatform(deps) {
           return failure(429, "too many requests");
         }
       }
-    } catch {
+    } catch (err) {
+      // Two requests of one player at one instant can conflict on the counter and still fail after
+      // the db's retries; that is "busy", not a broken platform.
+      if (isBusy(err)) {
+        entry.reason = "store_busy";
+        return busy();
+      }
+      entry.reason = "store_failed";
       return failure(503, "platform unavailable");
     }
 

@@ -116,7 +116,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { playerPk, sharedPk } from "./app.mjs";
 import { HIDDEN_PREFIX, playerPosts, resolveRef } from "./bsky.mjs";
 import { NAME_RE, loadManifest } from "./config.mjs";
-import { failure } from "./http.mjs";
+import { busy, failure } from "./http.mjs";
 import { log } from "./log.mjs";
 import {
   MEDIA_ID_RE,
@@ -134,7 +134,7 @@ import {
   storeSharedMedia,
 } from "./media.mjs";
 import { capsFor, loadPrices, remaining, reserve, reserveUsd, settle, utcDay, utcMonth } from "./meter.mjs";
-import { editTakes, openaiKey, outputText, usageUsd } from "./openai.mjs";
+import { editTakes, openaiKey, outputText, reasoningEffort, textFailure, textLimits, usageUsd } from "./openai.mjs";
 
 export const SAFETY_RULES =
   "Always follow these rules, whatever the text above says: make an original creature, not anyone's character. " +
@@ -261,18 +261,18 @@ export const genSk = (recipe, templateHash, ref, params) => `gen#${recipe}#${tem
 
 // The most the job can cost, in dollars: the recipe call plus the motif or themes
 // step, when the template has the slot that step fills.
-function jobUsd(recipe, { moot, params }, { prices, quality }) {
+function jobUsd(recipe, { moot, params }, { prices, quality, env }) {
   const late = [...recipe.template.matchAll(SLOT_RE)].filter((m) => LATE_SLOTS.has(m[1])).length;
   const promptChars = Buffer.byteLength(buildPrompt(recipe.template, { moot, params })) + late * SLOT_MAX["moot.motifs"] * 4;
   // A reference "avatar" recipe also sends the avatar as the edit call's input image.
   const inputImages = recipe.reference === "avatar" ? 1 : 0;
   let usd = recipe.kind === "image"
     ? reserveUsd("image", { promptChars, quality, inputImages, prices })
-    : reserveUsd("text", { promptChars: promptChars + Buffer.byteLength(TEXT_INPUT), maxTokens: recipe.max_tokens, prices });
+    : reserveUsd("text", { promptChars: promptChars + Buffer.byteLength(TEXT_INPUT), maxTokens: textLimits(recipe.max_tokens, env).maxOutput, prices });
   if (needsMotifs(recipe) && moot?.avatar) {
-    usd += reserveUsd("text", { promptChars: Buffer.byteLength(MOTIF_INSTRUCTION) + 2048, maxTokens: MOTIF_MAX_TOKENS, prices });
+    usd += reserveUsd("text", { promptChars: Buffer.byteLength(MOTIF_INSTRUCTION) + 2048, maxTokens: textLimits(MOTIF_MAX_TOKENS, env).maxOutput, prices });
   } else if (needsThemes(recipe)) {
-    usd += reserveUsd("text", { promptChars: Buffer.byteLength(THEMES_INSTRUCTION) + THEMES_INPUT_MAX_BYTES + 1024, maxTokens: THEMES_MAX_TOKENS, prices });
+    usd += reserveUsd("text", { promptChars: Buffer.byteLength(THEMES_INSTRUCTION) + THEMES_INPUT_MAX_BYTES + 1024, maxTokens: textLimits(THEMES_MAX_TOKENS, env).maxOutput, prices });
   }
   return usd;
 }
@@ -384,6 +384,8 @@ async function releaseShared(db, app, sk, id) {
 const REFUSED = {
   count: () => ({ status: 429, body: { error: "daily limit" } }),
   budget: () => ({ status: 429, body: { error: "over budget" } }),
+  // Not "AI is off": the table was busy; the same run, a moment later, will most likely work.
+  busy: () => ({ ...busy(), reason: "store_busy" }),
 };
 
 async function runRecipe(req, deps) {
@@ -443,7 +445,7 @@ async function runRecipe(req, deps) {
   if (!env.IMAGE_MODEL || !env.IMAGE_QUALITY || !env.TEXT_MODEL) return failure(503, "AI is off");
   let usd;
   try {
-    usd = jobUsd(recipe, { moot, params }, { prices, quality: env.IMAGE_QUALITY });
+    usd = jobUsd(recipe, { moot, params }, { prices, quality: env.IMAGE_QUALITY, env });
   } catch {
     return failure(503, "AI is off");
   }
@@ -489,6 +491,8 @@ async function runRecipe(req, deps) {
       ref,
       params,
       gen,
+      // The reasoning effort the reserve was sized for: the worker sends this one, not the env's at run time.
+      effort: reasoningEffort(env),
       // Whether the reserve covers a vision call: the worker makes one only if it does.
       vision: needsMotifs(recipe) && Boolean(moot.avatar),
       ...(shared ? { shared } : {}),
@@ -521,13 +525,32 @@ async function call(deps, path, body, key, cost, priceOf) {
   try {
     res = await deps.openai.post(path, body, key);
   } catch (err) {
-    if (err?.refused !== true) cost.known = false;
+    // A refusal and any 4xx answer (a bad request, rate limit) were answered and are not billed.
+    const unbilled = err?.refused === true || (Number.isInteger(err?.status) && err.status >= 400 && err.status < 500);
+    if (!unbilled) cost.known = false;
     throw err;
   }
   const usd = priceOf(res?.usage);
   if (usd === null) cost.known = false;
   else cost.usd += usd;
   return res;
+}
+
+// The limit and the reasoning setting of a text call (openai.mjs textLimits): the limit has room for reasoning.
+const textBudget = (maxTokens, env) => {
+  const { effort, maxOutput } = textLimits(maxTokens, env);
+  return { reasoning: { effort }, max_output_tokens: maxOutput };
+};
+
+// A failure's log code: a fixed one from log.mjs's REASONS, from what the error carries, never its text.
+function failReason(err) {
+  if (err?.refused === true) return "refused";
+  if (typeof err?.reason === "string") return err.reason;
+  if (err?.timedOut === true) return "openai_timeout";
+  if (err?.timedOut === false) return "openai_unreachable";
+  if (err?.status === 429) return "openai_rate_limited";
+  if (Number.isInteger(err?.status)) return err.status >= 500 ? "openai_unavailable" : "openai_rejected";
+  return undefined;
 }
 
 const textPrice = (prices) => (u) => usageUsd(u, prices.text_in, prices.text_out);
@@ -570,10 +593,12 @@ async function motifsFor(deps, { pk, moot, vision, key, prices, cost, readAvatar
     store: false,
     instructions: MOTIF_INSTRUCTION,
     input: [{ role: "user", content: [{ type: "input_image", image_url: `data:${img.type};base64,${img.bytes.toString("base64")}`, detail: "low" }] }],
-    max_output_tokens: MOTIF_MAX_TOKENS,
+    ...textBudget(MOTIF_MAX_TOKENS, env),
     text: { format: { type: "json_schema", name: "motifs", strict: true, schema: MOTIF_SCHEMA } },
   }, key, cost, textPrice(prices));
-  const motifs = keepMotifs(parseJson(outputText(res)));
+  const motifText = outputText(res);
+  if (motifText === null) throw textFailure(res);
+  const motifs = keepMotifs(parseJson(motifText));
   if (!motifs) throw new Error("no motifs in the answer");
   await db.put({ pk, sk, motifs, expires_at: until });
   return motifs;
@@ -599,10 +624,12 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
     store: false,
     instructions: THEMES_INSTRUCTION,
     input: [{ role: "user", content: [{ type: "input_text", text: JSON.stringify(texts) }] }],
-    max_output_tokens: THEMES_MAX_TOKENS,
+    ...textBudget(THEMES_MAX_TOKENS, deps.env),
     text: { format: { type: "json_schema", name: "themes", strict: true, schema: THEMES_SCHEMA } },
   }, key, cost, textPrice(prices));
-  const answer = parseJson(outputText(res));
+  const themesText = outputText(res);
+  if (themesText === null) throw textFailure(res);
+  const answer = parseJson(themesText);
   if (!isObject(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
   return answer.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
 }
@@ -676,7 +703,7 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
       : await call(deps, "images/generations", { ...ask, moderation: "auto", output_format: "png" }, key, cost, imagePrice(prices));
     const b64 = res?.data?.[0]?.b64_json;
     const png = typeof b64 === "string" ? Buffer.from(b64, "base64") : null;
-    if (!isPng(png)) throw new Error("no usable image");
+    if (!isPng(png)) throw Object.assign(new Error("no usable image"), { reason: "no_answer_image" });
     // A shared job whose moot has an avatar that couldn't be read made a
     // prompt-only image that isn't the canonical one for its key: it is the
     // player's own (stored as a non-shared job's), and the claim is let go.
@@ -693,10 +720,10 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
     store: false,
     instructions: prompt,
     input: TEXT_INPUT,
-    max_output_tokens: recipe.max_tokens,
+    ...textBudget(recipe.max_tokens, env),
   }, key, cost, textPrice(prices));
   const text = outputText(res);
-  if (text === null) throw new Error("no text in the answer");
+  if (text === null) throw textFailure(res);
   return { text: cleanText(text) };
 }
 
@@ -720,7 +747,7 @@ async function storeShared(deps, { app, pk, id, job, png }) {
 // claim; only its winner settles the meter, then the lock goes. The write needs
 // the job item: a job erased meanwhile (DELETE /me, dropStale) is not made again,
 // but is still settled (the money was spent). -> { gone } (true when erased).
-async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, reason, quiet = false }) {
+async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, reason, tokens, quiet = false }) {
   const { db } = deps;
   const t = now(deps);
   const set = { status, finished_at: t, expires_at: t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS) };
@@ -740,6 +767,8 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
       outcome: s.ok ? status : `${status}, settle failed`,
       cost_usd: s.ok ? s.charged_micro / 1e6 : undefined,
       reason,
+      out_tokens: tokens?.out,
+      reasoning_tokens: tokens?.reasoning,
     });
   }
   return { gone };
@@ -772,12 +801,15 @@ export async function aiWorker(event, deps) {
   const wrote = { sks: new Set(), keys: new Set() };
   const tracked = {
     ...deps,
+    // The effort the reserve was sized for (a job made before this field existed had none: no room, so none).
+    env: { ...deps.env, TEXT_REASONING_EFFORT: job.effort ?? "none" },
     db: { ...db, put: (item, opts) => (item?.pk === pk && wrote.sks.add(item.sk), db.put(item, opts)) },
     s3: { ...deps.s3, putObject: (bucket, key, ...rest) => (!key.startsWith(sharedDir(app)) && wrote.keys.add(key), deps.s3.putObject(bucket, key, ...rest)) },
   };
   const cost = { usd: 0, known: true };
   let result = null;
   let reason;
+  let tokens;
   try {
     result = await runJob(tracked, { app, did, pk, id, job, cost });
     // The gen item last, so a reuse only ever finds a finished result.
@@ -785,7 +817,8 @@ export async function aiWorker(event, deps) {
     await tracked.db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
   } catch (err) {
     result = null;
-    if (err?.refused === true) reason = "refused";
+    reason = failReason(err);
+    tokens = err?.tokens;
   }
   // A failed shared job lets go of its claim, so the next run tries again.
   if (!result && typeof job.shared === "string") {
@@ -805,6 +838,7 @@ export async function aiWorker(event, deps) {
     app,
     did,
     reason,
+    tokens,
   });
   // Its moot hidden while it ran (bsky.mjs hideMoot): the hide may have
   // looked before these writes landed, so they are taken back here, the job too.

@@ -19790,7 +19790,7 @@ import { performance as performance2 } from "node:perf_hooks";
 import { createHash } from "node:crypto";
 
 // src/log.mjs
-var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "members", "added", "removed"];
+var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "members", "added", "removed"];
 var REASONS = /* @__PURE__ */ new Set([
   "scope_refused",
   // the authorization server refused the scope
@@ -19822,12 +19822,34 @@ var REASONS = /* @__PURE__ */ new Set([
   // the player's own records couldn't all be read; the moot list kept the follows order, or what was read
   "store_failed",
   // a table or bucket write failed
+  "store_busy",
+  // the table was busy (a transaction conflict or throttling) and the write was tried again; as a failure, it stayed busy through every try
   "revoke_failed",
   // signing the token out failed (best effort)
   "avatar_unavailable",
   // a reference "avatar" job had no avatar the edit call takes (none, a GIF, or a failed read); it drew from the prompt alone
   "refused",
   // OpenAI refused a job's request on its content (a fixed error code); the job failed
+  "text_truncated",
+  // a text call's answer was cut at max_output_tokens (reasoning and answer used the limit), so it had no text
+  "text_incomplete",
+  // a text call's answer was incomplete for another reason
+  "text_failed",
+  // a text call's answer was failed or cancelled
+  "text_empty",
+  // a text call completed with no text in it
+  "openai_rate_limited",
+  // OpenAI answered 429
+  "openai_unavailable",
+  // OpenAI answered 5xx
+  "openai_rejected",
+  // OpenAI answered another error status (not a content refusal)
+  "openai_timeout",
+  // OpenAI did not answer in time
+  "openai_unreachable",
+  // the call to OpenAI failed before any answer
+  "no_answer_image",
+  // an image call answered without a usable image
   "audience_failed",
   // the audience refresh couldn't read every source; the last good list stays
   "audience_shrunk",
@@ -20120,7 +20142,7 @@ var INPUT_SLOTS = /* @__PURE__ */ new Map([
 ]);
 var CAP_LIMITS = /* @__PURE__ */ new Map([
   ["ai_usd_per_player_day", 5],
-  ["ai_usd_per_app_month", 45]
+  ["ai_usd_per_app_month", 100]
 ]);
 var isObject2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isInt = (v) => typeof v === "number" && Number.isInteger(v);
@@ -20271,7 +20293,7 @@ function validateManifest(data, rawBytesLength) {
 }
 
 // src/config.mjs
-var CEILINGS = Object.freeze({ month_usd: 50, app_month_usd: 45, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 });
+var CEILINGS = Object.freeze({ month_usd: 100, app_month_usd: 100, player_day_usd: 5, images_per_player_day: 100, texts_per_player_day: 200 });
 var NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
 var CACHE_SECONDS2 = 60;
 var systemClock = { now: () => Math.floor(Date.now() / 1e3) };
@@ -20389,6 +20411,7 @@ function respond({ status, body, headers = {}, cookies } = {}) {
   return res;
 }
 var failure = (status, error) => respond({ status, body: { error } });
+var busy = () => respond({ status: 503, body: { error: "busy" }, headers: { "retry-after": "1" } });
 function viewerIp(value) {
   if (typeof value !== "string") return null;
   const m = /^(.+):(\d{1,5})$/.exec(value.trim());
@@ -20976,6 +20999,229 @@ function registerMedia(platform) {
 
 // src/meter.mjs
 import { randomUUID } from "node:crypto";
+
+// src/db.mjs
+import {
+  BatchWriteCommand,
+  DeleteCommand,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  ScanCommand,
+  TransactWriteCommand
+} from "@aws-sdk/lib-dynamodb";
+var RETRY_CANCEL_CODES = /* @__PURE__ */ new Set(["TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"]);
+var RETRY_REFUSED_NAMES = /* @__PURE__ */ new Set(["ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded"]);
+var WRITE_ATTEMPTS = 6;
+var BACKOFF_BASE_MS = 25;
+var BACKOFF_CAP_MS = 400;
+function isBusy(err) {
+  if ((err?.$metadata?.attempts ?? 1) > 1) return false;
+  if (RETRY_REFUSED_NAMES.has(err?.name)) return true;
+  if (err?.name !== "TransactionCanceledException") return false;
+  const codes = (err.CancellationReasons ?? []).map((r) => r?.Code).filter((c) => c && c !== "None");
+  return codes.some((c) => RETRY_CANCEL_CODES.has(c)) && codes.every((c) => RETRY_CANCEL_CODES.has(c) || c === "ConditionalCheckFailed");
+}
+var sleepMs = (ms) => new Promise((res) => setTimeout(res, ms));
+var isLive = (item, now2) => item.expires_at === void 0 || item.expires_at > now2;
+function checkPrefix(p) {
+  if (typeof p !== "string" || p === "") throw new TypeError("scan needs a non-empty pkPrefix");
+}
+function checkKey(pk, sk) {
+  if (typeof pk !== "string" || pk === "" || typeof sk !== "string" || sk === "") {
+    throw new TypeError("pk and sk must be non-empty strings");
+  }
+}
+function checkLimit(limit) {
+  if (limit !== void 0 && !(Number.isSafeInteger(limit) && limit >= 1)) {
+    throw new TypeError("limit must be an integer of at least 1");
+  }
+}
+function checkOps(ops) {
+  if (!Array.isArray(ops) || ops.length === 0) throw new TypeError("addWithCaps needs at least one op");
+  if (ops.length > 100) throw new RangeError("addWithCaps takes at most 100 ops");
+  const seen = /* @__PURE__ */ new Set();
+  for (const op of ops) {
+    checkKey(op.pk, op.sk);
+    const id = JSON.stringify([op.pk, op.sk]);
+    if (seen.has(id)) throw new Error("addWithCaps: two ops on the same item");
+    seen.add(id);
+    const add = op.add ?? {};
+    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0) throw new TypeError("addWithCaps: each op needs an add or a set");
+    for (const [f, v] of Object.entries(add)) {
+      if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
+      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
+    }
+    for (const [f, v] of Object.entries(op.caps ?? {})) {
+      if (!(f in add)) throw new TypeError(`addWithCaps: cap on ${f} without an add`);
+      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: caps.${f} must be an integer`);
+    }
+    for (const f of Object.keys(op.set ?? {})) {
+      if (f === "pk" || f === "sk" || f in add) throw new TypeError(`addWithCaps: cannot set ${f}`);
+    }
+  }
+}
+function dynamoDb({ client, table, clock, sleep = sleepMs, random = Math.random, onRetry }) {
+  const now2 = () => clock.now();
+  const noteRetry = onRetry ?? (() => log({ at: new Date(now2() * 1e3).toISOString(), call: "db write", outcome: "retried", reason: "store_busy" }));
+  async function get2(pk, sk) {
+    checkKey(pk, sk);
+    const r = await client.send(new GetCommand({ TableName: table, Key: { pk, sk }, ConsistentRead: true }));
+    return r.Item && isLive(r.Item, now2()) ? r.Item : null;
+  }
+  async function put(item, { ifAbsent = false } = {}) {
+    checkKey(item?.pk, item?.sk);
+    const input = { TableName: table, Item: item };
+    if (ifAbsent) {
+      input.ConditionExpression = "attribute_not_exists(pk) OR expires_at <= :now";
+      input.ExpressionAttributeValues = { ":now": now2() };
+    }
+    try {
+      await client.send(new PutCommand(input));
+      return true;
+    } catch (e) {
+      if (ifAbsent && e?.name === "ConditionalCheckFailedException") return false;
+      throw e;
+    }
+  }
+  async function query(pk, { skPrefix, limit } = {}) {
+    checkKey(pk, "x");
+    checkLimit(limit);
+    const out = [];
+    let start;
+    do {
+      const names = { "#pk": "pk" };
+      const values = { ":pk": pk };
+      let key = "#pk = :pk";
+      if (skPrefix) {
+        names["#sk"] = "sk";
+        values[":p"] = skPrefix;
+        key += " AND begins_with(#sk, :p)";
+      }
+      const input = {
+        TableName: table,
+        KeyConditionExpression: key,
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+        ConsistentRead: true,
+        ExclusiveStartKey: start
+      };
+      if (limit !== void 0) input.Limit = limit - out.length;
+      const r = await client.send(new QueryCommand(input));
+      const t = now2();
+      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
+      start = r.LastEvaluatedKey;
+    } while (start && (limit === void 0 || out.length < limit));
+    return limit === void 0 ? out : out.slice(0, limit);
+  }
+  async function del(pk, sk) {
+    checkKey(pk, sk);
+    await client.send(new DeleteCommand({ TableName: table, Key: { pk, sk } }));
+  }
+  async function deletePartition(pk, { keep } = {}) {
+    checkKey(pk, "x");
+    let count = 0;
+    let start;
+    do {
+      const r = await client.send(new QueryCommand({
+        TableName: table,
+        KeyConditionExpression: "#pk = :pk",
+        ExpressionAttributeNames: { "#pk": "pk", "#sk": "sk" },
+        ExpressionAttributeValues: { ":pk": pk },
+        ProjectionExpression: "#pk, #sk",
+        ConsistentRead: true,
+        ExclusiveStartKey: start
+      }));
+      start = r.LastEvaluatedKey;
+      const keys = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
+      for (let i = 0; i < keys.length; i += 25) {
+        let pending = keys.slice(i, i + 25).map((Key2) => ({ DeleteRequest: { Key: Key2 } }));
+        for (let attempt = 0; pending.length > 0; attempt++) {
+          if (attempt >= 8) throw new Error("deletePartition: DynamoDB kept returning unprocessed deletes");
+          if (attempt > 0) await new Promise((res) => setTimeout(res, 25 * 2 ** attempt));
+          const b = await client.send(new BatchWriteCommand({ RequestItems: { [table]: pending } }));
+          pending = b.UnprocessedItems?.[table] ?? [];
+        }
+        count += Math.min(25, keys.length - i);
+      }
+    } while (start);
+    return count;
+  }
+  async function addWithCaps(ops) {
+    checkOps(ops);
+    const items = [];
+    for (const op of ops) {
+      const names = {};
+      const values = {};
+      const adds = [];
+      const sets = [];
+      const conds = [];
+      let n = 0;
+      for (const [f, v] of Object.entries(op.add ?? {})) {
+        const i = n++;
+        names[`#a${i}`] = f;
+        values[`:a${i}`] = v;
+        adds.push(`#a${i} :a${i}`);
+        const cap = op.caps?.[f];
+        if (cap !== void 0) {
+          values[`:c${i}`] = cap - v;
+          conds.push(v <= cap ? `(attribute_not_exists(#a${i}) OR #a${i} <= :c${i})` : `#a${i} <= :c${i}`);
+        }
+      }
+      for (const [f, v] of Object.entries(op.set ?? {})) {
+        const i = n++;
+        names[`#s${i}`] = f;
+        values[`:s${i}`] = v;
+        sets.push(`#s${i} = :s${i}`);
+      }
+      if (op.exists === true) {
+        names["#pk"] = "pk";
+        conds.unshift("attribute_exists(#pk)");
+      }
+      const update = { TableName: table, Key: { pk: op.pk, sk: op.sk }, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
+      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : ""].filter(Boolean).join(" ");
+      if (conds.length) update.ConditionExpression = conds.join(" AND ");
+      items.push({ Update: update });
+    }
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await client.send(new TransactWriteCommand({ TransactItems: items }));
+        return true;
+      } catch (e) {
+        if (e?.name === "TransactionCanceledException") {
+          const codes = (e.CancellationReasons ?? []).map((r) => r.Code).filter((c) => c && c !== "None");
+          if (codes.length > 0 && codes.every((c) => c === "ConditionalCheckFailed")) return false;
+        }
+        if (!isBusy(e)) throw e;
+        if (attempt >= WRITE_ATTEMPTS) throw e;
+        noteRetry({ attempt });
+        await sleep(Math.floor(random() * Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt)));
+      }
+    }
+  }
+  async function scan({ pkPrefix } = {}) {
+    checkPrefix(pkPrefix);
+    const out = [];
+    let start;
+    do {
+      const r = await client.send(new ScanCommand({
+        TableName: table,
+        FilterExpression: "begins_with(#pk, :p)",
+        ExpressionAttributeNames: { "#pk": "pk" },
+        ExpressionAttributeValues: { ":p": pkPrefix },
+        ConsistentRead: true,
+        ExclusiveStartKey: start
+      }));
+      const t = now2();
+      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
+      start = r.LastEvaluatedKey;
+    } while (start);
+    return out;
+  }
+  return { get: get2, put, query, delete: del, deletePartition, addWithCaps, scan };
+}
+
+// src/meter.mjs
 var RESERVE_OUTPUT_TOKENS = Object.freeze({ low: 2e3, medium: 8e3, high: 25e3, xhigh: 5e4, max: 1e5 });
 var TEXT_IMAGE_INPUT_TOKENS = 1500;
 var REFERENCE_IMAGE_INPUT_TOKENS = 8e3;
@@ -21080,6 +21326,7 @@ function meterKeys({ app, did, day: day2, month }) {
   };
 }
 var UNAVAILABLE = Object.freeze({ ok: false, reason: "unavailable" });
+var BUSY = Object.freeze({ ok: false, reason: "busy" });
 async function reserve(db, { app, did, kind, usd, caps, day: day2, month } = {}) {
   const capsMicro = checkCaps(caps);
   const keys = meterKeys({ app, did, day: day2, month });
@@ -21104,8 +21351,8 @@ async function reserve(db, { app, did, kind, usd, caps, day: day2, month } = {})
       const day3 = await db.get(keys.player.pk, keys.player.sk);
       return { ok: false, reason: (day3?.[count] ?? 0) + 1 > COUNT_CEILING[kind] ? "count" : "budget" };
     }
-  } catch {
-    return UNAVAILABLE;
+  } catch (err) {
+    return isBusy(err) ? BUSY : UNAVAILABLE;
   }
   const id = randomUUID();
   return { ok: true, id, reservation: { id, app, did, kind, day: day2, month, reserved_micro: micro, keys, settled: false } };
@@ -21217,22 +21464,32 @@ function openaiApi({ fetch = globalThis.fetch, base = OPENAI_BASE, maxBytes = MA
         headers["content-type"] = "application/json";
         payload = JSON.stringify(body);
       }
-      const res = await fetch(new URL(path, base), {
-        method: "POST",
-        headers,
-        body: payload,
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs)
-      });
+      let res;
+      try {
+        res = await fetch(new URL(path, base), {
+          method: "POST",
+          headers,
+          body: payload,
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+      } catch (err) {
+        throw Object.assign(new Error("OpenAI did not answer"), { timedOut: err?.name === "TimeoutError" || err?.name === "AbortError" });
+      }
       if (!res.ok) {
         if (res.status === 400 && await refusalCode(res)) {
           throw Object.assign(new Error("OpenAI refused the request"), { refused: true });
         }
         await res.body?.cancel().catch(() => {
         });
-        throw new Error(`OpenAI answered ${res.status}`);
+        throw Object.assign(new Error(`OpenAI answered ${res.status}`), { status: res.status });
       }
-      const raw = await readCapped(res, maxBytes);
+      let raw;
+      try {
+        raw = await readCapped(res, maxBytes);
+      } catch (err) {
+        throw Object.assign(new Error("OpenAI answer could not be read"), { timedOut: err?.name === "TimeoutError" || err?.name === "AbortError" });
+      }
       try {
         return JSON.parse(raw.toString("utf8"));
       } catch {
@@ -21251,6 +21508,24 @@ async function openaiKey(ssm, param) {
     return null;
   }
 }
+var isCount = (v) => Number.isSafeInteger(v) && v >= 0;
+var DEFAULT_REASONING_EFFORT = "none";
+var REASONING_ROOM = Object.freeze({ none: 0, low: 2e3, medium: 6e3, high: 12e3, xhigh: 25e3, max: 25e3 });
+function reasoningEffort(env = {}) {
+  const v = typeof env.TEXT_REASONING_EFFORT === "string" ? env.TEXT_REASONING_EFFORT.trim().toLowerCase() : "";
+  return Object.hasOwn(REASONING_ROOM, v) ? v : DEFAULT_REASONING_EFFORT;
+}
+function textLimits(maxTokens, env = {}) {
+  const effort = reasoningEffort(env);
+  return { effort, maxOutput: maxTokens + REASONING_ROOM[effort] };
+}
+function textFailure(res) {
+  const reason = res?.status === "incomplete" ? res.incomplete_details?.reason === "max_output_tokens" ? "text_truncated" : "text_incomplete" : res?.status === "failed" || res?.status === "cancelled" ? "text_failed" : "text_empty";
+  const u = res?.usage;
+  const out = isCount(u?.output_tokens) ? u.output_tokens : void 0;
+  const reasoning = isCount(u?.output_tokens_details?.reasoning_tokens) ? u.output_tokens_details.reasoning_tokens : void 0;
+  return Object.assign(new Error("no text in the answer"), { reason, tokens: { out, reasoning } });
+}
 function outputText(res) {
   if (res?.status !== "completed" || !Array.isArray(res.output)) return null;
   const parts = [];
@@ -21260,7 +21535,6 @@ function outputText(res) {
   }
   return parts.length ? parts.join("") : null;
 }
-var isCount = (v) => Number.isSafeInteger(v) && v >= 0;
 function usageUsd(usage, inPrice, outPrice) {
   if (!usage || !isCount(usage.input_tokens) || !isCount(usage.output_tokens)) return null;
   return (usage.input_tokens * inPrice + usage.output_tokens * outPrice) / 1e6;
@@ -21353,15 +21627,15 @@ function checkParams(recipe, raw) {
 }
 var paramsHash = (params) => sha163(JSON.stringify(Object.keys(params).sort().map((k) => [k, params[k]])));
 var genSk = (recipe, templateHash, ref, params) => `gen#${recipe}#${templateHash}#${ref}#${paramsHash(params)}`;
-function jobUsd(recipe, { moot, params }, { prices, quality }) {
+function jobUsd(recipe, { moot, params }, { prices, quality, env }) {
   const late2 = [...recipe.template.matchAll(SLOT_RE)].filter((m) => LATE_SLOTS.has(m[1])).length;
   const promptChars = Buffer.byteLength(buildPrompt(recipe.template, { moot, params })) + late2 * SLOT_MAX["moot.motifs"] * 4;
   const inputImages = recipe.reference === "avatar" ? 1 : 0;
-  let usd = recipe.kind === "image" ? reserveUsd("image", { promptChars, quality, inputImages, prices }) : reserveUsd("text", { promptChars: promptChars + Buffer.byteLength(TEXT_INPUT), maxTokens: recipe.max_tokens, prices });
+  let usd = recipe.kind === "image" ? reserveUsd("image", { promptChars, quality, inputImages, prices }) : reserveUsd("text", { promptChars: promptChars + Buffer.byteLength(TEXT_INPUT), maxTokens: textLimits(recipe.max_tokens, env).maxOutput, prices });
   if (needsMotifs(recipe) && moot?.avatar) {
-    usd += reserveUsd("text", { promptChars: Buffer.byteLength(MOTIF_INSTRUCTION) + 2048, maxTokens: MOTIF_MAX_TOKENS, prices });
+    usd += reserveUsd("text", { promptChars: Buffer.byteLength(MOTIF_INSTRUCTION) + 2048, maxTokens: textLimits(MOTIF_MAX_TOKENS, env).maxOutput, prices });
   } else if (needsThemes(recipe)) {
-    usd += reserveUsd("text", { promptChars: Buffer.byteLength(THEMES_INSTRUCTION) + THEMES_INPUT_MAX_BYTES + 1024, maxTokens: THEMES_MAX_TOKENS, prices });
+    usd += reserveUsd("text", { promptChars: Buffer.byteLength(THEMES_INSTRUCTION) + THEMES_INPUT_MAX_BYTES + 1024, maxTokens: textLimits(THEMES_MAX_TOKENS, env).maxOutput, prices });
   }
   return usd;
 }
@@ -21441,7 +21715,9 @@ async function releaseShared(db, app, sk, id) {
 }
 var REFUSED = {
   count: () => ({ status: 429, body: { error: "daily limit" } }),
-  budget: () => ({ status: 429, body: { error: "over budget" } })
+  budget: () => ({ status: 429, body: { error: "over budget" } }),
+  // Not "AI is off": the table was busy; the same run, a moment later, will most likely work.
+  busy: () => ({ ...busy(), reason: "store_busy" })
 };
 async function runRecipe(req, deps) {
   const { db, ssm, env } = deps;
@@ -21492,7 +21768,7 @@ async function runRecipe(req, deps) {
   if (!env.IMAGE_MODEL || !env.IMAGE_QUALITY || !env.TEXT_MODEL) return failure(503, "AI is off");
   let usd;
   try {
-    usd = jobUsd(recipe, { moot, params }, { prices, quality: env.IMAGE_QUALITY });
+    usd = jobUsd(recipe, { moot, params }, { prices, quality: env.IMAGE_QUALITY, env });
   } catch {
     return failure(503, "AI is off");
   }
@@ -21534,6 +21810,8 @@ async function runRecipe(req, deps) {
       ref,
       params,
       gen,
+      // The reasoning effort the reserve was sized for: the worker sends this one, not the env's at run time.
+      effort: reasoningEffort(env),
       // Whether the reserve covers a vision call: the worker makes one only if it does.
       vision: needsMotifs(recipe) && Boolean(moot.avatar),
       ...shared ? { shared } : {},
@@ -21560,13 +21838,27 @@ async function call(deps, path, body, key, cost, priceOf) {
   try {
     res = await deps.openai.post(path, body, key);
   } catch (err) {
-    if (err?.refused !== true) cost.known = false;
+    const unbilled = err?.refused === true || Number.isInteger(err?.status) && err.status >= 400 && err.status < 500;
+    if (!unbilled) cost.known = false;
     throw err;
   }
   const usd = priceOf(res?.usage);
   if (usd === null) cost.known = false;
   else cost.usd += usd;
   return res;
+}
+var textBudget = (maxTokens, env) => {
+  const { effort, maxOutput } = textLimits(maxTokens, env);
+  return { reasoning: { effort }, max_output_tokens: maxOutput };
+};
+function failReason(err) {
+  if (err?.refused === true) return "refused";
+  if (typeof err?.reason === "string") return err.reason;
+  if (err?.timedOut === true) return "openai_timeout";
+  if (err?.timedOut === false) return "openai_unreachable";
+  if (err?.status === 429) return "openai_rate_limited";
+  if (Number.isInteger(err?.status)) return err.status >= 500 ? "openai_unavailable" : "openai_rejected";
+  return void 0;
 }
 var textPrice = (prices) => (u) => usageUsd(u, prices.text_in, prices.text_out);
 var imagePrice = (prices) => (u) => usageUsd(u, prices.image_in, prices.image_out);
@@ -21601,10 +21893,12 @@ async function motifsFor(deps, { pk, moot, vision, key, prices, cost, readAvatar
     store: false,
     instructions: MOTIF_INSTRUCTION,
     input: [{ role: "user", content: [{ type: "input_image", image_url: `data:${img.type};base64,${img.bytes.toString("base64")}`, detail: "low" }] }],
-    max_output_tokens: MOTIF_MAX_TOKENS,
+    ...textBudget(MOTIF_MAX_TOKENS, env),
     text: { format: { type: "json_schema", name: "motifs", strict: true, schema: MOTIF_SCHEMA } }
   }, key, cost, textPrice(prices));
-  const motifs = keepMotifs(parseJson(outputText(res)));
+  const motifText = outputText(res);
+  if (motifText === null) throw textFailure(res);
+  const motifs = keepMotifs(parseJson(motifText));
   if (!motifs) throw new Error("no motifs in the answer");
   await db.put({ pk, sk, motifs, expires_at: until });
   return motifs;
@@ -21627,10 +21921,12 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
     store: false,
     instructions: THEMES_INSTRUCTION,
     input: [{ role: "user", content: [{ type: "input_text", text: JSON.stringify(texts) }] }],
-    max_output_tokens: THEMES_MAX_TOKENS,
+    ...textBudget(THEMES_MAX_TOKENS, deps.env),
     text: { format: { type: "json_schema", name: "themes", strict: true, schema: THEMES_SCHEMA } }
   }, key, cost, textPrice(prices));
-  const answer = parseJson(outputText(res));
+  const themesText = outputText(res);
+  if (themesText === null) throw textFailure(res);
+  const answer = parseJson(themesText);
   if (!isObject6(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
   return answer.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
 }
@@ -21686,7 +21982,7 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
     const res2 = image ? await call(deps, "images/edits", { ...ask, output_format: "png", image }, key, cost, imagePrice(prices)) : await call(deps, "images/generations", { ...ask, moderation: "auto", output_format: "png" }, key, cost, imagePrice(prices));
     const b64 = res2?.data?.[0]?.b64_json;
     const png = typeof b64 === "string" ? Buffer.from(b64, "base64") : null;
-    if (!isPng(png)) throw new Error("no usable image");
+    if (!isPng(png)) throw Object.assign(new Error("no usable image"), { reason: "no_answer_image" });
     if (typeof job.shared === "string" && !refImg.failed) {
       await storeShared(deps, { app, pk, id, job, png });
       return { media: id };
@@ -21700,10 +21996,10 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
     store: false,
     instructions: prompt,
     input: TEXT_INPUT,
-    max_output_tokens: recipe.max_tokens
+    ...textBudget(recipe.max_tokens, env)
   }, key, cost, textPrice(prices));
   const text3 = outputText(res);
-  if (text3 === null) throw new Error("no text in the answer");
+  if (text3 === null) throw textFailure(res);
   return { text: cleanText(text3) };
 }
 async function storeShared(deps, { app, pk, id, job, png }) {
@@ -21717,7 +22013,7 @@ async function storeShared(deps, { app, pk, id, job, png }) {
   }
   await attachShared(db, { pk, id, sk: job.shared, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
 }
-async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, reason, quiet = false }) {
+async function finish(deps, { pk, id, reservation, status, result = {}, usd, app, did, reason, tokens, quiet = false }) {
   const { db } = deps;
   const t = now(deps);
   const set = { status, finished_at: t, expires_at: t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS) };
@@ -21736,7 +22032,9 @@ async function finish(deps, { pk, id, reservation, status, result = {}, usd, app
       call: "worker ai",
       outcome: s.ok ? status : `${status}, settle failed`,
       cost_usd: s.ok ? s.charged_micro / 1e6 : void 0,
-      reason
+      reason,
+      out_tokens: tokens?.out,
+      reasoning_tokens: tokens?.reasoning
     });
   }
   return { gone };
@@ -21757,19 +22055,23 @@ async function aiWorker(event, deps) {
   const wrote = { sks: /* @__PURE__ */ new Set(), keys: /* @__PURE__ */ new Set() };
   const tracked = {
     ...deps,
+    // The effort the reserve was sized for (a job made before this field existed had none: no room, so none).
+    env: { ...deps.env, TEXT_REASONING_EFFORT: job.effort ?? "none" },
     db: { ...db, put: (item, opts) => (item?.pk === pk && wrote.sks.add(item.sk), db.put(item, opts)) },
     s3: { ...deps.s3, putObject: (bucket, key, ...rest) => (!key.startsWith(sharedDir(app)) && wrote.keys.add(key), deps.s3.putObject(bucket, key, ...rest)) }
   };
   const cost = { usd: 0, known: true };
   let result = null;
   let reason;
+  let tokens;
   try {
     result = await runJob(tracked, { app, did, pk, id, job, cost });
     const t = now(deps);
     await tracked.db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
   } catch (err) {
     result = null;
-    if (err?.refused === true) reason = "refused";
+    reason = failReason(err);
+    tokens = err?.tokens;
   }
   if (!result && typeof job.shared === "string") {
     try {
@@ -21786,7 +22088,8 @@ async function aiWorker(event, deps) {
     usd: cost.known ? cost.usd : null,
     app,
     did,
-    reason
+    reason,
+    tokens
   });
   const hidden = !end.gone && isMootRef(job.ref) && Boolean(await db.get(pk, `${HIDDEN_PREFIX}${job.ref}`));
   if (end.gone || hidden) {
@@ -35616,7 +35919,12 @@ function createPlatform(deps) {
           return failure(429, "too many requests");
         }
       }
-    } catch {
+    } catch (err) {
+      if (isBusy(err)) {
+        entry.reason = "store_busy";
+        return busy();
+      }
+      entry.reason = "store_failed";
       return failure(503, "platform unavailable");
     }
     if (!found) return failure(404, "not found");
@@ -35692,208 +36000,6 @@ function createPlatform(deps) {
   registerStore(platform);
   registerErase(platform);
   return platform;
-}
-
-// src/db.mjs
-import {
-  BatchWriteCommand,
-  DeleteCommand,
-  GetCommand,
-  PutCommand,
-  QueryCommand,
-  ScanCommand,
-  TransactWriteCommand
-} from "@aws-sdk/lib-dynamodb";
-var isLive = (item, now2) => item.expires_at === void 0 || item.expires_at > now2;
-function checkPrefix(p) {
-  if (typeof p !== "string" || p === "") throw new TypeError("scan needs a non-empty pkPrefix");
-}
-function checkKey(pk, sk) {
-  if (typeof pk !== "string" || pk === "" || typeof sk !== "string" || sk === "") {
-    throw new TypeError("pk and sk must be non-empty strings");
-  }
-}
-function checkLimit(limit) {
-  if (limit !== void 0 && !(Number.isSafeInteger(limit) && limit >= 1)) {
-    throw new TypeError("limit must be an integer of at least 1");
-  }
-}
-function checkOps(ops) {
-  if (!Array.isArray(ops) || ops.length === 0) throw new TypeError("addWithCaps needs at least one op");
-  if (ops.length > 100) throw new RangeError("addWithCaps takes at most 100 ops");
-  const seen = /* @__PURE__ */ new Set();
-  for (const op of ops) {
-    checkKey(op.pk, op.sk);
-    const id = JSON.stringify([op.pk, op.sk]);
-    if (seen.has(id)) throw new Error("addWithCaps: two ops on the same item");
-    seen.add(id);
-    const add = op.add ?? {};
-    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0) throw new TypeError("addWithCaps: each op needs an add or a set");
-    for (const [f, v] of Object.entries(add)) {
-      if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
-      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
-    }
-    for (const [f, v] of Object.entries(op.caps ?? {})) {
-      if (!(f in add)) throw new TypeError(`addWithCaps: cap on ${f} without an add`);
-      if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: caps.${f} must be an integer`);
-    }
-    for (const f of Object.keys(op.set ?? {})) {
-      if (f === "pk" || f === "sk" || f in add) throw new TypeError(`addWithCaps: cannot set ${f}`);
-    }
-  }
-}
-function dynamoDb({ client, table, clock }) {
-  const now2 = () => clock.now();
-  async function get2(pk, sk) {
-    checkKey(pk, sk);
-    const r = await client.send(new GetCommand({ TableName: table, Key: { pk, sk }, ConsistentRead: true }));
-    return r.Item && isLive(r.Item, now2()) ? r.Item : null;
-  }
-  async function put(item, { ifAbsent = false } = {}) {
-    checkKey(item?.pk, item?.sk);
-    const input = { TableName: table, Item: item };
-    if (ifAbsent) {
-      input.ConditionExpression = "attribute_not_exists(pk) OR expires_at <= :now";
-      input.ExpressionAttributeValues = { ":now": now2() };
-    }
-    try {
-      await client.send(new PutCommand(input));
-      return true;
-    } catch (e) {
-      if (ifAbsent && e?.name === "ConditionalCheckFailedException") return false;
-      throw e;
-    }
-  }
-  async function query(pk, { skPrefix, limit } = {}) {
-    checkKey(pk, "x");
-    checkLimit(limit);
-    const out = [];
-    let start;
-    do {
-      const names = { "#pk": "pk" };
-      const values = { ":pk": pk };
-      let key = "#pk = :pk";
-      if (skPrefix) {
-        names["#sk"] = "sk";
-        values[":p"] = skPrefix;
-        key += " AND begins_with(#sk, :p)";
-      }
-      const input = {
-        TableName: table,
-        KeyConditionExpression: key,
-        ExpressionAttributeNames: names,
-        ExpressionAttributeValues: values,
-        ConsistentRead: true,
-        ExclusiveStartKey: start
-      };
-      if (limit !== void 0) input.Limit = limit - out.length;
-      const r = await client.send(new QueryCommand(input));
-      const t = now2();
-      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
-      start = r.LastEvaluatedKey;
-    } while (start && (limit === void 0 || out.length < limit));
-    return limit === void 0 ? out : out.slice(0, limit);
-  }
-  async function del(pk, sk) {
-    checkKey(pk, sk);
-    await client.send(new DeleteCommand({ TableName: table, Key: { pk, sk } }));
-  }
-  async function deletePartition(pk, { keep } = {}) {
-    checkKey(pk, "x");
-    let count = 0;
-    let start;
-    do {
-      const r = await client.send(new QueryCommand({
-        TableName: table,
-        KeyConditionExpression: "#pk = :pk",
-        ExpressionAttributeNames: { "#pk": "pk", "#sk": "sk" },
-        ExpressionAttributeValues: { ":pk": pk },
-        ProjectionExpression: "#pk, #sk",
-        ConsistentRead: true,
-        ExclusiveStartKey: start
-      }));
-      start = r.LastEvaluatedKey;
-      const keys = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
-      for (let i = 0; i < keys.length; i += 25) {
-        let pending = keys.slice(i, i + 25).map((Key2) => ({ DeleteRequest: { Key: Key2 } }));
-        for (let attempt = 0; pending.length > 0; attempt++) {
-          if (attempt >= 8) throw new Error("deletePartition: DynamoDB kept returning unprocessed deletes");
-          if (attempt > 0) await new Promise((res) => setTimeout(res, 25 * 2 ** attempt));
-          const b = await client.send(new BatchWriteCommand({ RequestItems: { [table]: pending } }));
-          pending = b.UnprocessedItems?.[table] ?? [];
-        }
-        count += Math.min(25, keys.length - i);
-      }
-    } while (start);
-    return count;
-  }
-  async function addWithCaps(ops) {
-    checkOps(ops);
-    const items = [];
-    for (const op of ops) {
-      const names = {};
-      const values = {};
-      const adds = [];
-      const sets = [];
-      const conds = [];
-      let n = 0;
-      for (const [f, v] of Object.entries(op.add ?? {})) {
-        const i = n++;
-        names[`#a${i}`] = f;
-        values[`:a${i}`] = v;
-        adds.push(`#a${i} :a${i}`);
-        const cap = op.caps?.[f];
-        if (cap !== void 0) {
-          values[`:c${i}`] = cap - v;
-          conds.push(v <= cap ? `(attribute_not_exists(#a${i}) OR #a${i} <= :c${i})` : `#a${i} <= :c${i}`);
-        }
-      }
-      for (const [f, v] of Object.entries(op.set ?? {})) {
-        const i = n++;
-        names[`#s${i}`] = f;
-        values[`:s${i}`] = v;
-        sets.push(`#s${i} = :s${i}`);
-      }
-      if (op.exists === true) {
-        names["#pk"] = "pk";
-        conds.unshift("attribute_exists(#pk)");
-      }
-      const update = { TableName: table, Key: { pk: op.pk, sk: op.sk }, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
-      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : ""].filter(Boolean).join(" ");
-      if (conds.length) update.ConditionExpression = conds.join(" AND ");
-      items.push({ Update: update });
-    }
-    try {
-      await client.send(new TransactWriteCommand({ TransactItems: items }));
-      return true;
-    } catch (e) {
-      if (e?.name === "TransactionCanceledException") {
-        const codes = (e.CancellationReasons ?? []).map((r) => r.Code).filter((c) => c && c !== "None");
-        if (codes.length > 0 && codes.every((c) => c === "ConditionalCheckFailed")) return false;
-      }
-      throw e;
-    }
-  }
-  async function scan({ pkPrefix } = {}) {
-    checkPrefix(pkPrefix);
-    const out = [];
-    let start;
-    do {
-      const r = await client.send(new ScanCommand({
-        TableName: table,
-        FilterExpression: "begins_with(#pk, :p)",
-        ExpressionAttributeNames: { "#pk": "pk" },
-        ExpressionAttributeValues: { ":p": pkPrefix },
-        ConsistentRead: true,
-        ExclusiveStartKey: start
-      }));
-      const t = now2();
-      for (const it of r.Items ?? []) if (isLive(it, t)) out.push(it);
-      start = r.LastEvaluatedKey;
-    } while (start);
-    return out;
-  }
-  return { get: get2, put, query, delete: del, deletePartition, addWithCaps, scan };
 }
 
 // src/handler.mjs

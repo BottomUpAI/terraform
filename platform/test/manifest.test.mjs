@@ -167,8 +167,8 @@ test("rules the shared cases do not reach", () => {
     "caps a list": edit((m) => (m.caps = [])),
     "unknown cap": edit((m) => (m.caps = { other: 1 })),
     "negative cap": edit((m) => (m.caps = { ai_usd_per_app_month: -1 })),
-    "month cap 46": edit((m) => (m.caps = { ai_usd_per_app_month: 46 })),
-    "month cap 45.01": edit((m) => (m.caps = { ai_usd_per_app_month: 45.01 })),
+    "month cap 101": edit((m) => (m.caps = { ai_usd_per_app_month: 101 })),
+    "month cap 100.01": edit((m) => (m.caps = { ai_usd_per_app_month: 100.01 })),
     "cap infinite": edit((m) => (m.caps = { ai_usd_per_app_month: Infinity })),
     "cap a string": edit((m) => (m.caps = { ai_usd_per_app_month: "1" })),
   };
@@ -183,7 +183,7 @@ test("accepted edge values", () => {
   good(edit((m) => (m.recipes.room.max_tokens = 1.0)));
   good(edit((m) => (m.store_version = 1000)), small);
   good(edit((m) => (m.store_change = "migrate")));
-  good(edit((m) => (m.caps = { ai_usd_per_player_day: 0, ai_usd_per_app_month: 45.0 })));
+  good(edit((m) => (m.caps = { ai_usd_per_player_day: 0, ai_usd_per_app_month: 100.0 })));
   good(edit((m) => (m.title = "x".repeat(80))));
   good(edit((m) => (m.recipes.room.template = "x".repeat(4000))));
   good(edit((m) => (m.recipes.room.choices = { mood: ["calm", "x".repeat(80)] })));

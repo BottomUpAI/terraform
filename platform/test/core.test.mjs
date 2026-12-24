@@ -305,7 +305,7 @@ test("playerPk", () => {
 
 test("appSettings: config caps, never past the ceilings; an absent app has none", () => {
   const config = testConfig();
-  config.apps["big"] = { enabled: false, allowlist_dids: [DID_A], caps: { ai_usd_per_app_month: 99, ai_usd_per_player_day: 99 } };
+  config.apps["big"] = { enabled: false, allowlist_dids: [DID_A], caps: { ai_usd_per_app_month: 999, ai_usd_per_player_day: 99 } };
   const s = appSettings(config, APP);
   assert.equal(s.enabled, true);
   assert.ok(s.allowlist instanceof Set && s.allowlist.has(DID_A) && s.allowlist.has(DID_B));

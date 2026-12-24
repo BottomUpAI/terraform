@@ -24,6 +24,7 @@
 import { randomUUID } from "node:crypto";
 import { CEILINGS, appSettings } from "./config.mjs";
 import { playerPk } from "./app.mjs";
+import { isBusy } from "./db.mjs";
 
 // The builder's output-token proxy by image quality (the same figures).
 export const RESERVE_OUTPUT_TOKENS = Object.freeze({ low: 2000, medium: 8000, high: 25000, xhigh: 50000, max: 100000 });
@@ -182,12 +183,14 @@ function meterKeys({ app, did, day, month }) {
 }
 
 const UNAVAILABLE = Object.freeze({ ok: false, reason: "unavailable" });
+// The table stayed busy through the db's retries: nothing was reserved, and trying again may work.
+const BUSY = Object.freeze({ ok: false, reason: "busy" });
 
 /**
  * Reserve `usd` (dollars; reserveUsd's figure) and one call of `kind` for
  * `did` in `app`. caps: effectiveCaps(...) in dollars; null refuses, and so
  * does a `usd` that isn't above zero.
- * -> { ok: true, id, reservation } | { ok: false, reason: "budget" | "count" | "tripped" | "unavailable" }
+ * -> { ok: true, id, reservation } | { ok: false, reason: "budget" | "count" | "tripped" | "unavailable" | "busy" }
  * Keep `reservation` and hand it to settle() once the call is over.
  */
 export async function reserve(db, { app, did, kind, usd, caps, day, month } = {}) {
@@ -216,8 +219,8 @@ export async function reserve(db, { app, did, kind, usd, caps, day, month } = {}
       const day = await db.get(keys.player.pk, keys.player.sk);
       return { ok: false, reason: (day?.[count] ?? 0) + 1 > COUNT_CEILING[kind] ? "count" : "budget" };
     }
-  } catch {
-    return UNAVAILABLE;
+  } catch (err) {
+    return isBusy(err) ? BUSY : UNAVAILABLE;
   }
   const id = randomUUID();
   return { ok: true, id, reservation: { id, app, did, kind, day, month, reserved_micro: micro, keys, settled: false } };

@@ -90,21 +90,32 @@ export function openaiApi({ fetch = globalThis.fetch, base = OPENAI_BASE, maxByt
         headers["content-type"] = "application/json";
         payload = JSON.stringify(body);
       }
-      const res = await fetch(new URL(path, base), {
-        method: "POST",
-        headers,
-        body: payload,
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      let res;
+      try {
+        res = await fetch(new URL(path, base), {
+          method: "POST",
+          headers,
+          body: payload,
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        // The error's own text is dropped (it can carry the URL); only the kind is kept.
+        throw Object.assign(new Error("OpenAI did not answer"), { timedOut: err?.name === "TimeoutError" || err?.name === "AbortError" });
+      }
       if (!res.ok) {
         if (res.status === 400 && (await refusalCode(res))) {
           throw Object.assign(new Error("OpenAI refused the request"), { refused: true });
         }
         await res.body?.cancel().catch(() => {});
-        throw new Error(`OpenAI answered ${res.status}`);
+        throw Object.assign(new Error(`OpenAI answered ${res.status}`), { status: res.status });
       }
-      const raw = await readCapped(res, maxBytes);
+      let raw;
+      try {
+        raw = await readCapped(res, maxBytes);
+      } catch (err) {
+        throw Object.assign(new Error("OpenAI answer could not be read"), { timedOut: err?.name === "TimeoutError" || err?.name === "AbortError" });
+      }
       try {
         return JSON.parse(raw.toString("utf8"));
       } catch {
@@ -126,6 +137,49 @@ export async function openaiKey(ssm, param) {
   }
 }
 
+const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
+
+// Reasoning models spend max_output_tokens on hidden reasoning first, and OpenAI's
+// documentation says the limit covers reasoning tokens and visible output together
+// (https://developers.openai.com/api/docs/guides/reasoning): a limit hit during reasoning
+// answers status "incomplete", incomplete_details.reason "max_output_tokens", and no text.
+// So every text call sets reasoning.effort (default "none": a creature's lore or a sign needs
+// no thinking, and gpt-6-luna takes "none") and gets room for reasoning on top of the
+// recipe's max_tokens, which stays the limit on what the player sees.
+export const DEFAULT_REASONING_EFFORT = "none";
+// Extra output tokens per effort, over the recipe's max_tokens. The meter reserves them too.
+export const REASONING_ROOM = Object.freeze({ none: 0, low: 2000, medium: 6000, high: 12000, xhigh: 25000, max: 25000 });
+
+/** The effort in force: TEXT_REASONING_EFFORT when it names one we know, else the default. */
+export function reasoningEffort(env = {}) {
+  const v = typeof env.TEXT_REASONING_EFFORT === "string" ? env.TEXT_REASONING_EFFORT.trim().toLowerCase() : "";
+  return Object.hasOwn(REASONING_ROOM, v) ? v : DEFAULT_REASONING_EFFORT;
+}
+
+/** For a text call whose answer may be at most `maxTokens`: { effort, maxOutput } (the limit to send and to reserve). */
+export function textLimits(maxTokens, env = {}) {
+  const effort = reasoningEffort(env);
+  return { effort, maxOutput: maxTokens + REASONING_ROOM[effort] };
+}
+
+/**
+ * Why a Responses answer has no usable text, as a code from log.mjs's REASONS (never the
+ * answer's own text), and the token counts OpenAI reported (numbers only), or null.
+ *   text_truncated: incomplete at max_output_tokens (reasoning and answer used the limit)
+ *   text_incomplete: incomplete for another reason (a content filter)
+ *   text_failed: the answer's status is failed or cancelled
+ *   text_empty: completed with no output_text (a refusal, or an empty message)
+ */
+export function textFailure(res) {
+  const reason = res?.status === "incomplete"
+    ? (res.incomplete_details?.reason === "max_output_tokens" ? "text_truncated" : "text_incomplete")
+    : res?.status === "failed" || res?.status === "cancelled" ? "text_failed" : "text_empty";
+  const u = res?.usage;
+  const out = isCount(u?.output_tokens) ? u.output_tokens : undefined;
+  const reasoning = isCount(u?.output_tokens_details?.reasoning_tokens) ? u.output_tokens_details.reasoning_tokens : undefined;
+  return Object.assign(new Error("no text in the answer"), { reason, tokens: { out, reasoning } });
+}
+
 /** The text of a completed Responses answer (its output_text parts, joined), or null. */
 export function outputText(res) {
   if (res?.status !== "completed" || !Array.isArray(res.output)) return null;
@@ -136,8 +190,6 @@ export function outputText(res) {
   }
   return parts.length ? parts.join("") : null;
 }
-
-const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
 
 /**
  * What a call cost in dollars, from the usage OpenAI reported: input tokens at

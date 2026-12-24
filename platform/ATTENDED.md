@@ -4,6 +4,8 @@ Nothing here has been run. Each step is for a person at a terminal with the righ
 
 ## What changed first (the pull request)
 
+**Dec 23, evening: Nathan raised the limits ("$5/player and $100/month"): the ceilings are now $100 a month (one app and all apps together), $5 a player a day, 100 images and 200 texts a player a day. The numbers below are from the earlier raise; the steps are the same with 100 for 45. OpenAI's own project limit ($50) is separate and only he can raise it.**
+
 The ceiling for `caps.ai_usd_per_app_month` is 45 (was 20) in `apps.tf` (the ceilings and the `apps_config` validation), in `src/config.mjs`, `src/manifest.mjs` and the built `dist/handler.mjs`. The platform month ($50, the same figure as OpenAI's own project limit, which Nathan set) and the $5 player day are unchanged. A ceiling is only a ceiling: each app's real limit is the lowest of the ceiling, its `APPS_CONFIG` cap and its manifest (`app.json`) cap, so nothing spends more until the config says so.
 
 **Order, between the two pull requests.** Merge and apply this one (terraform) **first**; merge the small-council one (builder accepts caps up to 45) only after. If a builder-made `app.json` with a month cap between 20 and 45 reached the registry before this apply, the old Lambda would reject the manifest and every call for that app would answer 404. The same holds for a rollback of this change: first make every `app.json` and config cap 20 or less.
@@ -89,4 +91,4 @@ Off: `503 {"error":"AI is off"}`. On: `202` (a job started) and the job finishes
 
 ## 4. When the money runs out (what a player sees)
 
-The meter refuses before spending, and the refusals are clean (tested in `test/ai.test.mjs`): a player at their day cap, or an app at its month cap, gets `429 {"error":"over budget"}` (or `"daily limit"` at the 20 image / 40 text count), no lock is left, no job, no OpenAI call; `GET /ai/budget` answers `{images:0, texts:0}`; other players and other apps are unaffected. A tripped meter (an actual cost over its reserve) or an unreadable meter answers `503 {"error":"AI is off"}` until cleared by hand (README, "Clear a tripped meter"). The app's page must show these as "out of AI for today/this month", not as an error.
+The meter refuses before spending, and the refusals are clean (tested in `test/ai.test.mjs`): a player at their day cap, or an app at its month cap, gets `429 {"error":"over budget"}` (or `"daily limit"` at the 20 image / 40 text count), no lock is left, no job, no OpenAI call; `GET /ai/budget` answers `{images:0, texts:0}`; other players and other apps are unaffected. A tripped meter (an actual cost over its reserve) or a meter that can't be read answers `503 {"error":"AI is off"}` until cleared by hand (a tripped one only; an unreadable one that is just busy answers `503 {"error":"busy"}` and works on the next try) (README, "Clear a tripped meter"). The app's page must show these as "out of AI for today/this month", not as an error.
