@@ -4974,9 +4974,9 @@ var require_util2 = __commonJS({
     var parseHashWithOptions = /(?<algo>sha256|sha384|sha512)-((?<hash>[A-Za-z0-9+/]+|[A-Za-z0-9_-]+)={0,2}(?:\s|$)( +[!-~]*)?)?/i;
     function parseMetadata(metadata) {
       const result = [];
-      let empty2 = true;
+      let empty3 = true;
       for (const token of metadata.split(" ")) {
-        empty2 = false;
+        empty3 = false;
         const parsedToken = parseHashWithOptions.exec(token);
         if (parsedToken === null || parsedToken.groups === void 0 || parsedToken.groups.algo === void 0) {
           continue;
@@ -4986,7 +4986,7 @@ var require_util2 = __commonJS({
           result.push(parsedToken.groups);
         }
       }
-      if (empty2 === true) {
+      if (empty3 === true) {
         return "no metadata";
       }
       return result;
@@ -12254,7 +12254,7 @@ var require_dns = __commonJS({
   "node_modules/undici_v6/lib/interceptor/dns.js"(exports, module) {
     "use strict";
     var { isIP: isIP4 } = __require("node:net");
-    var { lookup: lookup2 } = __require("node:dns");
+    var { lookup: lookup3 } = __require("node:dns");
     var DecoratorHandler = require_decorator_handler();
     var { InvalidArgumentError, InformationalError } = require_errors();
     var maxInt = Math.pow(2, 31) - 1;
@@ -12344,7 +12344,7 @@ var require_dns = __commonJS({
         }
       }
       #defaultLookup(origin, opts, cb) {
-        lookup2(
+        lookup3(
           origin.hostname,
           {
             all: true,
@@ -22857,8 +22857,8 @@ function compareVersions(a, b) {
 }
 
 // node_modules/@atproto-labs/fetch-node/dist/dispatch.js
-function createDispatcherFetch({ fetch = globalThis.fetch, checkUrl, lookup: lookup2 } = {}) {
-  const dispatcher = buildDispatcher({ checkUrl, lookup: lookup2 });
+function createDispatcherFetch({ fetch = globalThis.fetch, checkUrl, lookup: lookup3 } = {}) {
+  const dispatcher = buildDispatcher({ checkUrl, lookup: lookup3 });
   const wrappedFetch = async function dispatcherFetch(input, init) {
     if (init != null && "dispatcher" in init && init.dispatcher != null) {
       const request = asRequest(input, init);
@@ -22881,13 +22881,13 @@ function createDispatcherFetch({ fetch = globalThis.fetch, checkUrl, lookup: loo
   });
   return wrappedFetch;
 }
-function buildDispatcher({ checkUrl, lookup: lookup2 }) {
+function buildDispatcher({ checkUrl, lookup: lookup3 }) {
   const nodeUndiciVersion = parseVersion(process.versions.undici);
   if (!nodeUndiciVersion || // https://github.com/nodejs/undici/pull/2928
   compareVersions(nodeUndiciVersion, [6, 11, 1]) < 0) {
     throw new Error("Unicast SSRF protection requires Node.js 20.6+");
   }
-  const connect = lookup2 ? { lookup: lookup2 } : void 0;
+  const connect = lookup3 ? { lookup: lookup3 } : void 0;
   const agent = nodeUndiciVersion[0] === 6 ? new import_undici_v6.Agent({ connect }) : nodeUndiciVersion[0] === 7 ? new Agent({ connect }) : nodeUndiciVersion[0] === 8 ? new Agent2({ connect }) : null;
   if (!agent) {
     throw new Error("This version of @atproto-labs/fetch-node does not support your version of undici. Please upgrade @atproto-labs/fetch-node, and use a version of NodeJS that uses undici 6, 7, or 8 internally.");
@@ -22986,13 +22986,13 @@ function checkUnicastPolicy(url) {
 var unicastLookup = createUnicastLookup({
   lookup: systemDnsLookup
 });
-function createUnicastLookup({ lookup: lookup2 = createResolverLookup() } = {}) {
+function createUnicastLookup({ lookup: lookup3 = createResolverLookup() } = {}) {
   return (hostname, options, callback) => {
     if (isLocalHostname(hostname)) {
       callback(new Error("Hostname is not a public domain"), []);
       return;
     }
-    lookup2(hostname, options, (err, address, family) => {
+    lookup3(hostname, options, (err, address, family) => {
       if (err) {
         callback(err, address, family);
         return;
@@ -23039,7 +23039,7 @@ function parseLookupAddress(address) {
 // node_modules/@atproto-labs/fetch-node/dist/safe.js
 function createSafeFetch({
   fetch = globalThis.fetch,
-  lookup: lookup2,
+  lookup: lookup3,
   responseMaxSize = 512 * 1024,
   // 512kB
   ssrfProtection = true,
@@ -23064,7 +23064,7 @@ function createSafeFetch({
   const innerFetch = createDispatcherFetch({
     fetch,
     checkUrl,
-    lookup: allowPrivateIps ? lookup2 : createUnicastLookup({ lookup: lookup2 })
+    lookup: allowPrivateIps ? lookup3 : createUnicastLookup({ lookup: lookup3 })
   });
   const composedFetch = pipe(
     /**
@@ -35918,6 +35918,99 @@ async function allow(db, clock, pk, limit) {
   return db.addWithCaps([{ pk, sk: `minute#${minute2}`, add: { n: 1 }, caps: { n: limit }, set: { expires_at: (minute2 + 2) * 60 } }]);
 }
 
+// src/suggest.mjs
+var SUGGEST_PATH = "/_platform/v1/auth/suggest";
+var TYPEAHEAD = "https://public.api.bsky.app/xrpc/app.bsky.actor.searchActorsTypeahead";
+var MAX_RESULTS = 6;
+var IP_PER_MINUTE = 60;
+var ALL_PER_MINUTE = 1200;
+var ASK_FOR = 10;
+var TIMEOUT_MS2 = 2e3;
+var MAX_ANSWER_BYTES5 = 128 * 1024;
+var MAX_NAME = 64;
+var Q_RE = /^[a-z0-9][a-z0-9.-]{1,63}$/;
+var HIDDEN_LABELS2 = /* @__PURE__ */ new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
+var CACHE_SECONDS4 = 60;
+var FAILURE_CACHE_SECONDS = 5;
+var CACHE_MAX = 300;
+function normalizeQuery(raw) {
+  if (typeof raw !== "string" || raw.length > 200) return null;
+  const q = raw.trim().replace(/^@/, "").toLowerCase();
+  return Q_RE.test(q) ? q : null;
+}
+function cleanName(v) {
+  if (typeof v !== "string") return "";
+  const text3 = v.slice(0, 2e3).normalize("NFC").replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}]/gu, "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  return Array.from(text3).slice(0, MAX_NAME).join("").trim();
+}
+function clean2(answer) {
+  if (typeof answer !== "object" || answer === null || !Array.isArray(answer.actors)) throw new Error("malformed");
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const a of answer.actors.slice(0, ASK_FOR * 2)) {
+    if (typeof a !== "object" || a === null) continue;
+    if (Array.isArray(a.labels) && a.labels.some((l) => HIDDEN_LABELS2.has(l?.val))) continue;
+    const handle = normalizeHandle2(a.handle);
+    if (!handle || handle.length > 100 || seen.has(handle)) continue;
+    seen.add(handle);
+    out.push({ handle, displayName: cleanName(a.displayName) });
+    if (out.length === MAX_RESULTS) break;
+  }
+  return out;
+}
+function publicTypeahead({ fetch = globalThis.fetch, base = TYPEAHEAD, timeoutMs = TIMEOUT_MS2 } = {}) {
+  return {
+    async search(q) {
+      const url = new URL(base);
+      url.searchParams.set("q", q);
+      url.searchParams.set("limit", String(ASK_FOR));
+      const res = await fetch(url, { method: "GET", headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {
+        });
+        throw new Error("typeahead failed");
+      }
+      return JSON.parse((await readCapped(res, MAX_ANSWER_BYTES5)).toString("utf8"));
+    }
+  };
+}
+var empty2 = () => ({ status: 200, body: { suggestions: [] } });
+var caches3 = /* @__PURE__ */ new WeakMap();
+function lookup2(typeahead, clock, q) {
+  let cache2 = caches3.get(typeahead);
+  if (!cache2) caches3.set(typeahead, cache2 = /* @__PURE__ */ new Map());
+  const now2 = clock.now();
+  const hit = cache2.get(q);
+  if (hit && now2 - hit.at < hit.ttl) return hit.promise;
+  cache2.delete(q);
+  for (const [k, v] of cache2) if (now2 - v.at >= v.ttl) cache2.delete(k);
+  while (cache2.size >= CACHE_MAX) cache2.delete(cache2.keys().next().value);
+  const entry = { at: now2, ttl: CACHE_SECONDS4, promise: null };
+  entry.promise = Promise.resolve().then(() => typeahead.search(q)).then(clean2).catch(() => {
+    entry.ttl = FAILURE_CACHE_SECONDS;
+    return [];
+  });
+  cache2.set(q, entry);
+  return entry.promise;
+}
+async function suggestRoute(req, deps) {
+  if (!Array.isArray(req.manifest?.uses) || !req.manifest.uses.includes("auth")) return failure(404, "not found");
+  const q = normalizeQuery(req.query?.q);
+  const origin = req.headers?.origin;
+  if (!q || !deps.typeahead || !req.ip || typeof req.limit !== "function") return empty2();
+  if (origin !== void 0 && origin !== `https://${req.app}.${deps.env?.DOMAIN}`) return empty2();
+  try {
+    if (!await req.limit("suggest-ip", req.ip, IP_PER_MINUTE)) return empty2();
+    if (!await req.limit("suggest-all", "all", ALL_PER_MINUTE)) return empty2();
+  } catch {
+    return empty2();
+  }
+  return { status: 200, body: { suggestions: await lookup2(deps.typeahead, deps.clock, q) } };
+}
+function registerSuggest(platform) {
+  platform.route("GET", SUGGEST_PATH, suggestRoute, {});
+}
+
 // src/app.mjs
 var SESSION_COOKIE = "__Host-akmon_session";
 var LOGIN_PATH = "/_platform/v1/auth/login";
@@ -36051,7 +36144,8 @@ function createPlatform(deps) {
     entry.call = `${route2.method} ${route2.pattern}`;
     let out;
     try {
-      out = await route2.fn({ ...req, app, manifest, settings, config, player, params: found.params }, deps);
+      const limit = (kind, value, max) => allow(db, clock, rateKey(kind, value, secret), max);
+      out = await route2.fn({ ...req, app, manifest, settings, config, player, params: found.params, limit }, deps);
     } catch {
       entry.outcome = "error";
       return failure(500, "internal error");
@@ -36113,6 +36207,7 @@ function createPlatform(deps) {
     }
   };
   registerAuth(platform);
+  registerSuggest(platform);
   registerBsky(platform);
   registerAi(platform);
   registerMedia(platform);
@@ -36181,6 +36276,8 @@ function awsDeps(env) {
     // Bluesky login (auth.mjs): the per-app OAuth client and handle resolution.
     oauth: atprotoOAuth(),
     handles: atprotoHandles(),
+    // The public handle typeahead for the login field (suggest.mjs).
+    typeahead: publicTypeahead(),
     // AI jobs run in their own invocation: the function invokes itself, async
     // (apps.tf lets the role invoke this function and no other).
     lambda: {

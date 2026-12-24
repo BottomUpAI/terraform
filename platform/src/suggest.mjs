@@ -1,0 +1,134 @@
+// Handle suggestions for the login field.
+//
+//   GET /_platform/v1/auth/suggest?q=<what the player has typed>
+//     200 { "suggestions": [ { "handle", "displayName" } ] }    at most 6
+//
+// Signed out and public, so it is written for strangers: the page asks the
+// platform and the platform asks Bluesky's public typeahead (the page's CSP
+// only allows its own host). Rules:
+//   - one fixed upstream host and call; q is checked first (2-64 characters of
+//     a handle's alphabet, one leading @ ignored) and is the only thing sent;
+//   - a short timeout, a byte cap on the answer, redirects refused;
+//   - only handle and displayName leave, both cleaned and capped; no DID, no
+//     avatar, nothing else;
+//   - the results are Bluesky's, not filtered by the guest list and not marked
+//     in any way, so the answer says nothing about who is invited;
+//   - its own per-address and overall counters (never the login's), checked
+//     before any upstream call;
+//   - any failure (a bad q, a limit, a Db or upstream error) is 200 with an
+//     empty list, never an error the page shows. The platform's off switches
+//     (app.mjs checks 1-4) apply before this runs.
+// What was typed is never logged or stored: the Db holds only the hashed
+// per-address counters, and a warm Lambda keeps answers in memory for a minute.
+import { normalizeHandle } from "./auth.mjs";
+import { failure, readCapped } from "./http.mjs";
+
+export const SUGGEST_PATH = "/_platform/v1/auth/suggest";
+export const TYPEAHEAD = "https://public.api.bsky.app/xrpc/app.bsky.actor.searchActorsTypeahead";
+export const MAX_RESULTS = 6;
+export const IP_PER_MINUTE = 60;
+export const ALL_PER_MINUTE = 1200;
+const ASK_FOR = 10; // a few spare: some answers are not usable handles
+const TIMEOUT_MS = 2000;
+const MAX_ANSWER_BYTES = 128 * 1024;
+const MAX_NAME = 64; // characters
+const Q_RE = /^[a-z0-9][a-z0-9.-]{1,63}$/;
+const HIDDEN_LABELS = new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
+const CACHE_SECONDS = 60;
+const FAILURE_CACHE_SECONDS = 5;
+const CACHE_MAX = 300;
+
+/** The typed text as a query, or null: trimmed, one leading @ dropped, lowercase, 2-64 handle characters. */
+export function normalizeQuery(raw) {
+  if (typeof raw !== "string" || raw.length > 200) return null;
+  const q = raw.trim().replace(/^@/, "").toLowerCase();
+  return Q_RE.test(q) ? q : null;
+}
+
+/** A display name as plain text: format (bidi, zero-width), private-use and unassigned characters removed; control and line characters turned into spaces; one line; at most 64 characters. */
+export function cleanName(v) {
+  if (typeof v !== "string") return "";
+  const text = v.slice(0, 2000).normalize("NFC").replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}]/gu, "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  return Array.from(text).slice(0, MAX_NAME).join("").trim();
+}
+
+/** What an upstream answer is worth: at most MAX_RESULTS of { handle, displayName }, in Bluesky's order. Throws on a wrong shape. */
+export function clean(answer) {
+  if (typeof answer !== "object" || answer === null || !Array.isArray(answer.actors)) throw new Error("malformed");
+  const out = [];
+  const seen = new Set();
+  for (const a of answer.actors.slice(0, ASK_FOR * 2)) {
+    if (typeof a !== "object" || a === null) continue;
+    if (Array.isArray(a.labels) && a.labels.some((l) => HIDDEN_LABELS.has(l?.val))) continue;
+    const handle = normalizeHandle(a.handle);
+    if (!handle || handle.length > 100 || seen.has(handle)) continue;
+    seen.add(handle);
+    out.push({ handle, displayName: cleanName(a.displayName) });
+    if (out.length === MAX_RESULTS) break;
+  }
+  return out;
+}
+
+/** The real upstream (handler.mjs): typeahead.search(q) -> parsed JSON; throws on anything but a small 200. */
+export function publicTypeahead({ fetch = globalThis.fetch, base = TYPEAHEAD, timeoutMs = TIMEOUT_MS } = {}) {
+  return {
+    async search(q) {
+      const url = new URL(base);
+      url.searchParams.set("q", q);
+      url.searchParams.set("limit", String(ASK_FOR));
+      const res = await fetch(url, { method: "GET", headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error("typeahead failed");
+      }
+      return JSON.parse((await readCapped(res, MAX_ANSWER_BYTES)).toString("utf8"));
+    },
+  };
+}
+
+const empty = () => ({ status: 200, body: { suggestions: [] } });
+
+// One cache per typeahead client (so each warm Lambda keeps its own, and each test its own):
+// q -> { at, ttl, promise }. Two askers of one q share one upstream call.
+const caches = new WeakMap();
+
+function lookup(typeahead, clock, q) {
+  let cache = caches.get(typeahead);
+  if (!cache) caches.set(typeahead, (cache = new Map()));
+  const now = clock.now();
+  const hit = cache.get(q);
+  if (hit && now - hit.at < hit.ttl) return hit.promise;
+  cache.delete(q);
+  for (const [k, v] of cache) if (now - v.at >= v.ttl) cache.delete(k);
+  while (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
+  const entry = { at: now, ttl: CACHE_SECONDS, promise: null };
+  entry.promise = Promise.resolve()
+    .then(() => typeahead.search(q))
+    .then(clean)
+    .catch(() => {
+      entry.ttl = FAILURE_CACHE_SECONDS;
+      return [];
+    });
+  cache.set(q, entry);
+  return entry.promise;
+}
+
+async function suggestRoute(req, deps) {
+  if (!Array.isArray(req.manifest?.uses) || !req.manifest.uses.includes("auth")) return failure(404, "not found");
+  const q = normalizeQuery(req.query?.q);
+  // A page on another site gets nothing (and no CORS header lets it read the answer anyway).
+  const origin = req.headers?.origin;
+  if (!q || !deps.typeahead || !req.ip || typeof req.limit !== "function") return empty();
+  if (origin !== undefined && origin !== `https://${req.app}.${deps.env?.DOMAIN}`) return empty();
+  try {
+    if (!(await req.limit("suggest-ip", req.ip, IP_PER_MINUTE))) return empty();
+    if (!(await req.limit("suggest-all", "all", ALL_PER_MINUTE))) return empty();
+  } catch {
+    return empty();
+  }
+  return { status: 200, body: { suggestions: await lookup(deps.typeahead, deps.clock, q) } };
+}
+
+export function registerSuggest(platform) {
+  platform.route("GET", SUGGEST_PATH, suggestRoute, {});
+}

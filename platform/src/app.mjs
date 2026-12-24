@@ -41,6 +41,7 @@ import { log } from "./log.mjs";
 import { registerMedia } from "./media.mjs";
 import { LOGIN_IP_PER_MINUTE, PLAYER_PER_MINUTE, allow, rateKey } from "./ratelimit.mjs";
 import { registerStore } from "./store.mjs";
+import { registerSuggest } from "./suggest.mjs";
 
 export const SESSION_COOKIE = "__Host-akmon_session";
 export const LOGIN_PATH = "/_platform/v1/auth/login";
@@ -207,7 +208,9 @@ export function createPlatform(deps) {
     entry.call = `${route.method} ${route.pattern}`;
     let out;
     try {
-      out = await route.fn({ ...req, app, manifest, settings, config, player, params: found.params }, deps);
+      // `limit` counts one request against a named per-minute counter (the secret stays here).
+      const limit = (kind, value, max) => allow(db, clock, rateKey(kind, value, secret), max);
+      out = await route.fn({ ...req, app, manifest, settings, config, player, params: found.params, limit }, deps);
     } catch {
       entry.outcome = "error";
       return failure(500, "internal error");
@@ -278,6 +281,7 @@ export function createPlatform(deps) {
 
   // The platform's own calls.
   registerAuth(platform);
+  registerSuggest(platform);
   registerBsky(platform);
   registerAi(platform);
   registerMedia(platform);
