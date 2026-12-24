@@ -43,11 +43,11 @@ Use any app that exists, here `aurora-desk`. Every answer is plain JSON.
 base=https://aurora-desk.build.bitterbridge.net/_platform/v1/data
 curl -s -w '\n%{http_code}\n' "$base/quakes"                  # not listed: 403 {"error":"data not enabled"}
 curl -s -w '\n%{http_code}\n' -X POST "$base/quakes"          # 403 from CloudFront (not an allowed method), no body from us
-curl -s -w '\n%{http_code}\n' "$base/no-such-source"               # 403 until the app is listed (the app check comes before the source check)
+curl -s -w '\n%{http_code}\n' "$base/no-such-source"               # 403 until the app is on (the app check comes before the source check); 404 for a host that is on
 curl -s -w '\n%{http_code}\n' https://aurora-desk.build.bitterbridge.net/_platform/v1/me   # 401, unchanged
 ```
 
-Expected: `403 {"error":"data not enabled"}` for the first and third, `403` (CloudFront's own page) for the POST, `401` for `/me`. A `5xx` or `{"error":"platform unavailable"}` means the gate cannot read `/apps/config` or `/apps/origin-secret`: read the gate's log (`/aws/lambda/apps-data-gate`) before going on. Also look at the alarms (section 8; they tell no one, see there): none should be in alarm; `apps-data-fetch-throttles` and the others sit at "OK" or "Insufficient data".
+Expected: `403 {"error":"data not enabled"}` for the first and third, `403` (CloudFront's own page) for the POST, `401` for `/me`. A `5xx` or `{"error":"platform unavailable"}` means the gate cannot read `/apps/config` or `/apps/origin-secret`: read the gate's log (`/aws/lambda/apps-data-gate`) before going on. Also look at the alarms (section 8; they tell no one, see there): none of the data alarms should be in alarm; `apps-data-fetch-throttles` and the others sit at "OK" or "Insufficient data". (The audience alarm `apps-audience-stale` treats missing data as breaching, so it stays in ALARM while no app has an audience: expected, and it sends nothing when a topic is added later, because actions fire only on a change of state.)
 
 ## 5. Turn on one app
 
@@ -62,6 +62,7 @@ jq -e '(.data_apps|length) <= 64' "$cfg"                                        
 jq '.apps|has("aurora-desk")' "$cfg"                                              # only for an app that uses auth (see below)
 gh secret set APPS_CONFIG --repo BottomUpAI/terraform < "$cfg"
 gh secret set APPS_CONFIG --repo BottomUpAI/terraform --app dependabot < "$cfg"
+rm -f "$cfg"
 ```
 
 A public data-only app (no `auth`, no other platform feature) need not appear in `apps`: the second `jq` may print `false` for it and that is fine. An app that uses `auth` (or any other platform call) does need its `apps.<app>` entry. Then plan and apply as in `platform/ATTENDED.md`, section 1, steps 4 and 5: the plan must show exactly one change, `aws_ssm_parameter.apps_config` in place. The plan refuses a bad `data_apps` (not a list, a repeat, a bad name, more than 64). The config reaches the gate within 60 s of the apply (its cache) and the edge within 5 more minutes.
@@ -80,19 +81,33 @@ jq '.data_registry = true' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
 jq -e '.data_registry == true' "$cfg"                                          # must print true
 gh secret set APPS_CONFIG --repo BottomUpAI/terraform < "$cfg"
 gh secret set APPS_CONFIG --repo BottomUpAI/terraform --app dependabot < "$cfg"
+rm -f "$cfg"
 ```
 
 Plan and apply as in section 5: exactly one change, `aws_ssm_parameter.apps_config` in place; the plan refuses a `data_registry` that is not `true` or `false` and a bad `data_deny`. From then on, every page whose registry manifest names a source works at once, with no edit per page (the builder's own message says so: "Live data checked just after it went live: ... works"). `data_apps` still works beside it.
 
-Checks (any app with a manifest that names `data.quakes`, here `aurora-desk`; and a made-up name):
+First, that the switch reached the gate's config (it is read within 60 s of the apply): `aws ssm get-parameter --region us-east-1 --name /apps/config --with-decryption --query Parameter.Value --output text | jq -e '.data_registry == true'` prints `true`. Then, with any app whose manifest names `data.quakes` (here `aurora-desk`; none exists before the first data page, so the first line has to wait for it) and a made-up name:
 
 ```sh
-curl -s -w '\n%{http_code}\n' https://aurora-desk.build.bitterbridge.net/_platform/v1/data/quakes        # 200 (after the config and edge caches: up to ~6 min)
+curl -s -w '\n%{http_code}\n' https://aurora-desk.build.bitterbridge.net/_platform/v1/data/quakes        # 200, once a page that names quakes exists (the first one: infra/builder/RUNBOOK-first-data-page.md) and the caches have lapsed (up to ~6 min)
 curl -s -w '\n%{http_code}\n' https://no-such-page-x1.build.bitterbridge.net/_platform/v1/data/quakes     # 403 {"error":"data not enabled"}
 curl -s -w '\n%{http_code}\n' https://aurora-desk.build.bitterbridge.net/_platform/v1/data/space-kp      # 403 unless its manifest names space-kp
 ```
 
-Turn **one page off**: put its name in `data_deny` (beats `data_apps` and the registry): `jq --arg a aurora-desk '.data_deny = ((.data_deny // []) + [$a] | unique)'`, then the same two `gh secret set` lines, plan (one in-place change), apply. A page back on: take the name out. **Everything off, pages named in `data_apps` stay:** `jq '.data_registry = false'` (or `del(.data_registry)`). Both reach the gate within 60 s of the apply and the edge within 5 more minutes. A `data_registry` that is not a boolean, or a `data_deny`/`data_apps` that is not a list of at most 64 distinct valid names, turns data **off for every app** (`503 platform unavailable`) and leaves login, the store and AI alone; the plan refuses it first.
+Turn **one page off** (`data_deny` beats `data_apps` and the registry), the whole recipe, each time (a fragment printed to the terminal changes nothing):
+
+```sh
+umask 077; cfg="$(mktemp)"
+aws ssm get-parameter --region us-east-1 --name /apps/config --with-decryption \
+  --query Parameter.Value --output text | jq 'del(.ceilings)' > "$cfg"        # or start from the copy you keep
+jq --arg a aurora-desk '.data_deny = ((.data_deny // []) + [$a] | unique)' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+jq -e --arg a aurora-desk '.data_deny | index($a) != null' "$cfg"             # must print true
+gh secret set APPS_CONFIG --repo BottomUpAI/terraform < "$cfg"
+gh secret set APPS_CONFIG --repo BottomUpAI/terraform --app dependabot < "$cfg"
+rm -f "$cfg"
+```
+
+Then plan (one in-place change, `aws_ssm_parameter.apps_config`) and apply. A page back on: take the name out of `.data_deny` (`jq --arg a aurora-desk '.data_deny -= [$a]'`) and set the secrets again. **Everything off, pages named in `data_apps` stay:** the same recipe with `jq '.data_registry = false'` (check: `jq -e '.data_registry == false'`; or `del(.data_registry)`). Both reach the gate within 60 s of the apply and the edge within 5 more minutes. A `data_registry` that is not a boolean, a `data_deny`/`data_apps` that is not a list of at most 64 distinct valid names, or a mistyped data key turns data **off for every app** (`503 platform unavailable`) when it reaches the Lambda, and leaves login, the store and AI alone. The secret has no pull request, so the guard is the apply's own plan: it **refuses** such a config, the apply fails, SSM keeps the last good value and **the page stays exactly as it was** (and every hourly apply fails until the secret is fixed): after setting a secret, read the apply.
 
 Cost of the switch beyond section 8's: a stranger's made-up host name now makes the gate look the name up in the registry (before, it was refused before any S3 read). Those reads have their own budget (5 a second per container, burst 20, so at most about 50 a second in all, about $0.07 an hour at $0.0004 per 1,000 GETs); the rest of those requests get `429 busy`. A flood of made-up names can therefore make a cold real page answer `429` once; the builder's kit keeps the last good value.
 
@@ -145,15 +160,21 @@ Nothing is cached longer than 300 s at the edge (every `200` carries `stale-if-e
 | Emergency: stop all upstream fetching now | fetcher reserved concurrency to 0 (below) | no fetch is made; cached answers keep being served until they are stale, then `ok:false`; the throttle alarm rises (on purpose). The fetcher's async invoke config keeps no queue: an invoke the gate sent while it was stopped is dropped after 60 s and never retried, so lifting the stop does not replay old refreshes (requests ask again). |
 | Emergency: stop the gate | gate reserved concurrency to 0 (below) | every data call is `5xx`/`429` at once; the platform's other paths are untouched |
 
-**Fastest, with no pipeline (stop-gap, untested):** write the config straight to SSM and, **in the same sitting**, put the same change in both secrets: Terraform applies every hour (`scheduled-terraform-apply.yaml`) and writes the secret's value over the parameter at the next one:
+**Fastest, with no pipeline (stop-gap, untested):** write the config straight to SSM and, **in the same sitting**, put the same change in both secrets: Terraform applies every hour (`scheduled-terraform-apply.yaml`) and writes the secret's value over the parameter at the next one. Use the compact form (`jq -c`): SSM's 4,096-byte limit is counted on the stored text.
 
 ```sh
-aws ssm get-parameter --region us-east-1 --name /apps/config --with-decryption --query Parameter.Value --output text \
-  | jq '.data_registry = false' > "$cfg"        # keep "ceilings": it is part of the stored value
+umask 077; cfg="$(mktemp)"
+aws ssm get-parameter --region us-east-1 --name /apps/config --with-decryption \
+  --query Parameter.Value --output text | jq -c '.data_registry = false' > "$cfg"     # keeps "ceilings", which is part of the stored value
+jq -e '.data_registry == false' "$cfg"                                                # must print true
 aws ssm put-parameter --region us-east-1 --name /apps/config --type SecureString --overwrite --value "file://$cfg"
+jq 'del(.ceilings)' "$cfg" > "$cfg.s"                                                 # the secret never holds "ceilings"
+gh secret set APPS_CONFIG --repo BottomUpAI/terraform < "$cfg.s"
+gh secret set APPS_CONFIG --repo BottomUpAI/terraform --app dependabot < "$cfg.s"
+rm -f "$cfg" "$cfg.s"
 ```
 
-Then `gh secret set APPS_CONFIG` (both copies, section 5b) with the same change. The gate has it within 60 s and the edge within 5 more minutes. The concurrency command below is faster still for the gate (it answers at once) and needs no config at all.
+(To put one page off instead, use `jq -c --arg a aurora-desk '.data_deny = ((.data_deny // []) + [$a] | unique)'` in the first command and check with `jq -e --arg a aurora-desk '.data_deny | index($a) != null'`.) The gate has it within 60 s and the edge within 5 more minutes. The concurrency command below is faster still for the gate (it answers at once) and needs no config at all.
 
 Emergency stop and restore, console or CLI (no Terraform, no apply):
 
@@ -172,7 +193,7 @@ For the gate the function name is `apps-data-gate` and the restored value is `10
 
 | Alarm | Means | What to do |
 |---|---|---|
-| `apps-data-gate-invocations` | 50,000 or more gate calls in an hour (about 8x a generous peak; roughly $0.07 an hour of Lambda at that rate, more with DynamoDB and CloudFront) | read the gate log for the app name (the `app` field; `via` says whether it is on by name or by the registry), put the app in `data_deny` (and remove it from `data_apps`), or set `data_registry` to false, or set the gate's concurrency to 0 |
+| `apps-data-gate-invocations` | 50,000 or more gate calls in an hour (about 8x a generous peak; at that rate, about 14 calls a second, Lambda requests cost about $0.01 an hour and the whole gate a few cents an hour; the alarm is early on purpose) | read the gate log for the app name (the `app` field; `via` says whether it is on by name or by the registry), put the app in `data_deny` (and remove it from `data_apps`), or set `data_registry` to false, or set the gate's concurrency to 0 |
 | `apps-data-fetch-invocations` (custom metric `AppsData/DataFetchAttempts`) | more than 360 lines in an hour in the fetcher's log with outcome `fetched` or `failed` (filter `?"fetched" ?"failed"`): both spent a token, so this counts upstream attempts; the budget (6 a minute) is not holding. A `refused` outcome (before any token) does not count. | set the fetcher's concurrency to 0, read its log (`source`, `reason`), find which source |
 | `apps-data-fetch-calls` (`AWS/Lambda` `Invocations`) | more than 2,400 fetcher invocations in an hour (40 a minute), whatever their outcome: refusals in a loop, a gate asking too often | read both logs; the fetch alarm above can stay quiet while this fires |
 | `apps-data-fetch-throttles` | the fetcher's 3 slots were full, or you set it to 0 | normally a burst: look if it repeats; expected after an emergency stop |
@@ -195,7 +216,7 @@ gh variable set APPS_ALARM_TOPIC_ARN --repo BottomUpAI/terraform --body "$arn"
 
 `<ADDRESS>` is for Nathan to choose (it is not in this repo). Run an apply (the plan: ten `aws_cloudwatch_metric_alarm` resources with `alarm_actions` changed in place, three audience and seven data, and nothing else). Then test the whole path once: `aws cloudwatch set-alarm-state --region us-east-1 --alarm-name apps-data-gate-errors --state-value ALARM --state-reason "test"`: the mail must arrive (the alarm goes back to `OK` by itself at its next evaluation). Under the topic's default policy, alarms in this account may publish to it; if no mail arrives, read the topic's access policy and the alarm's history ("Failed to execute action"). Email costs nothing at this volume (the first 1,000 a month are free). A Dependabot-run plan has no Actions variables and shows the actions as removed; it is not applied.
 
-Cost: the whole service is Lambda requests, a few DynamoDB reads and CloudFront requests; the request count is the cost. Look once a day in the first week at: gate `Invocations` (hour), fetcher `Invocations`, the table's read and write units, and Cost Explorer filtered to Lambda, DynamoDB and CloudFront. There is no AWS Budget and no WAF here by design. Worst case at the limiter's ceiling (40 requests a second reaching the gate for hours, all cache misses): Lambda about $0.06 an hour of duration plus about $0.25 an hour of requests, DynamoDB reads $0.15 to $0.70 an hour (a real row is up to about 15 KB, so a read can cost 4 units), CloudFront extra; this is an estimate from list prices, not a measurement.
+Cost: the whole service is Lambda requests, a few DynamoDB reads and CloudFront requests; the request count is the cost. Look once a day in the first week at: gate `Invocations` (hour), fetcher `Invocations`, the table's read and write units, and Cost Explorer filtered to Lambda, DynamoDB and CloudFront. There is no AWS Budget and no WAF here by design. Worst case, honestly: **the gate's limiter does not cap what we pay.** It runs inside the gate, so a call it refuses is still a billed, logged Lambda call, and CloudFront in front has no cap (a request for **any** host name under the build domain reaches the gate: that was so before the registry switch too). What caps the gate is its concurrency, 10, over the time a call takes: a refusal takes about 1 to 3 ms, so up to a few thousand calls a second. Estimate from list prices (Lambda $0.20 per million requests, $0.0000166667 per GB-second; Logs ingestion $0.50 per GB, about 0.5 KB a call with Lambda's own lines; DynamoDB $0.125 per million read units; CloudFront $0.01 per 10,000 requests and $0.085 per GB): requests $2 to $7 an hour, duration about $0.08 an hour (10 × 0.125 GB × 3,600 s), logs $3 to $9 an hour, so **about $5 to $16 an hour in the gate sustained ($120 to $390 a day)**, plus CloudFront (about $3.3 an hour at 400 calls a second: $1.44 requests, $1.84 transfer for 15 KB answers). At the limiter's own 400 calls a second the gate costs about $0.5 to $1.1 an hour plus logs $0.4 an hour. **The brake is the alarm, not a limit:** `apps-data-gate-invocations` fires within the hour at 14 calls a second sustained, and the stop is one command (section 7). Set a topic first. Possible cheaper logging (a proposal, not done: it would change the gate's function): `logging_config { log_format = "JSON", system_log_level = "WARN" }` drops Lambda's START/END/REPORT lines. This is an estimate from list prices, not a measurement.
 
 **If `apps-data-lock-stuck` fires after the first deploy:** the fetcher's `DeleteItem` on its lock row was refused or failed. Look at `/aws/lambda/apps-data-fetcher` for the `lock_not_freed` line (`source`), and at the same invocation's other lines; the error text itself is never logged, so find it with the Lambda role's CloudTrail event (`DeleteItem` on `apps-data-cache`, `errorCode` `AccessDenied`, the IAM message names the failing condition key) or by running a fetch and reading `aws dynamodb get-item` on `pk=data#lock`. If it is `AccessDenied`, the `dynamodb:LeadingKeys` condition on the fetcher's `FreeLock` statement does not match the lock partition key (check the exact `pk` value the code writes, `lockPk` in `platform/data/src/cachedb.mjs`, against the statement in `apps_data.tf`). Until it is fixed the cost is that a fetch's lock holds for 10 s: the gate ignores a fetcher lock older than 4 s when deciding whether a fetch is in flight, so losers do not wait on it.
 
@@ -259,7 +280,7 @@ Also accepted:
 - The account's real concurrency limit and what happens in the middle of an apply if it is too low (hence section 1).
 - Each source's real upstream at deploy time, including a changed format or a block of the Lambda's address range.
 - That `Url5xxCount` is published for this function URL with the `FunctionName` dimension as the AWS docs say, and that CloudFront's own 5xx are not confused with it.
-- The registry switch on real AWS: that `data_registry` reaches the gate through SSM unchanged, that CloudFront does not cache the gate's `403`/`429` beyond its error-caching minimum (10 s by default, despite `no-store`: unproven), and that the lookup budget (5 a second per container) is enough for the first minutes of a new page on a cold container.
+- The registry switch on real AWS: that `data_registry` reaches the gate through SSM unchanged, how CloudFront treats the gate's refusals: per its documentation ("HTTP status codes that CloudFront caches") a `403` is cached only when the origin sends `max-age` or `s-maxage` (the gate sends `no-store`) and a `429` is not cached; a `404` or `503` is cached for the error-caching minimum (10 s by default) unless `no-store` stops it, which is unproven, and that the lookup budget (5 a second per container) is enough for the first minutes of a new page on a cold container.
 - The builder's check after a page is live (small-council `infra/builder`, `data_probe`): never run against the real host; its ten-second wait and retries are a guess at how soon the registry copy lands.
 - `apps_alarm_topic_arn`: that a CloudWatch alarm publishes to a topic made by `aws sns create-topic` under its default policy, and that Dependabot runs see no Actions variables.
 - That the alarm thresholds are right for real use (50,000 an hour is a guess at 8x a plausible peak; 2,400 an hour is a guess at ten times the fetch ceiling).

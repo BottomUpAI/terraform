@@ -1376,7 +1376,7 @@ function checkConfig(c) {
   if (c.data_apps !== void 0) nameList(c.data_apps) ? dataApps = c.data_apps : dataAppsOk = false;
   if (c.data_deny !== void 0) nameList(c.data_deny) ? dataDeny = c.data_deny : dataAppsOk = false;
   if (c.data_registry !== void 0) typeof c.data_registry === "boolean" ? dataRegistry = c.data_registry : dataAppsOk = false;
-  for (const k of Object.keys(c)) if (/^data([_-]|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
+  for (const k of Object.keys(c)) if (TYPO_KEY.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
   return {
     platform_enabled: c.platform_enabled,
     apps,
@@ -1388,6 +1388,7 @@ function checkConfig(c) {
 }
 var MAX_DATA_APPS = 64;
 var DATA_KEYS = /* @__PURE__ */ new Set(["data_apps", "data_registry", "data_deny"]);
+var TYPO_KEY = /^\s*data|deny|registry/i;
 function dataStatus(config, name) {
   if (config?.platform_enabled !== true) return "platform_disabled";
   if (Object.hasOwn(config.apps ?? {}, name) && config.apps[name].enabled === false) return "app_disabled";

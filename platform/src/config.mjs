@@ -94,9 +94,9 @@ function checkConfig(c) {
   if (c.data_apps !== undefined) (nameList(c.data_apps) ? (dataApps = c.data_apps) : (dataAppsOk = false));
   if (c.data_deny !== undefined) (nameList(c.data_deny) ? (dataDeny = c.data_deny) : (dataAppsOk = false));
   if (c.data_registry !== undefined) (typeof c.data_registry === "boolean" ? (dataRegistry = c.data_registry) : (dataAppsOk = false));
-  // A top-level key that looks like a data switch but is not one (data_denny, Data_registry, data_app) is a typo in an off
+  // A top-level key that looks like a data switch but is not one (data_denny, Data_registry, dataDeny, data.deny, " data_deny") is a typo in an off
   // switch or an on switch: read as neither, data is off for everyone until it is fixed.
-  for (const k of Object.keys(c)) if (/^data([_-]|$)/i.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
+  for (const k of Object.keys(c)) if (TYPO_KEY.test(k) && !DATA_KEYS.has(k)) dataAppsOk = false;
   return {
     platform_enabled: c.platform_enabled,
     apps,
@@ -109,6 +109,8 @@ function checkConfig(c) {
 
 const MAX_DATA_APPS = 64;
 const DATA_KEYS = new Set(["data_apps", "data_registry", "data_deny"]);
+// Anything that looks like a try at a data switch: starts with "data" (after blanks), or has "deny" or "registry" in it.
+const TYPO_KEY = /^\s*data|deny|registry/i;
 
 /**
  * Why live data is or is not on for an app, as one of: "platform_disabled" (platform_enabled false),

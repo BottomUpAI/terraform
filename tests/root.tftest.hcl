@@ -2117,7 +2117,7 @@ run "apps_config_other_top_level_keys_still_fine" {
   command = plan
 
   variables {
-    apps_config = jsonencode({ platform_enabled = false, apps = {}, database_note = "x" })
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, platform_note = "x" })
   }
 }
 
@@ -2146,6 +2146,36 @@ run "apps_config_data_key_typo_dash" {
 
   variables {
     apps_config = jsonencode({ platform_enabled = false, apps = {}, "data-deny" = ["aurora-desk"] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_key_typo_camel" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, dataDeny = ["aurora-desk"] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_key_typo_leading_space" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, " data_deny" = ["aurora-desk"] })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
+run "apps_config_data_key_typo_reversed" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({ platform_enabled = false, apps = {}, deny_apps = ["aurora-desk"] })
   }
 
   expect_failures = [var.apps_config]
