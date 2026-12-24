@@ -4,6 +4,8 @@ Nothing here has been run. Each step is for a person at a terminal with the righ
 
 ## What changed first (the pull request)
 
+**Dec 23, evening: Nathan raised the limits ("$5/player and $100/month"): the ceilings are now $100 a month (one app and all apps together), $5 a player a day, 100 images and 200 texts a player a day. The numbers below are from the earlier raise; the steps are the same with 100 for 45. OpenAI's own project limit ($50) is separate and only he can raise it.**
+
 The ceiling for `caps.ai_usd_per_app_month` is 45 (was 20) in `apps.tf` (the ceilings and the `apps_config` validation), in `src/config.mjs`, `src/manifest.mjs` and the built `dist/handler.mjs`. The platform month ($50, the same figure as OpenAI's own project limit, which Nathan set) and the $5 player day are unchanged. A ceiling is only a ceiling: each app's real limit is the lowest of the ceiling, its `APPS_CONFIG` cap and its manifest (`app.json`) cap, so nothing spends more until the config says so.
 
 **Order, between the two pull requests.** Merge and apply this one (terraform) **first**; merge the small-council one (builder accepts caps up to 45) only after. If a builder-made `app.json` with a month cap between 20 and 45 reached the registry before this apply, the old Lambda would reject the manifest and every call for that app would answer 404. The same holds for a rollback of this change: first make every `app.json` and config cap 20 or less.

@@ -66,7 +66,7 @@ function runMeter(label, makeDb) {
 
   test(name("month cap across apps refuses"), async () => {
     const db = await makeDb();
-    await seed(db, monthAll(), { spent_micro: 49_800_000 }); // other apps spent $49.80 this month
+    await seed(db, monthAll(), { spent_micro: 99_800_000 }); // other apps spent $99.80 this month
     await seed(db, monthApp(OTHER_APP), { spent_micro: 19_800_000 });
     const r = await reserve(db, args({ usd: 0.25, did: DID_B }));
     assert.deepEqual(r, { ok: false, reason: "budget" });
@@ -75,26 +75,26 @@ function runMeter(label, makeDb) {
     assert.equal(await field(db, playerDay(APP, DID_B), "images"), 0);
   });
 
-  test(name("21st image in a day is refused count"), async () => {
+  test(name("101st image in a day is refused count"), async () => {
     const db = await makeDb();
     for (let i = 0; i < CEILINGS.images_per_player_day; i++) {
       assert.equal((await reserve(db, args({ usd: 0.01 }))).ok, true, `image ${i + 1}`);
     }
     assert.deepEqual(await reserve(db, args({ usd: 0.01 })), { ok: false, reason: "count" });
-    assert.equal(await field(db, playerDay(), "images"), 20);
-    assert.equal(await field(db, playerDay(), "spent_micro"), 200_000);
+    assert.equal(await field(db, playerDay(), "images"), 100);
+    assert.equal(await field(db, playerDay(), "spent_micro"), 1_000_000);
     // Texts are counted apart, and so is another player.
     assert.equal((await reserve(db, args({ kind: "text", usd: 0.001 }))).ok, true);
     assert.equal((await reserve(db, args({ did: DID_B, usd: 0.01 }))).ok, true);
   });
 
-  test(name("41st text call is refused count"), async () => {
+  test(name("201st text call is refused count"), async () => {
     const db = await makeDb();
     for (let i = 0; i < CEILINGS.texts_per_player_day; i++) {
       assert.equal((await reserve(db, args({ kind: "text", usd: 0.001 }))).ok, true, `text ${i + 1}`);
     }
     assert.deepEqual(await reserve(db, args({ kind: "text", usd: 0.001 })), { ok: false, reason: "count" });
-    assert.equal(await field(db, playerDay(), "texts"), 40);
+    assert.equal(await field(db, playerDay(), "texts"), 200);
     assert.equal(await field(db, playerDay(), "images"), 0);
     // A new UTC day starts again.
     assert.equal((await reserve(db, args({ kind: "text", usd: 0.001, day: "2026-12-23" }))).ok, true);
@@ -177,14 +177,14 @@ function runMeter(label, makeDb) {
   test(name("remaining is calls left at the lowest level, rounded down"), async () => {
     const db = await makeDb();
     const q = (over = {}) => remaining(db, { app: APP, did: DID_A, caps: FULL, day: DAY, month: MONTH, prices: PRICES, ...over });
-    // $5 a day / $0.245 nominal image = 20.4 -> 20; text $5 / $0.00065 -> far past 40.
-    assert.deepEqual(await q(), { images: 20, texts: 40 });
+    // $5 a day / $0.245 nominal image = 20.4 -> 20; text $5 / $0.00065 -> far past 200.
+    assert.deepEqual(await q(), { images: 20, texts: 200 });
     await reserve(db, args({ usd: 0.245 }));
     await reserve(db, args({ kind: "text", usd: 0.00065 }));
-    assert.deepEqual(await q(), { images: 19, texts: 39 });
+    assert.deepEqual(await q(), { images: 19, texts: 199 });
     // The month across apps is the lowest level now: $0.50 left -> 2 images.
-    await seed(db, monthAll(), { spent_micro: 50_000_000 - 500_000 - 245_000 - 650 });
-    assert.deepEqual(await q(), { images: 2, texts: 39 });
+    await seed(db, monthAll(), { spent_micro: 100_000_000 - 500_000 - 245_000 - 650 });
+    assert.deepEqual(await q(), { images: 2, texts: 199 });
     // The app's cap of 0 (not in config) allows nothing.
     assert.deepEqual(await q({ caps: { ...FULL, app_month_usd: 0 } }), { images: 0, texts: 0 });
     // Prices that can't be read allow nothing.
@@ -267,14 +267,14 @@ test("db error refuses", async () => {
 });
 
 test("manifest cap above ceiling is clamped", () => {
-  const cfg = { caps: { app_month_usd: 45, player_day_usd: 5 } };
-  assert.deepEqual(effectiveCaps(cfg, { ai_usd_per_player_day: 9, ai_usd_per_app_month: 100 }), FULL);
+  const cfg = { caps: { app_month_usd: 100, player_day_usd: 5 } };
+  assert.deepEqual(effectiveCaps(cfg, { ai_usd_per_player_day: 9, ai_usd_per_app_month: 200 }), FULL);
   // Config is clamped as well, even if it skipped appSettings.
-  assert.deepEqual(effectiveCaps({ caps: { month_usd: 80, app_month_usd: 60, player_day_usd: 6 } }, undefined), FULL);
+  assert.deepEqual(effectiveCaps({ caps: { month_usd: 180, app_month_usd: 160, player_day_usd: 6 } }, undefined), FULL);
   // The lowest of the three wins.
   assert.deepEqual(effectiveCaps(cfg, { ai_usd_per_player_day: 0.5 }), { ...FULL, player_day_usd: 0.5 });
   assert.deepEqual(effectiveCaps({ caps: { app_month_usd: 3, player_day_usd: 1 } }, { ai_usd_per_player_day: 2, ai_usd_per_app_month: 4 }), {
-    month_usd: 50, app_month_usd: 3, player_day_usd: 1,
+    month_usd: 100, app_month_usd: 3, player_day_usd: 1,
   });
 });
 
@@ -284,15 +284,15 @@ test("effectiveCaps: null config, missing app, missing caps", () => {
   assert.equal(effectiveCaps(undefined, {}), null);
   assert.equal(capsFor(null, APP, undefined), null);
   // App config without caps: the month across apps is the ceiling, the app and its players get 0.
-  assert.deepEqual(effectiveCaps({}, undefined), { month_usd: 50, app_month_usd: 0, player_day_usd: 0 });
-  assert.deepEqual(effectiveCaps({ caps: {} }, { ai_usd_per_player_day: 1 }), { month_usd: 50, app_month_usd: 0, player_day_usd: 0 });
+  assert.deepEqual(effectiveCaps({}, undefined), { month_usd: 100, app_month_usd: 0, player_day_usd: 0 });
+  assert.deepEqual(effectiveCaps({ caps: {} }, { ai_usd_per_player_day: 1 }), { month_usd: 100, app_month_usd: 0, player_day_usd: 0 });
   // An app the config doesn't name (appSettings: caps 0).
   const config = { platform_enabled: true, apps: { "other-app": { enabled: true, allowlist_dids: [], caps: { ai_usd_per_app_month: 5, ai_usd_per_player_day: 1 } } } };
-  assert.deepEqual(capsFor(config, APP, undefined), { month_usd: 50, app_month_usd: 0, player_day_usd: 0 });
-  assert.deepEqual(capsFor(config, "other-app", { ai_usd_per_player_day: 0.25 }), { month_usd: 50, app_month_usd: 5, player_day_usd: 0.25 });
-  assert.deepEqual(effectiveCaps(appSettings(config, "other-app"), {}), { month_usd: 50, app_month_usd: 5, player_day_usd: 1 });
+  assert.deepEqual(capsFor(config, APP, undefined), { month_usd: 100, app_month_usd: 0, player_day_usd: 0 });
+  assert.deepEqual(capsFor(config, "other-app", { ai_usd_per_player_day: 0.25 }), { month_usd: 100, app_month_usd: 5, player_day_usd: 0.25 });
+  assert.deepEqual(effectiveCaps(appSettings(config, "other-app"), {}), { month_usd: 100, app_month_usd: 5, player_day_usd: 1 });
   // A bad value anywhere counts as 0, not as no cap.
-  assert.deepEqual(effectiveCaps({ caps: { app_month_usd: -1, player_day_usd: "5" } }, { ai_usd_per_app_month: NaN }), { month_usd: 50, app_month_usd: 0, player_day_usd: 0 });
+  assert.deepEqual(effectiveCaps({ caps: { app_month_usd: -1, player_day_usd: "5" } }, { ai_usd_per_app_month: NaN }), { month_usd: 100, app_month_usd: 0, player_day_usd: 0 });
 });
 
 test("reserveUsd: image and text reserves", () => {

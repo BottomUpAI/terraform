@@ -39,11 +39,11 @@ locals {
   apps_openai_key_param = "/apps/openai-api-key"
 
   apps_ceilings = {
-    month_usd             = 50
-    app_month_usd         = 45
+    month_usd             = 100
+    app_month_usd         = 100
     player_day_usd        = 5
-    images_per_player_day = 20
-    texts_per_player_day  = 40
+    images_per_player_day = 100
+    texts_per_player_day  = 200
   }
 
   # Same image model and quality as the builder. The image model gets text
@@ -103,12 +103,12 @@ variable "apps_config" {
     condition = try(alltrue([
       for app in values(jsondecode(var.apps_config).apps) : alltrue([
         for cap in [
-          { value = try(app.caps.ai_usd_per_app_month, 0), max = 45 },
+          { value = try(app.caps.ai_usd_per_app_month, 0), max = 100 },
           { value = try(app.caps.ai_usd_per_player_day, 0), max = 5 },
         ] : cap.value == tonumber(cap.value) && cap.value >= 0 && cap.value <= cap.max
       ])
     ]), false)
-    error_message = "caps.ai_usd_per_app_month must be a number from 0 to 45 and caps.ai_usd_per_player_day from 0 to 5."
+    error_message = "caps.ai_usd_per_app_month must be a number from 0 to 100 and caps.ai_usd_per_player_day from 0 to 5."
   }
 
   # An app's audience (platform/src/audience.mjs, parseAudience): the same rules, so a

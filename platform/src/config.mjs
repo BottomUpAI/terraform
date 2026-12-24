@@ -12,7 +12,7 @@ import { MAX_MANIFEST_BYTES, validateManifest } from "./manifest.mjs";
 
 // The public, fixed ceilings (the same as apps_ceilings in apps.tf). Config can
 // lower a cap, never raise it past these.
-export const CEILINGS = Object.freeze({ month_usd: 50, app_month_usd: 45, player_day_usd: 5, images_per_player_day: 20, texts_per_player_day: 40 });
+export const CEILINGS = Object.freeze({ month_usd: 100, app_month_usd: 100, player_day_usd: 5, images_per_player_day: 100, texts_per_player_day: 200 });
 
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
 const CACHE_SECONDS = 60;

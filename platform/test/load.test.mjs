@@ -35,7 +35,7 @@ const CREATURES_EACH = 8;
 const LOGIN_PATIENCE_S = 600;
 const JOB_ATTEMPTS = 4;
 const POLL_S = [2.5, 3.5];
-const APP_MONTH_CAP_USD = 45; // apps.tf: the most the config may set
+const APP_MONTH_CAP_USD = 100; // apps.tf: the most the config may set
 const PLAYER_DAY_CAP_USD = 5;
 const NAIVE_IMAGES = PLAYERS * (CREATURES_EACH + 1);
 
