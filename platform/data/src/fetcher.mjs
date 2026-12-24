@@ -67,18 +67,38 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
     if (!Array.isArray(parts) || parts.length < 1 || parts.length > MAX_PARTS) return { ok: false, reason: "internal" };
     const ac = new AbortController();
     const limitMs = Math.min(HARD_TIMEOUT_MS, src.limits.timeout_s * 1000);
+    // An optional part (only ever after the first) that fails, or is still running at the deadline, gives nulls for
+    // the keys it declares; a required part's failure ends the whole fetch at once (no half rows).
+    const nulls = (part) => {
+      const o = Object.create(null);
+      for (const k of Object.keys(part.pick)) o[k] = null;
+      return o;
+    };
+    const results = new Array(parts.length);
+    const done = new Array(parts.length).fill(false);
     const overall = new Promise((resolve) => {
-      const results = new Array(parts.length);
-      let left = parts.length;
+      const check = () => {
+        if (done.every(Boolean)) resolve({ ok: true, values: results });
+      };
       parts.forEach((part, i) => {
         fetchPart(src, part, values, macros, ac.signal, p).then((r) => {
-          if (!r.ok) return resolve(r);
-          results[i] = r.value;
-          if (--left === 0) resolve({ ok: true, values: results });
+          if (r.ok) results[i] = r.value;
+          else if (part.optional === true) results[i] = nulls(part);
+          else return resolve(r);
+          done[i] = true;
+          check();
         });
       });
     });
-    const deadline = sleep(limitMs).then(() => ({ ok: false, reason: "timeout" }));
+    const deadline = sleep(limitMs).then(() => {
+      // Time is up: fine only when every required part is in and what is missing is optional.
+      for (let i = 0; i < parts.length; i++) {
+        if (done[i]) continue;
+        if (parts[i].optional !== true) return { ok: false, reason: "timeout" };
+        results[i] = nulls(parts[i]);
+      }
+      return { ok: true, values: results };
+    });
     try {
       const r = await Promise.race([overall, deadline]);
       if (!r.ok) return r;
@@ -113,6 +133,7 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
         if (now < since || now < next) return { ok: false, reason: "too_soon" };
       }
       if (!(await takeFetchToken(db, clock, { source: id, member: member === true }))) return { ok: false, reason: "no_budget" };
+      state.tokenTaken = true; // from here on an attempt spent a token: logged as failed, not refused
 
       const startedMs = nowMs();
       state.fetching = true;
@@ -146,7 +167,7 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
         await freeLock(db, id, canonical);
       } catch {
         // The lock expires by itself in 10 s. But say so: a role that cannot free its lock would otherwise be silent.
-        state.lockFreeFailed = true;
+        state.lockNotFreed = true;
       }
     }
   }
@@ -169,14 +190,14 @@ export function createFetcher({ catalog, db, clock, safeFetch, pick, sleep = def
     } catch {
       result = { ok: false, reason: "internal" };
     }
-    const fields = { at: new Date(clock.now() * 1000).toISOString(), call: "data fetch", outcome: result.ok ? "fetched" : "failed" };
+    const fields = { at: new Date(clock.now() * 1000).toISOString(), call: "data fetch", outcome: result.ok ? "fetched" : state.tokenTaken ? "failed" : "refused" };
     if (state.source !== undefined) fields.source = state.source;
     if (!result.ok) fields.reason = result.reason;
     if (state.fetch_ms !== undefined) fields.fetch_ms = state.fetch_ms;
     try {
       log(fields);
       // Once per invocation, a fixed reason (never the error's text).
-      if (state.lockFreeFailed) log({ at: fields.at, call: "data fetch", outcome: "lock_free_failed", reason: "store_failed", ...(state.source !== undefined ? { source: state.source } : {}) });
+      if (state.lockNotFreed) log({ at: fields.at, call: "data fetch", outcome: "lock_not_freed", reason: "store_failed", ...(state.source !== undefined ? { source: state.source } : {}) });
     } catch {
       // logging never changes the answer
     }

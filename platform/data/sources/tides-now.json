@@ -55,7 +55,8 @@
       "type": "number",
       "transforms": [
         "to_number"
-      ]
+      ],
+      "required": true
     }
   },
   "params": {

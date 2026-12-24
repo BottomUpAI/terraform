@@ -32,7 +32,7 @@ test("fresh row: the full answer and cache headers", async () => {
   everyResponseOk(r);
   assert.equal(r.status, 200);
   assert.equal(r.headers["content-type"], "application/json");
-  assert.equal(r.headers["cache-control"], "public, max-age=90");
+  assert.equal(r.headers["cache-control"], "public, max-age=90, stale-if-error=0");
   const b = bodyOf(r);
   assert.equal(b.source, "quakes");
   assert.equal(b.ok, true);
@@ -63,13 +63,13 @@ test("cache-control never exceeds 300 s and next_check_s is at least 1", async (
   const w = world();
   await w.setRow({ source: "space-kp", canonical: "", age: 0 }); // ttl 900
   let r = await w.gate.handle(req({ source: "space-kp" }));
-  assert.equal(r.headers["cache-control"], "public, max-age=300");
+  assert.equal(r.headers["cache-control"], "public, max-age=300, stale-if-error=0");
   assert.equal(bodyOf(r).next_check_s, 300);
   await w.setRow({ source: "space-kp", canonical: "", age: 900 }); // exactly ttl: still fresh, due now
   r = await w.gate.handle(req({ source: "space-kp" }));
   assert.equal(bodyOf(r).stale, false);
   assert.equal(bodyOf(r).next_check_s, 1);
-  assert.equal(r.headers["cache-control"], "public, max-age=1");
+  assert.equal(r.headers["cache-control"], "public, max-age=1, stale-if-error=0");
 });
 
 test("stale row: served at once with stale:true, one background refresh (wait:false) wins the lock", async () => {
@@ -81,7 +81,7 @@ test("stale row: served at once with stale:true, one background refresh (wait:fa
   assert.equal(b.ok, true);
   assert.equal(b.stale, true);
   assert.equal(b.age_s, 500);
-  assert.equal(r.headers["cache-control"], "public, max-age=15");
+  assert.equal(r.headers["cache-control"], "public, max-age=15, stale-if-error=0");
   assert.deepEqual(w.invokes, [{ source: "quakes", params: QUAKES, member: false, wait: false }]);
   await w.gate.handle(req());
   await w.gate.handle(req());
@@ -122,7 +122,7 @@ test("no row and a failing fetcher: ok:false with age_s null, status 200, max-ag
     assert.equal(b.data, null);
     assert.equal(b.age_s, null);
     assert.equal(b.fetched_at, null);
-    assert.equal(r.headers["cache-control"], "public, max-age=15");
+    assert.equal(r.headers["cache-control"], "public, max-age=15, stale-if-error=0");
     assert.equal(b.credit, "Credit for quakes");
   }
 });
@@ -200,7 +200,7 @@ test("single flight: 50 concurrent gate calls with no row cause exactly one invo
   for (const r of rs) assert.equal(r.status, 200);
   const good = rs.filter((r) => bodyOf(r).ok === true);
   assert.ok(good.length >= 1 && good.length <= 2, `${good.length} answered with the row`);
-  for (const r of rs.filter((x) => bodyOf(x).ok === false)) assert.equal(r.headers["cache-control"], "public, max-age=15");
+  for (const r of rs.filter((x) => bodyOf(x).ok === false)) assert.equal(r.headers["cache-control"], "public, max-age=15, stale-if-error=0");
 });
 
 test("single flight on a stale row: 50 concurrent calls, exactly one invoke, all answered stale", async () => {
@@ -273,7 +273,7 @@ test("lists: the items, cacheable 5 minutes; query refused; needs some data.* us
   const w = world();
   const r = await w.gate.handle(req({ source: "stations" }));
   assert.equal(r.status, 200);
-  assert.equal(r.headers["cache-control"], "public, max-age=300");
+  assert.equal(r.headers["cache-control"], "public, max-age=300, stale-if-error=0");
   assert.deepEqual(bodyOf(r), { list: "stations", title: "Harbours", items: [{ id: "9414290", name: "San Francisco", lat: 37.8, lon: -122.4 }, { id: "x1", name: "Nowhere", lat: null, lon: null }] });
   assert.equal((await w.gate.handle(req({ source: "stations", query: "a=1" }))).status, 400);
   const w2 = world({ manifests: { [APP]: ["auth"] } });

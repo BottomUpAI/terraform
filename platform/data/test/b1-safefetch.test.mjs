@@ -12,6 +12,9 @@ import { createSafeFetch } from "../src/safefetch.mjs";
 const HOST = "test.example";
 let cert = null;
 let skipWhy = null;
+// Without openssl these tests cannot run, and a CI box that quietly skips the transport tests is a CI box that does not
+// test the transport. So: FAIL, unless LIVE_DATA_NO_OPENSSL=1 says "I know, skip them".
+const NO_OPENSSL_OK = process.env.LIVE_DATA_NO_OPENSSL === "1";
 
 before(() => {
   try {
@@ -21,12 +24,16 @@ before(() => {
     cert = { key: fs.readFileSync(path.join(dir, "k.pem")), cert: fs.readFileSync(path.join(dir, "c.pem")) };
     fs.rmSync(dir, { recursive: true, force: true });
   } catch (e) {
-    skipWhy = "openssl missing or failed: the safefetch tests that need a local TLS server are SKIPPED";
+    skipWhy = "openssl missing or failed: the safefetch tests that need a local TLS server are SKIPPED (LIVE_DATA_NO_OPENSSL=1)";
+    if (!NO_OPENSSL_OK) throw new Error("openssl is needed to make a test certificate for b1-safefetch (set LIVE_DATA_NO_OPENSSL=1 to skip those tests knowingly)");
     console.error(`\n!!!! ${skipWhy} !!!!\n`);
   }
 });
 const t = (name, fn) => test(name, { skip: undefined }, async (ctx) => {
-  if (!cert) return ctx.skip(skipWhy ?? "no cert");
+  if (!cert) {
+    if (!NO_OPENSSL_OK) assert.fail("no test certificate (openssl missing or failed)");
+    return ctx.skip(skipWhy ?? "no cert");
+  }
   return fn(ctx);
 });
 
@@ -79,7 +86,7 @@ async function expectFail(handler, reason, reqOver = {}, fetchOver = {}) {
   const srv = await serve(handler);
   try {
     const r = await mk(srv, fetchOver)(baseReq(reqOver));
-    assert.deepEqual(r, { ok: false, reason });
+    assert.deepEqual(r.ok ? { ok: true } : r, { ok: false, reason }); // (never diff a huge accepted document)
     assert.equal(await srv.allClosed(), true, "socket left open after failure");
     return srv;
   } finally {
@@ -381,7 +388,8 @@ t("depth and node limits; no stack overflow", async () => {
   await expectFail((q, res) => json(res, "[".repeat(100000)), "bad_json", { maxBytes: 1 << 20 });
   await expectFail((q, res) => json(res, "[".repeat(100000) + "]".repeat(100000)), "bad_json", { maxBytes: 1 << 20 });
   await expectFail((q, res) => json(res, '{"a":'.repeat(40) + "1" + "}".repeat(40)), "bad_json", { maxBytes: 1 << 20 });
-  await expectFail((q, res) => json(res, "[0,".repeat(250000) + "0]"), "bad_json", { maxBytes: 4 << 20 });
+  // flat and shallow (depth 1), only too many nodes: this one must be refused by the node-count guard, not the depth guard
+  await expectFail((q, res) => json(res, "[" + "0,".repeat(250000) + "0]"), "bad_json", { maxBytes: 4 << 20 });
   const ok = (n) => "[".repeat(n) + "]".repeat(n);
   const srv = await serve((q, res) => json(res, ok(32)));
   assert.equal((await mk(srv)(baseReq())).ok, true);
@@ -434,5 +442,22 @@ t("many concurrent fetches finish and leave no sockets", async () => {
   assert.ok(rs.every((r) => r.ok));
   assert.equal(srv.connections, 20);
   assert.equal(await srv.allClosed(), true);
+  srv.close();
+});
+
+t("a connection that fails AFTER the TLS handshake is not retried on the next address (the request may have been sent)", async () => {
+  const srv = await serve((q, res) => res.socket.destroy());
+  const sf = mk(srv, { lookup: async () => [{ address: "127.0.0.1", family: 4 }, { address: "127.0.0.1", family: 4 }] });
+  const r = await sf(baseReq());
+  assert.deepEqual(r, { ok: false, reason: "connect_failed" });
+  assert.equal(srv.connections, 1, "one connection, not two");
+  assert.equal(srv.requests, 1);
+  srv.close();
+});
+
+t("a body that stops short of its content-length is a failure, not a smaller answer", async () => {
+  const srv = await serve((q, res) => { res.writeHead(200, { "content-type": "application/json", "content-length": "100" }); res.write('{"a":1'); setTimeout(() => res.socket.destroy(), 20); });
+  const r = await mk(srv)(baseReq());
+  assert.deepEqual(r, { ok: false, reason: "connect_failed" });
   srv.close();
 });

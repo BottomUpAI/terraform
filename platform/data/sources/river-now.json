@@ -5,9 +5,9 @@
   "upstream": [
     {
       "hosts": [
-        "waterservices.usgs.gov"
+        "api.waterdata.usgs.gov"
       ],
-      "url": "https://waterservices.usgs.gov/nwis/iv/?format=json&sites={site}&parameterCd=00060,00065&siteStatus=all",
+      "url": "https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-{site}&parameter_code=00060,00065&f=json",
       "accept": [
         "application/json"
       ]
@@ -15,33 +15,26 @@
   ],
   "pick": {
     "t": {
-      "from": "value.timeSeries",
+      "from": "features[*].properties.time",
       "type": "time",
+      "required": true,
       "transforms": [
-        {
-          "find": {
-            "path": "variable.variableCode[0].value",
-            "equals": "00060"
-          }
-        },
-        {
-          "get": "values[0].value[-1].dateTime"
-        },
+        "first",
         "to_iso_time"
       ]
     },
     "flow_cfs": {
-      "from": "value.timeSeries",
+      "from": "features",
       "type": "number",
       "transforms": [
         {
           "find": {
-            "path": "variable.variableCode[0].value",
+            "path": "properties.parameter_code",
             "equals": "00060"
           }
         },
         {
-          "get": "values[0].value[-1].value"
+          "get": "properties.value"
         },
         "to_number",
         {
@@ -50,17 +43,17 @@
       ]
     },
     "stage_ft": {
-      "from": "value.timeSeries",
+      "from": "features",
       "type": "number",
       "transforms": [
         {
           "find": {
-            "path": "variable.variableCode[0].value",
+            "path": "properties.parameter_code",
             "equals": "00065"
           }
         },
         {
-          "get": "values[0].value[-1].value"
+          "get": "properties.value"
         },
         "to_number",
         {
@@ -76,7 +69,7 @@
     }
   },
   "limits": {
-    "max_bytes": 65536,
+    "max_bytes": 16384,
     "timeout_s": 3,
     "min_interval_s": 300,
     "max_variants": 64
@@ -96,7 +89,7 @@
   "key": null,
   "client": {
     "user_agent": "akmon-platform/1",
-    "rate_note": "none published; gauges update every 15 minutes to hourly; one fetch per gauge per 15 minutes"
+    "rate_note": "keyless API, rate limited per IP per hour (limit not published; a key only raises it); gauges update every 15 minutes to hourly; one fetch per gauge per 15 minutes"
   },
   "reviewed": {
     "date": "2026-12-23",

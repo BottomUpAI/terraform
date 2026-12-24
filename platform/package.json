@@ -7,7 +7,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/*.test.mjs data/test/*.test.mjs"
+    "test": "node --test --test-timeout=120000 test/*.test.mjs data/test/*.test.mjs"
   },
   "devDependencies": {
     "@aws-sdk/client-dynamodb": "3.1195.0",

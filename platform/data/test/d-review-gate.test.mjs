@@ -68,7 +68,7 @@ test("1: next_try_at in the future answers ok:false at once: no lock, no invoke,
   const t0 = w.vt.ms;
   const r = await w.gate.handle(req());
   assert.equal(bodyOf(r).ok, false);
-  assert.equal(r.headers["cache-control"], "public, max-age=15");
+  assert.equal(r.headers["cache-control"], "public, max-age=15, stale-if-error=0");
   assert.equal(w.vt.ms, t0);
   assert.equal(w.invokes.length, 0);
   assert.deepEqual(w.writes, []);
@@ -167,7 +167,7 @@ test("8: lists refuse a % or + query too", async () => {
   assert.equal(r.status, 400);
 });
 
-test("9: no response carries stale-if-error; lists are cached 300 s", async () => {
+test("9: every 200 and list answer carries stale-if-error=0 (so an origin 5xx is never masked by an expired edge copy); lists are cached 300 s", async () => {
   const w = world();
   await w.setRow({ age: 30 });
   await w.setRow({ source: "space-kp", canonical: "", age: 0 });
@@ -178,8 +178,14 @@ test("9: no response carries stale-if-error; lists are cached 300 s", async () =
   seen.push(await w.gate.handle(req()));
   const list = await w.gate.handle(req({ source: "stations" }));
   seen.push(list);
-  for (const r of seen) assert.ok(!/stale-if-error/.test(r.headers["cache-control"]), r.headers["cache-control"]);
-  assert.equal(list.headers["cache-control"], "public, max-age=300");
+  for (const r of seen) assert.match(r.headers["cache-control"], /^public, max-age=\d+, stale-if-error=0$/);
+  assert.equal(list.headers["cache-control"], "public, max-age=300, stale-if-error=0");
+  // the closed answer is a 503 with no-store: nothing for the edge to keep or to mask it with
+  w.ssmConfig({ platform_enabled: false, apps: {}, data_apps: [APP] });
+  w.vt.ms += 61_000;
+  const closed = await w.gate.handle(req());
+  assert.equal(closed.status, 503);
+  assert.equal(closed.headers["cache-control"], "no-store");
 });
 
 test("11: an S3 403 on the registry read is 'not enabled' (403), cached 60 s, logged at most once a minute", async () => {

@@ -13,7 +13,7 @@
 #
 # Reserved concurrency (gate 10, fetcher 3) caps what a flood can cost, and with apps-platform's
 # 25 it must leave at least 100 of the account's concurrency unreserved (platform/data/ATTENDED.md,
-# step 2: check the account limit before applying).
+# section 1: check the account limit before merging).
 #
 # CloudFront: /_platform/v1/data/* is an ordered behavior placed BEFORE /_platform/* (the first
 # match wins, in config order), so the platform's own behavior is untouched. It is cached
@@ -430,16 +430,18 @@ resource "aws_cloudwatch_metric_alarm" "apps_data_gate_invocations" {
 # The fetch budget is 6 a minute (360 an hour). What the budget limits is fetches that were made, not
 # invocations: a refused refresh (budget spent, row backed off, a lock held) also invokes the fetcher
 # and returns at once. So the alarm that means "the budget is not holding" counts the fetcher's own
-# "fetched" outcome lines (platform/data/src/fetcher.mjs logs one JSON line per attempt, outcome "fetched"
-# or "failed"). Lambda log lines are text with the JSON inside, so as the audience filters in apps.tf do,
-# the pattern is a quoted term and not a JSON pattern.
-resource "aws_cloudwatch_log_metric_filter" "apps_data_fetched" {
-  name           = "apps-data-fetched"
+# attempts: platform/data/src/fetcher.mjs logs one JSON line per refresh with an outcome: "fetched" (a
+# token was spent and the answer was kept), "failed" (a token was spent and the fetch or the pick failed)
+# or "refused" (before any token). A failed attempt spends a token too, so the filter counts both with
+# CloudWatch's OR terms (`?"a" ?"b"`). Lambda log lines are text with the JSON inside, so as the audience
+# filters in apps.tf do, the pattern is quoted terms and not a JSON pattern.
+resource "aws_cloudwatch_log_metric_filter" "apps_data_fetch_attempts" {
+  name           = "apps-data-fetch-attempts"
   log_group_name = aws_cloudwatch_log_group.apps_data_fetcher.name
-  pattern        = "\"fetched\""
+  pattern        = "?\"fetched\" ?\"failed\""
 
   metric_transformation {
-    name      = "DataFetched"
+    name      = "DataFetchAttempts"
     namespace = "AppsData"
     value     = "1"
   }
@@ -447,9 +449,9 @@ resource "aws_cloudwatch_log_metric_filter" "apps_data_fetched" {
 
 resource "aws_cloudwatch_metric_alarm" "apps_data_fetch_invocations" {
   alarm_name          = "apps-data-fetch-invocations"
-  alarm_description   = "The live data fetcher made more than 360 upstream fetches in an hour, the budget's ceiling (6 a minute): the budget is not holding. Set its reserved concurrency to 0 and look (platform/data/ATTENDED.md)."
+  alarm_description   = "The live data fetcher made more than 360 upstream fetch attempts (successful or failed) in an hour, the budget's ceiling (6 a minute): the budget is not holding. Set its reserved concurrency to 0 and look (platform/data/ATTENDED.md)."
   namespace           = "AppsData"
-  metric_name         = "DataFetched"
+  metric_name         = "DataFetchAttempts"
   statistic           = "Sum"
   period              = 3600
   evaluation_periods  = 1
@@ -499,6 +501,24 @@ resource "aws_cloudwatch_metric_alarm" "apps_data_gate_errors" {
   alarm_description   = "The live data gate failed (a crash or a timeout) five or more times in five minutes: apps get 5xx (platform/data/ATTENDED.md)."
   namespace           = "AWS/Lambda"
   metric_name         = "Errors"
+  dimensions          = { FunctionName = aws_lambda_function.apps_data_gate.function_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 5
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = var.apps_alarm_topic_arn == "" ? [] : [var.apps_alarm_topic_arn]
+}
+
+# The gate's own refusals of the platform (503 "platform unavailable" / "closed") are returned, not thrown,
+# so the Errors alarm above never sees them. A function URL publishes Url5xxCount (AWS/Lambda, dimension
+# FunctionName, Sum) for every 5xx it returns, thrown or not.
+resource "aws_cloudwatch_metric_alarm" "apps_data_gate_5xx" {
+  alarm_name          = "apps-data-gate-5xx"
+  alarm_description   = "The live data gate's function URL returned 5xx five or more times in five minutes (a crash, a timeout, or its own 503 when the config or secret is unreadable): apps get errors (platform/data/ATTENDED.md)."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Url5xxCount"
   dimensions          = { FunctionName = aws_lambda_function.apps_data_gate.function_name }
   statistic           = "Sum"
   period              = 300

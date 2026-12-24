@@ -54,24 +54,24 @@ test("6: a lock that cannot be freed is logged once, with a fixed reason, and th
   const f = createFetcher({ catalog: mini(), db, clock: c, pick: fakePick, log: (x) => logs.push(x), safeFetch: async () => okJson({ events: [] }) });
   const r = await f.refresh({ source: "quakes", params: Q, member: false });
   assert.equal(r.ok, true);
-  const freed = logs.filter((l) => l.outcome === "lock_free_failed");
+  const freed = logs.filter((l) => l.outcome === "lock_not_freed");
   assert.equal(freed.length, 1);
   assert.equal(freed[0].reason, "store_failed");
   assert.equal(freed[0].source, "quakes");
   assert.ok(!JSON.stringify(logs).includes("AccessDenied"));
 });
 
-test("6: the log module lets the lock_free_failed line through intact", async () => {
+test("6: the log module lets the lock_not_freed line through intact", async () => {
   const { log } = await import("../../src/log.mjs");
   const out = [];
   const o = console.log;
   console.log = (s) => out.push(JSON.parse(s));
   try {
-    log({ call: "data fetch", outcome: "lock_free_failed", reason: "store_failed", source: "quakes" });
+    log({ call: "data fetch", outcome: "lock_not_freed", reason: "store_failed", source: "quakes" });
   } finally {
     console.log = o;
   }
-  assert.deepEqual(out[0], { call: "data fetch", outcome: "lock_free_failed", reason: "store_failed", source: "quakes" });
+  assert.deepEqual(out[0], { call: "data fetch", outcome: "lock_not_freed", reason: "store_failed", source: "quakes" });
 });
 
 test("12a: a fetch that finishes after a newer row landed does not overwrite it", async () => {

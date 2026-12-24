@@ -26,7 +26,7 @@ export const MAX_VARIANTS_CEILING = 64;
 export const LIST_LIMIT_CEILING = 100;
 
 const SOURCE_KEYS = ["id", "summary", "method", "upstream", "pick", "params", "limits", "cache", "licence", "key", "client", "reviewed", "fixture"];
-const PART_KEYS = ["hosts", "url", "accept", "pick"];
+const PART_KEYS = ["hosts", "url", "accept", "pick", "optional"];
 const LIMIT_KEYS = ["max_bytes", "timeout_s", "min_interval_s", "max_variants"];
 const CACHE_KEYS = ["ttl_s", "max_stale_s", "on_error"];
 const LICENCE_KEYS = ["name", "url", "credit", "notice", "rules", "redistribute"];
@@ -146,12 +146,19 @@ function transformProblems(t, where, field, problems) {
   if (names.includes("round") && !["number", "integer"].includes(field.type)) problems.push(`${where}: round needs type number or integer`);
 }
 
-function fieldProblems(f, where, problems) {
+// A top-level entry may also say "required": true (nothing else, and never inside a group or list).
+function requiredProblem(node, where, problems) {
+  if (has(node, "required") && node.required !== true) problems.push(`${where}: required is only ever true`);
+}
+
+function fieldProblems(f, where, problems, top = false, inList = false) {
   if (!isObject(f)) return problems.push(`${where}: a field is an object`);
-  unknownKeys(f, ["from", "type", "max_len", "transforms"], where, problems);
+  unknownKeys(f, top ? ["from", "type", "max_len", "transforms", "required"] : ["from", "type", "max_len", "transforms"], where, problems);
+  if (top) requiredProblem(f, where, problems);
   const segs = parsePath(f.from);
   if (!segs) problems.push(`${where}: from is not a valid path`);
-  else if (stars(segs)) problems.push(`${where}: a single field can't use [*]`);
+  else if (inList && stars(segs)) problems.push(`${where}: a single field can't use [*] inside a list`);
+  else if (stars(segs) > 1) problems.push(`${where}: a field can use at most one [*]`); // outside a list one [*] gives an array to reduce with first/last
   if (!PICK_TYPES.includes(f.type)) problems.push(`${where}: type must be one of ${PICK_TYPES.join(", ")}`);
   if (f.type === "string") {
     if (!isInt(f.max_len) || f.max_len < 1 || f.max_len > 500) problems.push(`${where}: a string needs max_len 1-500`);
@@ -162,14 +169,14 @@ function fieldProblems(f, where, problems) {
   else if (f.type === "time") problems.push(`${where}: type time needs the to_iso_time transform`);
 }
 
-function fieldsProblems(fields, where, problems) {
+function fieldsProblems(fields, where, problems, inList = false) {
   if (!isObject(fields) || Object.keys(fields).length < 1 || Object.keys(fields).length > 16) {
     return problems.push(`${where}: fields must be an object of 1-16 fields`);
   }
   for (const [name, f] of Object.entries(fields)) {
     if (!OUT_NAME.test(name) || POISON.has(name)) problems.push(`${where}: field name ${shown([name])} is not allowed`);
     else if (isObject(f) && has(f, "fields")) problems.push(`${where}.${name}: fields can't nest`);
-    else fieldProblems(f, `${where}.${name}`, problems);
+    else fieldProblems(f, `${where}.${name}`, problems, false, inList);
   }
 }
 
@@ -190,11 +197,12 @@ function pickProblems(pick, where, problems) {
       continue;
     }
     if (!has(node, "fields")) {
-      fieldProblems(node, w, problems); // a single value
+      fieldProblems(node, w, problems, true); // a single value
       continue;
     }
     // With fields: a list when from ends in [*] (limit required), else a group (an object).
-    unknownKeys(node, ["from", "fields", "limit"], w, problems);
+    unknownKeys(node, ["from", "fields", "limit", "required"], w, problems);
+    requiredProblem(node, w, problems);
     // a group may leave out from (its fields are then relative to the document root)
     const segs = has(node, "from") || has(node, "limit") ? parsePath(node.from) : [];
     if (!segs) problems.push(`${w}: from is not a valid path`);
@@ -207,7 +215,7 @@ function pickProblems(pick, where, problems) {
       if (stars(segs)) problems.push(`${w}: [*] may only be the last piece of a list path`);
       if (has(node, "limit")) problems.push(`${w}: limit is only for [*] lists`);
     }
-    fieldsProblems(node.fields, w, problems);
+    fieldsProblems(node.fields, w, problems, Boolean(segs && segs.length && segs[segs.length - 1].star));
   }
   return Object.keys(pick);
 }
@@ -344,6 +352,11 @@ export function validateSource(json, { lists = new Map() } = {}) {
         problems.push(`${w}: accept must list 1-4 distinct lower-case media types`);
       }
       let pick = part.pick;
+      if (has(part, "optional")) {
+        if (part.optional !== true) problems.push(`${w}: optional is only ever true`);
+        else if (i === 0) problems.push(`${w}: the first part cannot be optional`);
+        else if (pick !== undefined && isObject(pick) && Object.values(pick).some((n) => isObject(n) && has(n, "required"))) problems.push(`${w}: an optional part cannot have a required output`);
+      }
       if (!multi) {
         if (has(part, "pick") === has(json, "pick")) problems.push("give pick exactly once: at the top or in the part");
         else if (has(json, "pick")) pick = json.pick;
@@ -361,7 +374,7 @@ export function validateSource(json, { lists = new Map() } = {}) {
           }
         }
       }
-      parts.push({ hosts: part.hosts, url: part.url, accept: part.accept, pick });
+      parts.push({ hosts: part.hosts, url: part.url, accept: part.accept, pick, ...(part.optional === true ? { optional: true } : {}) });
     });
     if (new Set(outNames).size !== outNames.length) problems.push("output keys collide across upstream parts");
   }

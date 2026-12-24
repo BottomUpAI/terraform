@@ -86,8 +86,8 @@ test("spot values from the recorded samples", { skip }, async () => {
   assert.ok(kp.series.every((r) => /Z$/.test(r.t)));
   assert.equal(kp.series.length, 16);
   const rv = one("river-now");
-  assert.equal(rv.flow_cfs, 15.4);
-  assert.equal(rv.stage_ft, 1.92);
+  assert.equal(rv.flow_cfs, 14.9);
+  assert.equal(rv.stage_ft, 1.91);
   assert.match(rv.t, /Z$/);
   const wx = one("weather-now");
   assert.equal(typeof wx.pressure_hpa, "number");

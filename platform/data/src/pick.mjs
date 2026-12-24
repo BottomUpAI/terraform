@@ -9,6 +9,8 @@
 // 2. LIST   `{ "from": "PATH[*]", "limit": 1..1000, "fields": { key: LEAF, ... } }`   -> output array of objects. The `from` must END in the single `[*]`; the leaves' `from` are relative to each element and may not contain `[*]`. Only the first `limit` elements are looked at. Elements whose leaves are all null are dropped.
 // 3. GROUP  `{ "from": PATH?, "fields": { key: LEAF, ... } }`  (no `limit`) -> output object. `from` (optional, no `[*]`) is the base object (root when absent); the leaves' `from` are relative to it. A base that does not resolve to an object gives `null` for the whole entry.
 //
+// A top-level entry (leaf, group or list; not a field inside one) may carry `"required": true`: when the entry resolves to nothing (a leaf or group with every value null, a list with no elements kept) the whole document is `no_match`, so a 200 in a wrong shape can never replace a good row with nulls. A list counts as resolved when it is empty only because the input array was empty, or when it kept at least one element; a required list must keep at least one.
+//
 // PATH: `$` (the document root, only on its own) or keys joined by dots, with `[n]` (index; negative counts from the end; `[0]`, `[-1]`) and `[*]` after any key or at the start (`[0].x`, `[*].kp_index`). Keys: `[A-Za-z0-9_@-]+`, never `__proto__`, `constructor`, `prototype`. At most 12 segments, 200 chars, at most one `[*]`. A leaf (outside LIST fields) may contain one `[*]`: it then yields an ARRAY of the non-null values found (at most 100000 elements scanned); use `first`/`last` to reduce it. An array that is not reduced fails any type and becomes null.
 // Traversal uses own properties only and only plain objects/arrays.
 //
@@ -25,7 +27,7 @@
 // - `"to_iso_time_utc"`: like `to_iso_time`, and also accepts an ISO 8601 time with NO zone (`2026-12-22T03:00:00`, as SWPC sends), read as UTC. Use only for a source documented to be in UTC.
 // - `"to_iso_time"`: epoch ms integer (2000..2100), `YYYY-MM-DD HH:MM` (GMT), or ISO 8601 `YYYY-MM-DDTHH:MM[:SS[.fff]]` + `Z` or `+HH:MM`/`-HH:MM` (converted to UTC) -> `YYYY-MM-DDTHH:MM:SSZ`.
 //
-// Result of `pickDocument`: `{ok:true, value}` (value: null-prototype object; unresolved entries are `null`; a LIST that resolved to an array, even empty, is an array) or `{ok:false, reason:"no_match"}` when no entry resolved to a non-null value (a GROUP counts if any leaf is non-null) or the document is not an object/array.
+// Result of `pickDocument`: `{ok:true, value}` (value: null-prototype object; unresolved entries are `null`; a LIST that resolved to an array is an array) or `{ok:false, reason:"no_match"}` when no entry resolved to a non-null value (a GROUP counts if any leaf is non-null) or a `required` entry did not resolve, or the document is not an object/array. A LIST counts as matched when the input array was empty or it kept at least one element.
 // `mergeParts([v1, v2, ...])` joins the part objects; throws if two parts share an output key.
 //
 // Examples covering the seven sources:
@@ -360,6 +362,13 @@ function compileFields(fields, opts, counter) {
   return out;
 }
 
+// `required` is only ever `true` (absent otherwise) and only on a top-level entry.
+function reqFlag(e) {
+  if (!Object.hasOwn(e, "required")) return false;
+  if (e.required !== true) throw bad("required");
+  return true;
+}
+
 /** Validate a pick spec strictly and return a frozen compiled form; throws Error("pick spec: ...") otherwise. */
 export function compilePick(spec) {
   if (!isPlain(spec)) throw bad("not an object");
@@ -373,18 +382,19 @@ export function compilePick(spec) {
     if (!isPlain(e)) throw bad("entry");
     if (Object.hasOwn(e, "fields")) {
       if (Object.hasOwn(e, "limit")) {
-        onlyKeys(e, ["from", "limit", "fields"], "list");
+        onlyKeys(e, ["from", "limit", "fields", "required"], "list");
         if (!isInt(e.limit, 1, 1000)) throw bad("limit");
         const segs = parsePath(e.from, { wildcard: true });
         if (segs.length < 1 || segs[segs.length - 1].k !== "all" || segs.filter((s) => s.k === "all").length !== 1) throw bad("list from");
-        entries.push({ key: k, kind: "list", segs: segs.slice(0, -1), limit: e.limit, fields: compileFields(e.fields, { wildcard: false }, counter) });
+        entries.push({ key: k, required: reqFlag(e), kind: "list", segs: segs.slice(0, -1), limit: e.limit, fields: compileFields(e.fields, { wildcard: false }, counter) });
       } else {
-        onlyKeys(e, ["from", "fields"], "group");
+        onlyKeys(e, ["from", "fields", "required"], "group");
         const segs = e.from === undefined ? [] : parsePath(e.from, { wildcard: false });
-        entries.push({ key: k, kind: "group", segs, fields: compileFields(e.fields, { wildcard: true }, counter) });
+        entries.push({ key: k, required: reqFlag(e), kind: "group", segs, fields: compileFields(e.fields, { wildcard: true }, counter) });
       }
     } else {
-      entries.push({ key: k, kind: "leaf", leaf: compileLeaf(e, { wildcard: true }, counter) });
+      const { required, ...rest } = e;
+      entries.push({ key: k, required: reqFlag(e), kind: "leaf", leaf: compileLeaf(rest, { wildcard: true }, counter) });
     }
   }
   return Object.freeze({ entries: Object.freeze(entries) });
@@ -424,19 +434,23 @@ export function pickDocument(compiled, json) {
         const v = evalLeaf(json, e.leaf);
         value[e.key] = v;
         if (v !== null) matched = true;
+        else if (e.required) return { ok: false, reason: "no_match" };
       } else if (e.kind === "group") {
         const base = walk(json, e.segs);
         if (e.segs.length ? !isPlain(base) : !(isPlain(base) || Array.isArray(base))) {
           value[e.key] = null;
+          if (e.required) return { ok: false, reason: "no_match" };
           continue;
         }
         const { o, any } = evalFields(base, e.fields);
         value[e.key] = o;
         if (any) matched = true;
+        else if (e.required) return { ok: false, reason: "no_match" };
       } else {
         const arr = walk(json, e.segs);
         if (!Array.isArray(arr)) {
           value[e.key] = null;
+          if (e.required) return { ok: false, reason: "no_match" };
           continue;
         }
         const out = [];
@@ -446,7 +460,10 @@ export function pickDocument(compiled, json) {
           if (any) out.push(o);
         }
         value[e.key] = out;
-        matched = true;
+        // Resolved only when the input array was empty (a real "none") or something was kept: an array whose every
+        // element was dropped is a document of the wrong shape, not an empty answer.
+        if (e.required && out.length === 0) return { ok: false, reason: "no_match" }; // required means at least one element
+        if (arr.length === 0 || out.length > 0) matched = true;
       }
     }
     return matched ? { ok: true, value } : { ok: false, reason: "no_match" };

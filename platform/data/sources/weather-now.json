@@ -19,7 +19,8 @@
       "type": "time",
       "transforms": [
         "to_iso_time"
-      ]
+      ],
+      "required": true
     },
     "text": {
       "from": "properties.textDescription",

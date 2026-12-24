@@ -246,7 +246,7 @@ test("pick paths: grammar", () => {
 });
 
 test("pick: wildcards, limits, types, max_len", () => {
-  bad((s) => (s.pick.v.from = "data[*].v"), /single field can't use/);
+  bad((s) => (s.pick.v.from = "data[*].v[*].w"), /at most one/);
   bad((s) => delete s.pick.events.limit, /limit/);
   bad((s) => (s.pick.events.limit = 101), /limit/);
   bad((s) => (s.pick.events.limit = 0), /limit/);
@@ -255,6 +255,7 @@ test("pick: wildcards, limits, types, max_len", () => {
   bad((s) => (s.pick.station.limit = 3), /from is not a valid path|limit/);
   bad((s) => (s.pick.station.from = "meta[*]"), /limit/);
   bad((s) => (s.pick.events.fields.kind.from = "a[*]"), /single field/);
+  assert.equal(run((s) => (s.pick.v.from = "data[*].v")).ok, true, "one [*] in a top-level field is an array to reduce");
   bad((s) => (s.pick.v.type = "object"), /type must be/);
   bad((s) => delete s.pick.v.type, /type must be/);
   bad((s) => (s.pick.events.fields.kind.max_len = undefined), /max_len/);

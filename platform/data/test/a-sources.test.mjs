@@ -5,12 +5,12 @@
 //    max_bytes ceiling, so those variants could never succeed. all_day (171 KB) would fit but the
 //    enum cannot exclude single combinations.
 //  - space-wind: the two summary files (59 B and 62 B), never the 2.4 MB series.
-//  - tides-next: begin_date={today_utc} + range=48 (date=today&range=48 returns only 24 h).
-//    {today_utc} must be filled in as YYYYMMDD (UTC) by the fetcher.
-//  - USGS waterservices answers in 1 to 12 s (about 2 s typically), the platform holds a fetch
-//    to 3 s: river-now will often fail on a cold row and serve stale.
-//  - river-now: gauges report -999999 when there is no reading; the pick language has no filter
-//    for that, so licence.rules tells the builder to treat it as missing.
+//  - tides-next: begin_date={today_utc} + range=72 (date=today&range=48 returns only 24 h; begin_date plus
+//    range=48 can reach less than 48 h past now and includes events already past, so range=72 and the prompt
+//    tells builds to skip past events). {today_utc} is filled in as YYYYMMDD (UTC) by the fetcher.
+//  - river-now: the legacy waterservices.usgs.gov is to be switched off in early 2027 (announced Feb 22 2027 in
+//    one post, "first quarter" in others), so it reads the Water Data OGC API `latest-continuous` collection
+//    (keyless, about 2 KB, under 1 s), `USGS-<site>` built in the template from the validated gauge id.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
@@ -76,13 +76,13 @@ test("the exact upstream hosts and URL forms", () => {
   const url = (id, i = 0) => cat.sources.get(id).parts[i].url;
   const coops = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=";
   assert.equal(url("tides-now"), `${coops}water_level&datum=MLLW&units=metric&time_zone=gmt&format=json&application=akmon-platform&station={station}&date=latest`);
-  assert.equal(url("tides-next"), `${coops}predictions&datum=MLLW&units=metric&time_zone=gmt&format=json&application=akmon-platform&interval=hilo&station={station}&begin_date={today_utc}&range=48`);
+  assert.equal(url("tides-next"), `${coops}predictions&datum=MLLW&units=metric&time_zone=gmt&format=json&application=akmon-platform&interval=hilo&station={station}&begin_date={today_utc}&range=72`);
   assert.equal(url("space-kp"), "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json");
   assert.equal(url("space-wind", 0), "https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json");
   assert.equal(url("space-wind", 1), "https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json");
   assert.equal(url("quakes"), "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/{min}_{window}.geojson");
   assert.equal(url("weather-now"), "https://api.weather.gov/stations/{station}/observations/latest");
-  assert.equal(url("river-now"), "https://waterservices.usgs.gov/nwis/iv/?format=json&sites={site}&parameterCd=00060,00065&siteStatus=all");
+  assert.equal(url("river-now"), "https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-{site}&parameter_code=00060,00065&f=json");
   // the CO-OPS application name is a literal in the template, never a parameter
   for (const id of ["tides-now", "tides-next"]) assert.ok(!("application" in cat.sources.get(id).params));
   assert.equal(cat.sources.get("space-wind").parts.length, 2);

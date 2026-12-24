@@ -1631,7 +1631,7 @@ run "apps_data" {
       aws_cloudwatch_metric_alarm.apps_data_gate_invocations.comparison_operator == "GreaterThanOrEqualToThreshold" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.alarm_name == "apps-data-fetch-invocations" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.namespace == "AppsData" &&
-      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.metric_name == "DataFetched" &&
+      aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.metric_name == "DataFetchAttempts" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.statistic == "Sum" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.period == 3600 &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_invocations.threshold == 360 &&
@@ -1643,20 +1643,28 @@ run "apps_data" {
       aws_cloudwatch_metric_alarm.apps_data_fetch_calls.period == 3600 &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_calls.threshold == 2400 &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_calls.comparison_operator == "GreaterThanThreshold" &&
-      aws_cloudwatch_log_metric_filter.apps_data_fetched.log_group_name == "/aws/lambda/apps-data-fetcher" &&
-      aws_cloudwatch_log_metric_filter.apps_data_fetched.pattern == "\"fetched\"" &&
-      aws_cloudwatch_log_metric_filter.apps_data_fetched.metric_transformation[0].name == "DataFetched" &&
-      aws_cloudwatch_log_metric_filter.apps_data_fetched.metric_transformation[0].namespace == "AppsData" &&
-      aws_cloudwatch_log_metric_filter.apps_data_fetched.metric_transformation[0].value == "1" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.log_group_name == "/aws/lambda/apps-data-fetcher" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.pattern == "?\"fetched\" ?\"failed\"" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].name == "DataFetchAttempts" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].namespace == "AppsData" &&
+      aws_cloudwatch_log_metric_filter.apps_data_fetch_attempts.metric_transformation[0].value == "1" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.alarm_name == "apps-data-fetch-throttles" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.metric_name == "Throttles" &&
       aws_cloudwatch_metric_alarm.apps_data_fetch_throttles.threshold == 1 &&
       aws_cloudwatch_metric_alarm.apps_data_gate_errors.alarm_name == "apps-data-gate-errors" &&
       aws_cloudwatch_metric_alarm.apps_data_gate_errors.metric_name == "Errors" &&
       aws_cloudwatch_metric_alarm.apps_data_gate_errors.dimensions == tomap({ FunctionName = "apps-data-gate" }) &&
-      aws_cloudwatch_metric_alarm.apps_data_gate_errors.threshold == 5
+      aws_cloudwatch_metric_alarm.apps_data_gate_errors.threshold == 5 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.alarm_name == "apps-data-gate-5xx" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.namespace == "AWS/Lambda" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.metric_name == "Url5xxCount" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.dimensions == tomap({ FunctionName = "apps-data-gate" }) &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.period == 300 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.threshold == 5 &&
+      aws_cloudwatch_metric_alarm.apps_data_gate_5xx.comparison_operator == "GreaterThanOrEqualToThreshold"
     )
-    error_message = "the five data alarms, the fetched metric filter, and their thresholds"
+    error_message = "the six data alarms, the fetch-attempts metric filter, and their thresholds"
   }
 
   assert {
@@ -1667,6 +1675,7 @@ run "apps_data" {
         aws_cloudwatch_metric_alarm.apps_data_fetch_calls,
         aws_cloudwatch_metric_alarm.apps_data_fetch_throttles,
         aws_cloudwatch_metric_alarm.apps_data_gate_errors,
+        aws_cloudwatch_metric_alarm.apps_data_gate_5xx,
       ] : a.treat_missing_data == "notBreaching" && length(a.alarm_actions) == 0
     ])
     error_message = "the data alarms treat missing data as fine and notify no one without a topic"
@@ -1688,6 +1697,7 @@ run "apps_data_alarm_actions_use_the_topic" {
         aws_cloudwatch_metric_alarm.apps_data_fetch_calls,
         aws_cloudwatch_metric_alarm.apps_data_fetch_throttles,
         aws_cloudwatch_metric_alarm.apps_data_gate_errors,
+        aws_cloudwatch_metric_alarm.apps_data_gate_5xx,
       ] : a.alarm_actions == toset(["arn:aws:sns:us-east-1:123456789012:alarms"])
     ])
     error_message = "the data alarms notify the topic"

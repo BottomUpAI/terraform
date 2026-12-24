@@ -1,13 +1,13 @@
 {
   "id": "tides-next",
-  "summary": "NOAA CO-OPS predicted highs and lows at a harbour, 48 hours",
+  "summary": "NOAA CO-OPS predicted highs and lows at a harbour, the next 48 hours and more (from the start of today, UTC)",
   "method": "GET",
   "upstream": [
     {
       "hosts": [
         "api.tidesandcurrents.noaa.gov"
       ],
-      "url": "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=predictions&datum=MLLW&units=metric&time_zone=gmt&format=json&application=akmon-platform&interval=hilo&station={station}&begin_date={today_utc}&range=48",
+      "url": "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=predictions&datum=MLLW&units=metric&time_zone=gmt&format=json&application=akmon-platform&interval=hilo&station={station}&begin_date={today_utc}&range=72",
       "accept": [
         "application/json"
       ]
@@ -45,7 +45,8 @@
             "to_number"
           ]
         }
-      }
+      },
+      "required": true
     }
   },
   "params": {

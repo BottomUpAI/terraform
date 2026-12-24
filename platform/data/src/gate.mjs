@@ -38,6 +38,7 @@ const MAX_CACHE_S = 300; // an off switch or a cost trip reaches every edge cach
 const STALE_CACHE_S = 15;
 const LIST_CACHE_S = 300; // a list change or an off switch reaches every edge within 5 minutes too
 const SHORT_LOCK_S = 2; // the gate lock after its own fetch returned: no new invoke for the same row for a moment
+const MEMBER_WINDOW_S = 3600; // a row read by a member app this recently still gets the member reserve
 const NEGATIVE_MS = 60_000; // a missing registry entry is remembered this long
 // Nothing from the request is allowed to make more than one edge key per row: no %-escapes, no +, nothing but printable ASCII.
 const RAW_QUERY_REFUSED = /[%+]|[^\x20-\x7e]/;
@@ -179,7 +180,9 @@ export function createGate(deps) {
     return json(200, { ...base, ok: true, stale: true, fetched_at: iso(usable.fetchedAt), age_s: age, next_check_s: STALE_CACHE_S, ...tail, data: usable.data }, `public, max-age=${STALE_CACHE_S}`);
   }
 
-  const json = (status, body, cacheControl) => ({ status, body, headers: { "cache-control": cacheControl, "content-type": "application/json" } });
+  // stale-if-error=0: CloudFront would otherwise serve an expired object when the origin answers 5xx (and the default is
+  // generous), which would mask a closed platform (503) or unreadable config for as long as the edge holds the object.
+  const json = (status, body, cacheControl) => ({ status, body, headers: { "cache-control": `${cacheControl}, stale-if-error=0`, "content-type": "application/json" } });
   const fail = (status, error, entry, reason, headers) => {
     if (reason) entry.reason = reason;
     return { status, body: { error }, headers: { "cache-control": "no-store", "content-type": "application/json", ...headers } };
@@ -264,6 +267,9 @@ export function createGate(deps) {
       const maxStale = source.cache.max_stale_s;
       const fresh = usable !== null && usable.age <= source.cache.ttl_s;
       const servable = usable !== null && usable.age <= maxStale;
+      // The reserve follows the row, not whoever triggers the refresh: a row an app with login read in the last hour keeps
+      // the member reserve even when a public app's request is the one that finds it stale.
+      const fetchMember = member || (Boolean(row) && Number.isFinite(row.member_at) && clock.now() - row.member_at <= MEMBER_WINDOW_S);
       if (member && row && usable) await markMember(db, clock, id, canonical, row).catch(() => {});
 
       if (fresh) return answer(source, usable, entry);
@@ -272,7 +278,7 @@ export function createGate(deps) {
       if (servable) {
         // Stale: answer now; the one caller that wins the lock asks for a refresh (the invoke is sent before the answer
         // returns, but its result is not waited for).
-        if (!backoff && (await takeGateLock(id, canonical))) await invoke(source, canonical, member, false, DEADLINE_MS - (nowMs() - t0), entry);
+        if (!backoff && (await takeGateLock(id, canonical))) await invoke(source, canonical, fetchMember, false, DEADLINE_MS - (nowMs() - t0), entry);
         return answer(source, usable, entry);
       }
       if (backoff) {
@@ -284,7 +290,7 @@ export function createGate(deps) {
       const baseline = row && Number.isFinite(row.fetched_at) ? row.fetched_at : -1;
       let after = null;
       if (await takeGateLock(id, canonical)) {
-        await invoke(source, canonical, member, true, DEADLINE_MS - (nowMs() - t0), entry);
+        await invoke(source, canonical, fetchMember, true, DEADLINE_MS - (nowMs() - t0), entry);
         const again = await readUsable(id, canonical);
         if (again.usable && again.usable.fetchedAt > baseline) after = again.usable;
         // Its own fetch returned: free the lock (landed) or shorten it (refused or failed), so losers stop polling.

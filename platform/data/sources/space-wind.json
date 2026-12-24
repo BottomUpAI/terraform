@@ -21,7 +21,8 @@
         },
         "speed_kms": {
           "from": "[0].proton_speed",
-          "type": "number"
+          "type": "number",
+          "required": true
         }
       }
     },
@@ -42,7 +43,8 @@
           "from": "[0].bz_gsm",
           "type": "number"
         }
-      }
+      },
+      "optional": true
     }
   ],
   "params": {},
