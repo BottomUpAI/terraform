@@ -110,9 +110,9 @@ variable "extra_origins" {
   validation {
     condition = alltrue([
       for b in var.extra_origins.behaviors :
-      can(regex("^/[A-Za-z0-9_.*$/~@:+&-]*$", b.path_pattern)) && !contains(["/*", "*"], b.path_pattern)
+      can(regex("^/[A-Za-z0-9_.*$/~@:+&-]*$", b.path_pattern)) && !can(regex("^/*[*]", b.path_pattern))
     ])
-    error_message = "Each path_pattern must start with \"/\", use only CloudFront's path characters, and not be \"/*\" or \"*\" (the default behavior, which is the site's)."
+    error_message = "Each path_pattern must start with \"/\", use only CloudFront's path characters, and its first path segment must not start with a wildcard: \"/*\", \"/**\", \"/*.json\" and \"/*/x\" would catch the site's own paths (the default behavior is the site's). A leading wildcard is the same pattern with or without the leading slash in CloudFront."
   }
 
   validation {
