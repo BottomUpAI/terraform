@@ -51,9 +51,9 @@ CloudFront has flat-rate pricing plans (Free $0, Pro $15, Business $200, Premium
 Before enabling `extra_origins` on the apex, the attended session should run, with credentials, all read-only:
 
 ```sh
-# 1. Which plan (if any) covers the apex distribution? Plans are managed by the Pricing Plan Manager service;
-#    the CLI name below is from the provider issue hashicorp/terraform-provider-aws#49232, not tested here:
-aws pricing-plan-manager list-subscriptions          # look for the apex distribution's ARN (aws pricing-plan-manager help to confirm the name)
+# 1. Which plan (if any) covers the apex distribution? The command exists (AWS CLI reference, read 2026-12-25); each summary has
+#    resourceArns (the covered distributions), planTier, status. Add --region us-east-1 if it says no endpoint (region not confirmed).
+aws pricing-plan-manager list-subscriptions --query 'subscriptionSummaries[].{arn:arn,tier:planTier,status:status,covers:resourceArns}'
 # 2. What the distribution is today (web ACL, behavior and origin counts, quota headroom):
 aws cloudfront get-distribution --id <APEX_DISTRIBUTION_ID> \
   --query 'Distribution.{Status:Status,WebACL:DistributionConfig.WebACLId,Origins:DistributionConfig.Origins.Quantity,Behaviors:DistributionConfig.CacheBehaviors.Quantity,Aliases:DistributionConfig.Aliases.Items}'
