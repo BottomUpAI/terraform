@@ -79,8 +79,21 @@ override_module {
   }
 }
 
+run "apex_pds_routing_default_is_off" {
+  command = plan
+
+  assert {
+    condition     = length(output.apex_pds_routing.origins) == 0 && length(output.apex_pds_routing.paths) == 0
+    error_message = "Merging applies, so the default routes nothing."
+  }
+}
+
 run "apex_pds_routing_on" {
   command = plan
+
+  variables {
+    enable_pds = true
+  }
 
   assert {
     condition     = output.apex_pds_routing.origins == ["pds-origin"]
@@ -90,6 +103,21 @@ run "apex_pds_routing_on" {
   assert {
     condition     = output.apex_pds_routing.paths == ["/xrpc/*", "/.well-known/oauth-*", "/oauth/*", "/@atproto/*"]
     error_message = "Exactly the four PDS paths, in this order (the order is CloudFront's evaluation order)."
+  }
+}
+
+# The output above is built from the local; this proves the local is what module.site receives, and only module.site.
+run "apex_pds_routing_is_wired_to_module_site_only" {
+  command = plan
+
+  assert {
+    condition     = length(regexall("(?m)^\\s*extra_origins\\s*=", file("${path.module}/site.tf"))) == 1
+    error_message = "extra_origins is set exactly once in site.tf."
+  }
+
+  assert {
+    condition     = length(regexall("module \"site\" \\{[^}]*\\n  extra_origins = local\\.pds_extra_origins\\n", file("${path.module}/site.tf"))) == 1
+    error_message = "...and it is module.site's, with the value of local.pds_extra_origins."
   }
 }
 
