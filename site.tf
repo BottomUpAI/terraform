@@ -49,11 +49,11 @@ locals {
   ])
 }
 
-# What the apex sends to the PDS (empty when enable_pds is false): the origins and the patterns, in order.
+# What the apex distribution really has beyond the site: the origins and the patterns, in order (read back from the module).
 output "apex_pds_routing" {
   value = {
-    origins = keys(local.pds_extra_origins.origins)
-    paths   = [for b in local.pds_extra_origins.behaviors : b.path_pattern]
+    origins = module.site.extra_origin_ids
+    paths   = module.site.extra_behavior_paths
   }
 }
 
