@@ -1,7 +1,7 @@
 variable "enable_pds" {
-  description = "Route the atproto PDS paths (/xrpc/*, /.well-known/oauth-*, /oauth/*, /@atproto/*) of the apex to pds-origin. false (the default) gives no origin and no behavior; changing it to true is the change, and back to false the rollback."
+  description = "Route the atproto PDS paths (/xrpc/*, /.well-known/oauth-*, /oauth/*, /@atproto/*) of the apex to pds-origin. true routes them (the default); false gives no origin and no behavior (the rollback)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 locals {
@@ -66,8 +66,8 @@ module "site" {
 
   # The atproto PDS routes at the apex: one origin and four behaviors, nothing else (site-routing/README.md in
   # small-council infra/aws-pds). Merge only after pds-origin.bottomuplabs.ai resolves and answers, and after the
-  # distribution's pricing plan has been checked (modules/static_site/README.md). Merging applies (CI applies main), so enable_pds
-  # defaults to false and this wiring is a no-op until a later one-line PR sets the default to true. Rollback: set it back to false.
+  # distribution's pricing plan has been checked (modules/static_site/README.md). Merging applies (CI applies main): this is
+  # the change itself. Rollback: set enable_pds = false (its default, below) and merge.
   extra_origins = local.pds_extra_origins
 }
 

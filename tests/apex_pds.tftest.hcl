@@ -79,21 +79,8 @@ override_module {
   }
 }
 
-run "apex_pds_routing_default_is_off" {
-  command = plan
-
-  assert {
-    condition     = length(output.apex_pds_routing.origins) == 0 && length(output.apex_pds_routing.paths) == 0
-    error_message = "Merging applies, so the default routes nothing."
-  }
-}
-
 run "apex_pds_routing_on" {
   command = plan
-
-  variables {
-    enable_pds = true
-  }
 
   assert {
     condition     = one(output.apex_pds_routing.origins) == "pds-origin"
