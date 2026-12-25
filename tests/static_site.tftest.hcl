@@ -230,6 +230,11 @@ run "extra_origins_pds" {
   }
 
   assert {
+    condition     = one(output.extra_origin_ids) == "pds-origin" && length(output.extra_behavior_paths) == 4
+    error_message = "The module's outputs report the extra origin and the four behaviors."
+  }
+
+  assert {
     condition = (
       length([for o in aws_cloudfront_distribution.this.origin : o if o.origin_id == "site-s3"]) == 1 &&
       one([for o in aws_cloudfront_distribution.this.origin : o if o.origin_id == "site-s3"]).origin_access_control_id != ""
@@ -312,7 +317,7 @@ run "extra_origins_blog_unaffected" {
   }
 
   assert {
-    condition     = length(aws_cloudfront_distribution.this.origin) == 1 && length(aws_cloudfront_distribution.this.ordered_cache_behavior) == 0
+    condition     = length(aws_cloudfront_distribution.this.origin) == 1 && length(aws_cloudfront_distribution.this.ordered_cache_behavior) == 0 && length(output.extra_origin_ids) == 0 && length(output.extra_behavior_paths) == 0
     error_message = "A site that sets nothing has one origin and no ordered behaviors."
   }
 }
