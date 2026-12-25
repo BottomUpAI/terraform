@@ -57,6 +57,8 @@ override_module {
     distribution_id          = "E000000000000"
     distribution_arn         = "arn:aws:cloudfront::123456789012:distribution/E000000000000"
     distribution_domain_name = "d000000000000.cloudfront.net"
+    extra_origin_ids         = []
+    extra_behavior_paths     = []
   }
 }
 
