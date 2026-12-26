@@ -250,6 +250,11 @@ async function jwksRoute(req, deps) {
 
 async function loginRoute(req, deps) {
   if (!usesAuth(req)) return notFound();
+  // Only the app's own page or a typed address may start a login: a link from
+  // another site could otherwise sign this browser in as someone else. A
+  // browser that sends no Sec-Fetch-Site is let through.
+  const site = req.headers?.["sec-fetch-site"];
+  if (site !== undefined && site !== "same-origin" && site !== "none") return failure(400, "start the sign-in from the app");
   if (!ready(deps) || !deps.handles) return unavailable();
   const handle = normalizeHandle(req.query?.handle);
   if (!handle) return failure(400, "couldn't find that handle");

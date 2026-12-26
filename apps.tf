@@ -242,6 +242,11 @@ resource "aws_dynamodb_table" "apps_platform" {
     type = "S"
   }
 
+  # Saved games and sessions: a bad manifest or a mistaken erase can be undone.
+  point_in_time_recovery {
+    enabled = true
+  }
+
   ttl {
     attribute_name = "expires_at"
     enabled        = true

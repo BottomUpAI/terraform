@@ -162,6 +162,22 @@ async function login(platform, handle = "player-a.test") {
   return platform.handle(request({ path: LOGIN, query: { handle } }));
 }
 
+test("a login started from another site is refused before anything starts", async (t) => {
+  quietly(t);
+  const p = authPlatform();
+  for (const site of ["cross-site", "same-site"]) {
+    const r = await p.platform.handle(request({ path: LOGIN, query: { handle: "player-a.test" }, headers: { "sec-fetch-site": site } }));
+    assert.equal(r.status, 400, site);
+    assert.equal(loginCookie(r), null);
+  }
+  assert.equal(p.oauth.authorized.length, 0, "no authorization started");
+  // A link on the app's own page, a typed address and an old browser (no header) all still work.
+  for (const headers of [{ "sec-fetch-site": "same-origin" }, { "sec-fetch-site": "none" }, {}]) {
+    const r = await p.platform.handle(request({ path: LOGIN, query: { handle: "player-a.test" }, headers }));
+    assert.equal(r.status, 302, JSON.stringify(headers));
+  }
+});
+
 // The pre-login cookie a response sets: { value, attrs } or null.
 function loginCookie(res) {
   const c = (res.cookies ?? []).find((x) => x.startsWith(`${LOGIN_COOKIE}=`));

@@ -212,7 +212,7 @@ resource "aws_cloudfront_origin_request_policy" "build_platform" {
   headers_config {
     header_behavior = "whitelist"
     headers {
-      items = ["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address"]
+      items = ["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address", "Sec-Fetch-Site"]
     }
   }
 
