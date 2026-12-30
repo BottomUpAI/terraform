@@ -212,16 +212,17 @@ resource "aws_cloudfront_origin_request_policy" "build_platform" {
   headers_config {
     header_behavior = "whitelist"
     headers {
-      items = ["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address"]
+      items = ["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address", "X-Iv-Ts", "X-Iv-Nonce", "X-Iv-Sig", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"] # X-Iv-*: lefford's signed calls; Sec-Fetch-*: so the interview page can refuse background requests from other sites (interview.mjs)
     }
   }
 
   cookies_config {
     cookie_behavior = "whitelist"
-    # The session, and the short-lived pre-login cookie that binds a login's
-    # callback to the browser that started it.
+    # The session, the short-lived pre-login cookie that binds a login's
+    # callback to the browser that started it, and the interview page's
+    # "which link was open" (ten minutes; a link, not a credential).
     cookies {
-      items = ["__Host-akmon_session", "__Host-akmon_login"]
+      items = ["__Host-akmon_session", "__Host-akmon_login", "__Host-iv_ret"]
     }
   }
 
@@ -248,6 +249,38 @@ resource "aws_cloudfront_response_headers_policy" "build_platform" {
     content_security_policy {
       content_security_policy = "default-src 'none'; frame-ancestors 'none'"
       override                = true
+    }
+  }
+
+  custom_headers_config {
+    items {
+      header   = "Cache-Control"
+      value    = "no-store"
+      override = true
+    }
+
+    items {
+      header   = "X-Robots-Tag"
+      value    = "noindex, nofollow"
+      override = true
+    }
+  }
+}
+
+resource "aws_cloudfront_response_headers_policy" "build_interview" {
+  name    = "build-bitterbridge-net-interview"
+  comment = "The interview page (platform/src/interview.mjs): like the platform's, but the page sets its own Content-Security-Policy (hashes of its own style and script)"
+
+  security_headers_config {
+    strict_transport_security {
+      access_control_max_age_sec = 63072000
+      include_subdomains         = true
+      preload                    = true
+      override                   = true
+    }
+
+    content_type_options {
+      override = true
     }
   }
 
@@ -346,6 +379,24 @@ resource "aws_cloudfront_distribution" "build" {
     cache_policy_id            = aws_cloudfront_cache_policy.build_data.id
     origin_request_policy_id   = aws_cloudfront_origin_request_policy.build_data.id
     response_headers_policy_id = aws_cloudfront_response_headers_policy.build_data.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.build_platform_request.arn
+    }
+  }
+
+  # The interview page (platform/src/interview.mjs): the platform's behavior, with the page's own CSP.
+  ordered_cache_behavior {
+    path_pattern               = "/_platform/v1/interview/*"
+    target_origin_id           = "apps-platform"
+    allowed_methods            = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+    cached_methods             = ["GET", "HEAD"]
+    compress                   = true
+    viewer_protocol_policy     = "https-only"
+    cache_policy_id            = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # CachingDisabled
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.build_platform.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.build_interview.id
 
     function_association {
       event_type   = "viewer-request"

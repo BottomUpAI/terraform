@@ -722,12 +722,35 @@ run "apps_platform" {
     condition = (
       aws_cloudfront_origin_request_policy.build_platform.headers_config[0].header_behavior == "whitelist" &&
       toset(aws_cloudfront_origin_request_policy.build_platform.headers_config[0].headers[0].items) ==
-      toset(["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address"]) &&
+      toset(["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address", "X-Iv-Ts", "X-Iv-Nonce", "X-Iv-Sig", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"]) &&
       aws_cloudfront_origin_request_policy.build_platform.cookies_config[0].cookie_behavior == "whitelist" &&
-      toset(aws_cloudfront_origin_request_policy.build_platform.cookies_config[0].cookies[0].items) == toset(["__Host-akmon_session", "__Host-akmon_login"]) &&
+      toset(aws_cloudfront_origin_request_policy.build_platform.cookies_config[0].cookies[0].items) == toset(["__Host-akmon_session", "__Host-akmon_login", "__Host-iv_ret"]) &&
       aws_cloudfront_origin_request_policy.build_platform.query_strings_config[0].query_string_behavior == "all"
     )
     error_message = "the platform gets only the headers and cookies it needs (session and pre-login)"
+  }
+
+  assert {
+    condition = (
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/interview/*"]).target_origin_id == "apps-platform" &&
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/interview/*"]).cache_policy_id == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" &&
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/interview/*"]).viewer_protocol_policy == "https-only" &&
+      one(one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/interview/*"]).function_association).event_type == "viewer-request" &&
+      length(aws_cloudfront_response_headers_policy.build_interview.security_headers_config[0].content_security_policy) == 0 &&
+      length(aws_cloudfront_response_headers_policy.build_interview.security_headers_config[0].strict_transport_security) == 1 &&
+      anytrue([
+        for i in aws_cloudfront_response_headers_policy.build_interview.custom_headers_config[0].items :
+        i.header == "Cache-Control" && i.value == "no-store" && i.override
+      ])
+    )
+    error_message = "the interview page has the platform's origin, no caching, no CSP of its own to override the page's, and no-store"
+  }
+
+  assert {
+    condition = (
+      [for i, b in aws_cloudfront_distribution.build.ordered_cache_behavior : b.path_pattern if b.path_pattern == "/_platform/v1/interview/*" || b.path_pattern == "/_platform/*"] == ["/_platform/v1/interview/*", "/_platform/*"]
+    )
+    error_message = "the interview behavior comes before /_platform/* (the first match wins)"
   }
 
   assert {
@@ -1550,7 +1573,7 @@ run "apps_data" {
   # The new behavior comes before /_platform/* (the first match wins, in config order).
   assert {
     condition = (
-      [for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b.path_pattern] == ["/_platform/v1/data/*", "/_platform/*"]
+      [for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b.path_pattern] == ["/_platform/v1/data/*", "/_platform/v1/interview/*", "/_platform/*"]
     )
     error_message = "/_platform/v1/data/* is ordered before /_platform/*"
   }

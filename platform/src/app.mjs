@@ -35,6 +35,7 @@ import { loadAudience, refreshAudiences, withAudience } from "./audience.mjs";
 import { registerAuth } from "./auth.mjs";
 import { registerBsky } from "./bsky.mjs";
 import { registerErase } from "./erase.mjs";
+import { registerInterview } from "./interview.mjs";
 import { isBusy } from "./db.mjs";
 import { busy, failure, respond } from "./http.mjs";
 import { log } from "./log.mjs";
@@ -170,7 +171,8 @@ export function createPlatform(deps) {
     const route = found?.route;
     if (!SAFE_METHODS.has(req.method) || route?.mutating) {
       if (!env.DOMAIN) return failure(503, "platform unavailable");
-      if (req.headers.origin !== `https://${app}.${env.DOMAIN}` || req.headers["x-platform"] !== "1") {
+      // A form post (interview.mjs, which must work with no script) cannot add X-Platform; it still needs the exact Origin.
+      if (req.headers.origin !== `https://${app}.${env.DOMAIN}` || (req.headers["x-platform"] !== "1" && !route?.form)) {
         return failure(403, "forbidden");
       }
     }
@@ -179,10 +181,13 @@ export function createPlatform(deps) {
     try {
       if (route?.auth) {
         player = await session(req, app, settings);
-        if (!player) return failure(401, "not signed in");
-        entry.did = player.did;
-        if (!(await allow(db, clock, rateKey("player", player.pk, secret), PLAYER_PER_MINUTE))) {
-          return failure(429, "too many requests");
+        // "optional": the route answers a visitor who is not signed in (the sign-in page) itself.
+        if (!player && route.auth !== "optional") return failure(401, "not signed in");
+        if (player) {
+          entry.did = player.did;
+          if (!(await allow(db, clock, rateKey("player", player.pk, secret), PLAYER_PER_MINUTE))) {
+            return failure(429, "too many requests");
+          }
         }
       }
       // On the path, not the route, so the limit holds whatever serves it.
@@ -225,13 +230,13 @@ export function createPlatform(deps) {
   }
 
   const platform = {
-    route(method, pattern, fn, { auth = false, mutating = false } = {}) {
+    route(method, pattern, fn, { auth = false, mutating = false, form = false } = {}) {
       const m = String(method).toUpperCase();
       if (typeof pattern !== "string" || !pattern.startsWith("/_platform/")) throw new Error(`route ${pattern}: must start with /_platform/`);
       if (typeof fn !== "function") throw new Error(`route ${m} ${pattern}: needs a function`);
       if (routes.some((r) => r.method === m && r.pattern === pattern)) throw new Error(`route ${m} ${pattern}: already registered`);
       // A method that changes state always gets the Origin check, whatever the option says.
-      routes.push({ method: m, pattern, parts: segments(pattern), fn, auth: auth === true, mutating: mutating === true || !SAFE_METHODS.has(m) });
+      routes.push({ method: m, pattern, parts: segments(pattern), fn, auth: auth === true || auth === "optional" ? auth : false, form: form === true, mutating: mutating === true || !SAFE_METHODS.has(m) });
     },
 
     worker(name, fn) {
@@ -287,5 +292,6 @@ export function createPlatform(deps) {
   registerMedia(platform);
   registerStore(platform);
   registerErase(platform);
+  registerInterview(platform);
   return platform;
 }
