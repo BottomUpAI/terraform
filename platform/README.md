@@ -112,6 +112,16 @@ Every key is unchanged (`test/keys.test.mjs` pins them against the code from bef
 
 **One-time step for the pictures that exist already** (`scripts/keep-pictures.mjs`; their records carry the old expiry, the first on 22 January 2027). Order: **1.** merge, and apply the Terraform change (it removes the bucket's 31-day rule and ships the new Lambda); **2.** dry run `TABLE=apps-platform BUCKET=apps.build.bitterbridge.net node platform/scripts/keep-pictures.mjs`, and check its counts (pictures, and that "keys that do not match" and "pictures without their object" are 0); **3.** the same with `--apply`; **4.** the dry run again: nothing left but "already kept". Never the script first: records kept while the bucket's rule still expires the objects would point at nothing, and `--apply` refuses while it can read such a rule. A person with AWS rights runs it; it prints counts only. It is safe to run again, and it never writes a record a player erased meanwhile.
 
+**What keeping costs** (S3 Standard, us-east-1, list price $0.023 per GB-month; DynamoDB $0.25 per GB-month after 25 GB free). The size of a picture is not measured here: a generated PNG of 1024 px is about 2 MB (1 to 4 MB; the platform refuses over 4 MB), so the 192 pictures of 31 December 2026 are about 0.4 GB, and a picture's four small records about 2 KB.
+
+| Pictures | Storage | Table | Dollars a month |
+|---|---|---|---|
+| 192 (today) | 0.4 GB | under 1 MB | about $0.01 |
+| 1,920 (10 times) | 3.8 GB | 4 MB | about $0.09 |
+| 19,200 (100 times) | 38 GB | 38 MB (inside the free 25 GB) | about $0.88 |
+
+Reuse adds one HEAD request (a cent per 25,000). Growth is limited by what a new picture costs to paint, not by storage: at about $0.08 a picture the $100 a month ceiling allows at most about 1,250 new pictures a month, so 100 times today's number is more than a year of spending the whole ceiling on pictures. Before, nothing past 31 days was kept, so the bill stayed at the last month's pictures.
+
 ## Runbook
 
 Every switch below takes effect within a minute: the platform caches the config and the registry for 60 seconds per warm Lambda.
