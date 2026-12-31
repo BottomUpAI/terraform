@@ -767,6 +767,33 @@ run "apps_platform" {
     error_message = "the interview page has the platform's origin, no caching, no CSP of its own to override the page's, and no-store"
   }
 
+  # Pictures: the browser may keep them (the origin sends private, a week); every other platform answer stays no-store.
+  assert {
+    condition = (
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/media/*"]).target_origin_id == "apps-platform" &&
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/media/*"]).cache_policy_id == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" &&
+      toset(one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/media/*"]).allowed_methods) == toset(["GET", "HEAD"]) &&
+      one([for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b if b.path_pattern == "/_platform/v1/media/*"]).viewer_protocol_policy == "https-only" &&
+      anytrue([
+        for i in aws_cloudfront_response_headers_policy.build_platform_media.custom_headers_config[0].items :
+        i.header == "Cache-Control" && i.value == "no-store" && !i.override
+      ]) &&
+      anytrue([
+        for i in aws_cloudfront_response_headers_policy.build_platform.custom_headers_config[0].items :
+        i.header == "Cache-Control" && i.value == "no-store" && i.override
+      ]) &&
+      length(aws_cloudfront_response_headers_policy.build_platform_media.comment) <= 128
+    )
+    error_message = "pictures keep the origin's Cache-Control (no-store only when it sends none), with the platform's origin, methods and no edge cache; the rest of /_platform/* is still forced no-store"
+  }
+
+  assert {
+    condition = (
+      [for i, b in aws_cloudfront_distribution.build.ordered_cache_behavior : b.path_pattern if b.path_pattern == "/_platform/v1/media/*" || b.path_pattern == "/_platform/*"] == ["/_platform/v1/media/*", "/_platform/*"]
+    )
+    error_message = "the media behavior comes before /_platform/* (the first match wins)"
+  }
+
   assert {
     condition = (
       [for i, b in aws_cloudfront_distribution.build.ordered_cache_behavior : b.path_pattern if b.path_pattern == "/_platform/v1/interview/*" || b.path_pattern == "/_platform/*"] == ["/_platform/v1/interview/*", "/_platform/*"]
@@ -1613,7 +1640,7 @@ run "apps_data" {
   # The new behavior comes before /_platform/* (the first match wins, in config order).
   assert {
     condition = (
-      [for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b.path_pattern] == ["/_platform/v1/data/*", "/_platform/v1/interview/*", "/_platform/*"]
+      [for b in aws_cloudfront_distribution.build.ordered_cache_behavior : b.path_pattern] == ["/_platform/v1/data/*", "/_platform/v1/interview/*", "/_platform/v1/media/*", "/_platform/*"]
     )
     error_message = "/_platform/v1/data/* is ordered before /_platform/*"
   }

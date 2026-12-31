@@ -292,6 +292,45 @@ resource "aws_cloudfront_response_headers_policy" "build_platform" {
   }
 }
 
+# The pictures the platform serves: like the platform's headers, except that Cache-Control is the origin's own when it sends one
+# (private, a week: a picture never changes under its id), and no-store only when it sends none, as for an error.
+resource "aws_cloudfront_response_headers_policy" "build_platform_media" {
+  name    = "build-bitterbridge-net-platform-media"
+  comment = "App platform pictures: the origin's Cache-Control wins, no-store when it sends none"
+
+  security_headers_config {
+    strict_transport_security {
+      access_control_max_age_sec = 63072000
+      include_subdomains         = true
+      preload                    = true
+      override                   = true
+    }
+
+    content_type_options {
+      override = true
+    }
+
+    content_security_policy {
+      content_security_policy = "default-src 'none'; frame-ancestors 'none'"
+      override                = true
+    }
+  }
+
+  custom_headers_config {
+    items {
+      header   = "Cache-Control"
+      value    = "no-store"
+      override = false
+    }
+
+    items {
+      header   = "X-Robots-Tag"
+      value    = "noindex, nofollow"
+      override = true
+    }
+  }
+}
+
 resource "aws_cloudfront_response_headers_policy" "build_interview" {
   name    = "build-bitterbridge-net-interview"
   comment = "The interview page: like the platform, but it sets its own Content-Security-Policy"
@@ -422,6 +461,24 @@ resource "aws_cloudfront_distribution" "build" {
     cache_policy_id            = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # CachingDisabled
     origin_request_policy_id   = aws_cloudfront_origin_request_policy.build_interview.id
     response_headers_policy_id = aws_cloudfront_response_headers_policy.build_interview.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.build_platform_request.arn
+    }
+  }
+
+  # The platform's pictures (GET /_platform/v1/media/<id>): the platform's behavior, but the answer's own Cache-Control reaches the browser.
+  ordered_cache_behavior {
+    path_pattern               = "/_platform/v1/media/*"
+    target_origin_id           = "apps-platform"
+    allowed_methods            = ["GET", "HEAD"]
+    cached_methods             = ["GET", "HEAD"]
+    compress                   = true
+    viewer_protocol_policy     = "https-only"
+    cache_policy_id            = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # CachingDisabled: the edge keeps nothing, only the browser does
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.build_platform.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.build_platform_media.id
 
     function_association {
       event_type   = "viewer-request"
