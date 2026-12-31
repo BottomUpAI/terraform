@@ -16,6 +16,12 @@
 // reserves the most the whole job can cost, the job is written "queued" with
 // its reservation, and the Lambda invokes itself with the job (Event).
 //
+// The ref "me" (bsky.mjs: ME_REF) names the signed-in player themselves, for any
+// recipe with input "moot": it resolves to the profile login kept at bsky#me, under
+// the rules that decide who may be a moot. For a shared recipe it makes or finds the
+// very image the player's moots get of them (same DID, same avatar CID, same key).
+// It is never in GET /bsky/moots and can't be hidden.
+//
 // A shared recipe (shared: true; image, input moot, no choices) makes one
 // image per moot for every player of the app, kept under the sharedSk
 // (media.mjs) in the app's shared partition. The ref still resolves through

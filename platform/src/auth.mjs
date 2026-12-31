@@ -69,7 +69,7 @@ import {
   requestLocalLock,
 } from "@atproto/oauth-client-node";
 import { SESSION_COOKIE, playerPk, sessionPk } from "./app.mjs";
-import { blockedMoots, candidateMoots, refreshMoots } from "./bsky.mjs";
+import { blockedMoots, candidateMoots, refreshMoots, refreshOwn } from "./bsky.mjs";
 import { CLOSENESS_BUDGET_MS, closeness } from "./closeness.mjs";
 import { sessionPointer } from "./erase.mjs";
 import { failure } from "./http.mjs";
@@ -420,6 +420,8 @@ async function callbackSteps(req, deps, signal, deadlineAt) {
       signal.throwIfAborted();
       try {
         await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text(own?.displayName, 640), last_login: now });
+        // The player's own picture for the ref "me", kept like the moot list (an app that uses bsky.moots).
+        if (uses(req, "bsky.moots")) await refreshOwn(deps, { app: req.app, did, profile: own });
         // The pointer first, so there is never a session DELETE /me can't find.
         await db.put(sessionPointer(req.app, did, cookie, now + SESSION_SECONDS));
         await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now + SESSION_SECONDS });

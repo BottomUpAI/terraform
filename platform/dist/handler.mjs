@@ -20612,6 +20612,8 @@ var APPVIEW_CALLS = /* @__PURE__ */ new Set([
   "app.bsky.graph.getStarterPack"
 ]);
 var MOOTS_SK = "bsky#moots";
+var ME_SK = "bsky#me";
+var ME_REF = "me";
 var HIDDEN_PREFIX = "hidden#";
 var MAX_HIDDEN = 2e3;
 var POSTS_SK = "bsky#posts";
@@ -20746,18 +20748,28 @@ function buildMootList({ candidates, profiles, blockedDids = [], hiddenDids = []
     if (out.length >= MAX_MOOTS) break;
     if (typeof did !== "string" || !DID_RE2.test(did) || seen.has(did) || excluded.has(did)) continue;
     seen.add(did);
-    const p = byDid.get(did);
-    if (!p || typeof p.handle !== "string" || p.handle === "" || p.handle === "handle.invalid") continue;
-    if (Array.isArray(p.labels) && p.labels.some((l) => HIDDEN_LABELS.has(l?.val))) continue;
-    out.push({
-      ref: mootRef(refSecret2, app, did),
-      did,
-      handle: text(p.handle, 253),
-      display_name: text(p.displayName, 640),
-      avatar: typeof p.avatar === "string" && p.avatar.startsWith(AVATAR_PREFIX) ? p.avatar : null
-    });
+    const view = shownProfile(byDid.get(did));
+    if (view) out.push({ ref: mootRef(refSecret2, app, did), did, ...view });
   }
   return out;
+}
+function shownProfile(p) {
+  if (!p || typeof p.handle !== "string" || p.handle === "" || p.handle === "handle.invalid") return null;
+  if (Array.isArray(p.labels) && p.labels.some((l) => HIDDEN_LABELS.has(l?.val))) return null;
+  return {
+    handle: text(p.handle, 253),
+    display_name: text(p.displayName, 640),
+    avatar: typeof p.avatar === "string" && p.avatar.startsWith(AVATAR_PREFIX) ? p.avatar : null
+  };
+}
+async function refreshOwn(deps, { app, did, profile }) {
+  const pk = playerPk(app, did);
+  const view = profile?.did === did ? shownProfile(profile) : null;
+  if (view) await deps.db.put({ pk, sk: ME_SK, did, ...view, expires_at: deps.clock.now() + CACHE_SECONDS3 });
+  else {
+    await deps.db.delete(pk, ME_SK);
+    await dropWhere(deps.db, deps.s3, app, did, deps.env?.BUCKET, () => false, () => false, true);
+  }
 }
 function keptMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSecret2, app) {
   if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
@@ -20803,11 +20815,12 @@ async function dropOnly(db, s3, app, did, gone, bucket) {
   const goneMotifs = new Set(gone.map((m) => `motif#${sha16(m.did)}`));
   return dropWhere(db, s3, app, did, bucket, (ref) => goneRefs.has(ref), (sk) => goneMotifs.has(sk));
 }
-async function dropWhere(db, s3, app, did, bucket, dropRef, dropMotif) {
+async function dropWhere(db, s3, app, did, bucket, dropRefOf, dropMotif, own = false) {
   const pk = playerPk(app, did);
   const mediaDir2 = `media/${app}/${sha16(did)}/`;
+  const dropRef = own ? (ref) => ref === ME_REF : (ref) => ref !== ME_REF && dropRefOf(ref);
   for (const it of await db.query(pk, { skPrefix: "motif#" })) {
-    if (dropMotif(it.sk)) await db.delete(pk, it.sk);
+    if (it.sk !== `motif#${sha16(did)}` && dropMotif(it.sk)) await db.delete(pk, it.sk);
   }
   for (const it of await db.query(pk, { skPrefix: "gen#" })) {
     const parts = it.sk.split("#");
@@ -20843,6 +20856,10 @@ async function refreshMoots(deps, { app, did, candidates, truncated = false, pro
   return moots.length;
 }
 async function resolveRef(db, pk, ref) {
+  if (ref === ME_REF) {
+    const me = await db.get(pk, ME_SK);
+    return typeof me?.did === "string" ? { ref: ME_REF, did: me.did, handle: me.handle, display_name: me.display_name, avatar: me.avatar } : null;
+  }
   if (typeof ref !== "string" || !REF_RE.test(ref)) return null;
   const item = await db.get(pk, MOOTS_SK);
   if (!Array.isArray(item?.moots)) return null;
@@ -35890,6 +35907,7 @@ async function callbackSteps(req, deps, signal, deadlineAt) {
       signal.throwIfAborted();
       try {
         await db.put({ pk: playerPk(req.app, did), sk: ACCOUNT_SK, did, handle, display_name: text2(own?.displayName, 640), last_login: now2 });
+        if (uses4(req, "bsky.moots")) await refreshOwn(deps, { app: req.app, did, profile: own });
         await db.put(sessionPointer(req.app, did, cookie, now2 + SESSION_SECONDS));
         await db.put({ pk: sessionPk(cookie), sk: "session", app: req.app, did, handle, expires_at: now2 + SESSION_SECONDS });
       } catch (err) {
