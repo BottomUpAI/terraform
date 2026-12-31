@@ -77,7 +77,7 @@ async function deleteMe(req, deps) {
   } catch {
     return failure(503, "platform unavailable");
   }
-  return { status: 204, cookies: [clearCookie()] };
+  return { status: 204, headers: { "clear-site-data": '"cache"' }, cookies: [clearCookie()] };
 }
 
 /** Registers DELETE /_platform/v1/me (signed-in, state-changing). */

@@ -375,7 +375,7 @@ async function takeSlots(deps, { pk, id, gen, t, slots, app }) {
   }
 }
 
-// A done job for this gen key, refreshed for another 30 days; null when there is none to reuse.
+// A done job for this gen key, refreshed for another 30 days -> the answer to the run ({job}, and `media` for a picture, so the page needn't poll); null when there is none to reuse.
 // For a shared recipe (`shared` is the sharedSk in force now) only a job whose media item
 // points at that very shared image is reused: after a new avatar, model or quality the
 // player gets the new shared image, as every other player does, and a private fallback
@@ -396,7 +396,7 @@ async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   } else if (job.media && !(await refreshMedia(deps, pk, job.media, until))) return null;
   await db.put({ ...job, expires_at: until });
   await db.put({ ...item, expires_at: until });
-  return item.job;
+  return { job: item.job, ...(typeof job.media === "string" ? { media: `/_platform/v1/media/${job.media}` } : {}) };
 }
 
 // The recipe part of a sharedSk: template_hash's fields plus the image model and quality
@@ -512,13 +512,16 @@ async function runRecipe(req, deps) {
   }
 
   const reused = await reuse(deps, pk, gen, { app: req.app, shared });
-  if (reused) return { status: 200, body: { job: reused } };
+  if (reused) return { status: 200, body: reused };
 
   // A shared recipe: done is a hit (free, no key needed), pending is a wait, or
   // 429 {job} when the pending job is the player's own (as the lock answers).
   if (shared) {
     const hit = await refreshShared(deps, req.app, shared, now(deps) + RETAIN_SECONDS);
-    if (hit) return { status: 200, body: { job: await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen }) } };
+    if (hit) {
+      const job = await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen });
+      return { status: 200, body: { job, media: `/_platform/v1/media/${job}` } };
+    }
     const open = await db.get(sharedPk(req.app), shared);
     if (open?.status === "pending") {
       if ((await db.query(pk, { skPrefix: LOCK_SK })).some((l) => l.job === open.job)) return { status: 429, body: { job: open.job } };

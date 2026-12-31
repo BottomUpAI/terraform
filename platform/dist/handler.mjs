@@ -20980,6 +20980,112 @@ function registerBsky(platform) {
 
 // src/media.mjs
 import { createHash as createHash4 } from "node:crypto";
+
+// src/thumb.mjs
+import { crc32, deflateSync, inflateSync } from "node:zlib";
+var SMALL_SIDE = 384;
+var MAX_SIDE = 2048;
+var SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+function pngChunk(type, data) {
+  const head = Buffer.alloc(4);
+  head.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const tail = Buffer.alloc(4);
+  tail.writeUInt32BE(crc32(body));
+  return Buffer.concat([head, body, tail]);
+}
+var paeth = (a, b, c) => {
+  const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+};
+function unfilter(raw, w, h, bpp) {
+  const stride = w * bpp, px = Buffer.alloc(stride * h);
+  for (let y = 0; y < h; y++) {
+    const type = raw[y * (stride + 1)], src = y * (stride + 1) + 1, dst = y * stride;
+    if (type > 4) return null;
+    for (let i = 0; i < stride; i++) {
+      const a = i >= bpp ? px[dst + i - bpp] : 0, b = y ? px[dst - stride + i] : 0, c = y && i >= bpp ? px[dst - stride + i - bpp] : 0;
+      px[dst + i] = raw[src + i] + (type === 1 ? a : type === 2 ? b : type === 3 ? a + b >> 1 : type === 4 ? paeth(a, b, c) : 0) & 255;
+    }
+  }
+  return px;
+}
+function shrinkPng(png, side = SMALL_SIDE) {
+  try {
+    if (png.length < 33 || !png.subarray(0, 8).equals(SIGNATURE)) return null;
+    let w = 0, h = 0, bpp = 0;
+    const idat = [];
+    for (let at = 8; at + 12 <= png.length; ) {
+      const len = png.readUInt32BE(at), type = png.toString("latin1", at + 4, at + 8), data = png.subarray(at + 8, at + 8 + len);
+      if (data.length !== len) return null;
+      if (type === "IHDR") {
+        [w, h] = [data.readUInt32BE(0), data.readUInt32BE(4)];
+        const [depth, color, , , interlace] = data.subarray(8, 13);
+        if (depth !== 8 || color !== 2 && color !== 6 || interlace !== 0) return null;
+        bpp = color === 6 ? 4 : 3;
+      } else if (type === "IDAT") idat.push(data);
+      else if (type === "IEND") break;
+      at += 12 + len;
+    }
+    if (!bpp || !idat.length || w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || Math.max(w, h) <= side) return null;
+    const raw = inflateSync(Buffer.concat(idat), { maxOutputLength: (w * bpp + 1) * h });
+    const px = raw.length === (w * bpp + 1) * h ? unfilter(raw, w, h, bpp) : null;
+    if (!px) return null;
+    const k = side / Math.max(w, h), nw = Math.max(1, Math.round(w * k)), nh = Math.max(1, Math.round(h * k));
+    const stride = nw * bpp, out = Buffer.alloc((stride + 1) * nh), row = Buffer.alloc(stride);
+    let last = Buffer.alloc(stride);
+    for (let y = 0; y < nh; y++) {
+      const y0 = Math.floor(y * h / nh), y1 = Math.max(y0 + 1, Math.floor((y + 1) * h / nh));
+      for (let x = 0; x < nw; x++) {
+        const x0 = Math.floor(x * w / nw), x1 = Math.max(x0 + 1, Math.floor((x + 1) * w / nw));
+        let r = 0, g = 0, b = 0, a = 0, n = 0;
+        for (let sy = y0; sy < y1; sy++) {
+          for (let sx = x0, i = (sy * w + x0) * bpp; sx < x1; sx++, i += bpp) {
+            const al = bpp === 4 ? px[i + 3] : 255;
+            r += px[i] * al;
+            g += px[i + 1] * al;
+            b += px[i + 2] * al;
+            a += al;
+            n++;
+          }
+        }
+        const o = x * bpp;
+        row[o] = a ? Math.round(r / a) : 0;
+        row[o + 1] = a ? Math.round(g / a) : 0;
+        row[o + 2] = a ? Math.round(b / a) : 0;
+        if (bpp === 4) row[o + 3] = Math.round(a / n);
+      }
+      let best = null, bestSum = Infinity;
+      for (let type = 0; type <= 4; type++) {
+        const f = Buffer.alloc(stride);
+        let sum = 0;
+        for (let i = 0; i < stride; i++) {
+          const a2 = i >= bpp ? row[i - bpp] : 0, b2 = last[i], c2 = i >= bpp ? last[i - bpp] : 0;
+          const v = row[i] - (type === 1 ? a2 : type === 2 ? b2 : type === 3 ? a2 + b2 >> 1 : type === 4 ? paeth(a2, b2, c2) : 0) & 255;
+          f[i] = v;
+          sum += v < 128 ? v : 256 - v;
+        }
+        if (sum < bestSum) {
+          bestSum = sum;
+          best = [type, f];
+        }
+      }
+      out[y * (stride + 1)] = best[0];
+      best[1].copy(out, y * (stride + 1) + 1);
+      last = Buffer.from(row);
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(nw, 0);
+    ihdr.writeUInt32BE(nh, 4);
+    ihdr[8] = 8;
+    ihdr[9] = bpp === 4 ? 6 : 2;
+    return Buffer.concat([SIGNATURE, pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(out)), pngChunk("IEND", Buffer.alloc(0))]);
+  } catch {
+    return null;
+  }
+}
+
+// src/media.mjs
 var AVATAR_HOST = "cdn.bsky.app";
 var MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 var MAX_MEDIA_BYTES = 4 * 1024 * 1024;
@@ -21108,9 +21214,11 @@ async function refreshShared(deps, app, sk, until) {
   await deps.db.put(out);
   return out;
 }
+var MEDIA_CACHE = "private, max-age=129600";
 async function getMedia(req, deps) {
   const id = req.params.id;
   if (!MEDIA_ID_RE.test(id)) return failure(404, "not found");
+  if (req.query.size !== void 0 && req.query.size !== "small") return failure(400, "bad request");
   const item = await deps.db.get(req.player.pk, mediaSk(id));
   if (!item) return failure(404, "not found");
   if (item.shared !== void 0) {
@@ -21129,7 +21237,7 @@ async function getMedia(req, deps) {
     if (err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404) return failure(404, "not found");
     return failure(503, "platform unavailable");
   }
-  return { status: 200, headers: { "content-type": "image/png", "cache-control": "private, max-age=3600" }, body: png };
+  return { status: 200, headers: { "content-type": "image/png", "cache-control": MEDIA_CACHE }, body: req.query.size && shrinkPng(png) || png };
 }
 function registerMedia(platform) {
   platform.route("GET", "/_platform/v1/media/:id", getMedia, { auth: true });
@@ -21881,7 +21989,7 @@ async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   } else if (job.media && !await refreshMedia(deps, pk, job.media, until)) return null;
   await db.put({ ...job, expires_at: until });
   await db.put({ ...item, expires_at: until });
-  return item.job;
+  return { job: item.job, ...typeof job.media === "string" ? { media: `/_platform/v1/media/${job.media}` } : {} };
 }
 var sharedRecipeHash = (recipe, env) => sha163(JSON.stringify([recipe.template, recipe.kind, recipe.size, env.IMAGE_QUALITY, env.IMAGE_MODEL, recipe.reference ?? null, ...recipe.background ? [recipe.background] : []]));
 var sharedKeyFor = (name, recipe, moot, env) => sharedSk({ recipe: name, recipeHash: sharedRecipeHash(recipe, env), did: moot.did, cid: avatarCid(moot.avatar, moot.did) });
@@ -21974,10 +22082,13 @@ async function runRecipe(req, deps) {
     shared = sharedKeyFor(name, recipe, moot, env);
   }
   const reused = await reuse(deps, pk, gen, { app: req.app, shared });
-  if (reused) return { status: 200, body: { job: reused } };
+  if (reused) return { status: 200, body: reused };
   if (shared) {
     const hit = await refreshShared(deps, req.app, shared, now(deps) + RETAIN_SECONDS);
-    if (hit) return { status: 200, body: { job: await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen }) } };
+    if (hit) {
+      const job = await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen });
+      return { status: 200, body: { job, media: `/_platform/v1/media/${job}` } };
+    }
     const open = await db.get(sharedPk(req.app), shared);
     if (open?.status === "pending") {
       if ((await db.query(pk, { skPrefix: LOCK_SK })).some((l) => l.job === open.job)) return { status: 429, body: { job: open.job } };
@@ -35444,7 +35555,7 @@ async function deleteMe(req, deps) {
   } catch {
     return failure(503, "platform unavailable");
   }
-  return { status: 204, cookies: [clearCookie()] };
+  return { status: 204, headers: { "clear-site-data": '"cache"' }, cookies: [clearCookie()] };
 }
 function registerErase(platform) {
   platform.route("DELETE", "/_platform/v1/me", deleteMe, { auth: true });
@@ -35961,7 +36072,7 @@ async function logoutRoute(req, deps) {
       if (typeof s.did === "string" && s.did !== "") await deps.db.delete(playerPk(req.app, s.did), sessionPk(cookie));
     }
   }
-  return { status: 204, cookies: [sessionCookie("", 0)] };
+  return { status: 204, headers: { "clear-site-data": '"cache"' }, cookies: [sessionCookie("", 0)] };
 }
 var authRoutes = [
   ["GET", "/_platform/oauth/client-metadata.json", metadataRoute, {}],

@@ -481,7 +481,7 @@ async function logoutRoute(req, deps) {
       if (typeof s.did === "string" && s.did !== "") await deps.db.delete(playerPk(req.app, s.did), sessionPk(cookie));
     }
   }
-  return { status: 204, cookies: [sessionCookie("", 0)] };
+  return { status: 204, headers: { "clear-site-data": '"cache"' }, cookies: [sessionCookie("", 0)] }; // the pictures the browser kept go too (Chromium, Firefox; Safari ignores it)
 }
 
 /** [method, pattern, fn, options] for each login call. */
