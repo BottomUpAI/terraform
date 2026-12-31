@@ -904,12 +904,13 @@ run "apps_platform" {
       aws_s3_bucket_public_access_block.apps.block_public_policy &&
       aws_s3_bucket_public_access_block.apps.ignore_public_acls &&
       aws_s3_bucket_public_access_block.apps.restrict_public_buckets &&
-      anytrue([
+      length(aws_s3_bucket_lifecycle_configuration.apps.rule) == 1 &&
+      alltrue([
         for r in aws_s3_bucket_lifecycle_configuration.apps.rule :
-        try(r.filter[0].prefix == "media/" && r.expiration[0].days == 31, false)
+        r.id == "abort-stale-uploads" && r.abort_incomplete_multipart_upload[0].days_after_initiation == 1 && length(r.expiration) == 0 && length(r.noncurrent_version_expiration) == 0
       ])
     )
-    error_message = "the media bucket is private and media expires after 31 days"
+    error_message = "the media bucket is private, and nothing in it expires: its one lifecycle rule only aborts unfinished uploads"
   }
 
   assert {

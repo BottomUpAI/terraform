@@ -222,7 +222,20 @@ export function runContract(label, makeDb) {
     assert.deepEqual(await db.get("m", "d"), { pk: "m", sk: "d", v: "x", n: 2, expires_at: 3_000_000 });
     assert.equal(await db.addWithCaps([{ pk: "m", sk: "nope", set: { expires_at: 3_000_000 }, exists: true }]), false);
     assert.equal(await db.get("m", "nope"), null);
-    await assert.rejects(db.addWithCaps([{ pk: "m", sk: "d" }]), /add or a set/);
+    await assert.rejects(db.addWithCaps([{ pk: "m", sk: "d" }]), /add, a set or an unset/);
+  });
+
+  test(name("addWithCaps unset takes a field away, alone or with a set"), async () => {
+    const { db } = await fresh();
+    await db.put({ pk: "m", sk: "d", v: "x", expires_at: 2_000_000 });
+    assert.equal(await db.addWithCaps([{ pk: "m", sk: "d", unset: ["expires_at"], exists: true }]), true);
+    assert.deepEqual(await db.get("m", "d"), { pk: "m", sk: "d", v: "x" });
+    await db.put({ pk: "m", sk: "e", v: "x", expires_at: 2_000_000 });
+    assert.equal(await db.addWithCaps([{ pk: "m", sk: "e", set: { v: "y" }, unset: ["expires_at"], exists: true }]), true);
+    assert.deepEqual(await db.get("m", "e"), { pk: "m", sk: "e", v: "y" });
+    assert.equal(await db.addWithCaps([{ pk: "m", sk: "nope", unset: ["expires_at"], exists: true }]), false);
+    assert.equal(await db.get("m", "nope"), null);
+    await assert.rejects(db.addWithCaps([{ pk: "m", sk: "d", unset: ["pk"] }]), /cannot unset/);
   });
 
   test(name("scan finds live items by pk prefix, across pages"), async () => {

@@ -22,9 +22,9 @@
 # past these; the platform checks all three money caps before every AI call
 # and the lowest wins.
 #
-# Data: one DynamoDB table (items expire by expires_at) and one private bucket
+# Data: one DynamoDB table (sessions, counters, caches and the job state expire by expires_at; a finished picture's records do not) and one private bucket
 # with registry/<name>.json (written by the builds deploy role) and media/
-# (written by the platform, kept 31 days). Secrets live in SSM under /apps/,
+# (written by the platform, kept as long as their game is up). Secrets live in SSM under /apps/,
 # readable only by the platform role. The OpenAI key is the one Terraform
 # never touches, so it never reaches state.
 locals {
@@ -274,19 +274,10 @@ resource "aws_s3_bucket_public_access_block" "apps" {
 resource "aws_s3_bucket_lifecycle_configuration" "apps" {
   bucket = aws_s3_bucket.apps.id
 
-  rule {
-    id     = "expire-media"
-    status = "Enabled"
-
-    filter {
-      prefix = "media/"
-    }
-
-    expiration {
-      days = 31
-    }
-  }
-
+  # No rule expires media/: a finished picture is kept as long as its game is up (platform/README.md,
+  # "Keeping pictures"). Pictures and their records end together: a player's erase, one app's purge, one
+  # person's shared picture (platform/scripts/). Do not add an expiry here, and do not put the old one back
+  # without running the one-time keep step again: a picture kept in the table but expired here would point at nothing.
   rule {
     id     = "abort-stale-uploads"
     status = "Enabled"

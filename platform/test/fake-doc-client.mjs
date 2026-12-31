@@ -65,8 +65,8 @@ function evalCondition(expr, item, names, values) {
 
 function applyUpdate(expr, base, names, values) {
   const item = { ...base };
-  const m = expr.match(/^(?:ADD (.+?))?(?:^| )?(?:SET (.+))?$/);
-  if (!m || (!m[1] && !m[2])) throw new Error("unsupported update: " + expr);
+  const m = expr.match(/^(?:ADD (.+?))?(?:^| )?(?:SET (.+?))?(?:^| )?(?:REMOVE (.+))?$/);
+  if (!m || (!m[1] && !m[2] && !m[3])) throw new Error("unsupported update: " + expr);
   for (const part of m[1] ? m[1].split(", ") : []) {
     const [n, v] = part.split(" ");
     const f = names[n];
@@ -76,6 +76,7 @@ function applyUpdate(expr, base, names, values) {
     const [n, , v] = part.split(" ");
     item[names[n]] = values[v];
   }
+  for (const n of m[3] ? m[3].split(", ") : []) delete item[names[n]];
   return item;
 }
 

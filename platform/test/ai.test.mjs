@@ -11,6 +11,7 @@ import { dynamoDb, memoryDb } from "../src/db.mjs";
 import { fakeDocClient } from "./fake-doc-client.mjs";
 import { MOOTS_SK, ME_SK, POSTS_SK, dropOnly, dropStale, refreshOwn } from "../src/bsky.mjs";
 import { purgeApp } from "../scripts/purge-app.mjs";
+import { purgeShared } from "../scripts/purge-shared.mjs";
 import { FUNCTION_TIMEOUT_SECONDS, LOCK_SECONDS, LOCK_SK, MOTIF_INSTRUCTION, SAFETY_RULES, START_BY_SECONDS, THEMES_INSTRUCTION } from "../src/ai.mjs";
 import { MEDIA_CACHE, avatarCid, avatarReader, sharedSk } from "../src/media.mjs";
 import { REASONING_ROOM, openaiApi, openaiKey, reasoningEffort, textFailure, textLimits } from "../src/openai.mjs";
@@ -290,7 +291,7 @@ test("second job while one runs is 429", async (t) => {
 // What a run answers for a finished picture: its job, and the path of the picture (so a page needn't poll).
 const withMedia = (job) => ({ job, media: `/_platform/v1/media/${job}` });
 
-test("reuse within 30 days costs nothing", async (t) => {
+test("a finished picture is kept, and its reuse costs nothing", async (t) => {
   quietly(t);
   const p = await aiPlatform();
   const ask = { recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } };
@@ -315,43 +316,34 @@ test("reuse within 30 days costs nothing", async (t) => {
   assert.equal((await p.run(ask)).status, 200);
   p.ssm.params[ENV.OPENAI_KEY_PARAM] = "sk-test-not-a-real-key";
 
-  // 10 days on, a use refreshes the 30-day clock and copies the object onto itself
-  // (any use of an object older than a day does), so the bucket's 31-day expiry
-  // restarts too.
-  p.clock.advance(10 * DAY);
-  await p.seed();
-  const c10 = await signIn(p.db, p.clock, { cookie: "cookie-later" });
-  const later = await p.run(ask, c10);
-  assert.deepEqual(body(later), withMedia(job));
-  assert.equal(later.status, 200);
+  // A finished picture is kept: no record of it has an expiry, and a use a day, 40 days or a year on is
+  // free, makes no copy and adds no expiry.
   const key = `media/${APP}/${hash16(DID_A)}/${job}.png`;
-  assert.deepEqual(p.s3.copies, [key]);
-  const media = await p.db.get(p.pk, `media#${job}`);
-  assert.equal(media.expires_at, p.clock.now() + 30 * DAY);
-  assert.equal(media.stored_at, p.clock.now());
-  assert.equal(media.key, key);
-  assert.equal(media.ref, MOOT.ref);
-  // 12 hours more: the object is under a day old, no copy.
-  p.clock.advance(DAY / 2);
-  await p.seed();
-  const c10h = await signIn(p.db, p.clock, { cookie: "cookie-10h" });
-  assert.deepEqual(body(await p.run(ask, c10h)), withMedia(job));
-  assert.equal(p.s3.copies.length, 1);
-  // Day 35 (past the 31 days from creation, within 31 of the day-10 copy): still
-  // the same creature, free, and copied again.
-  p.clock.advance(25 * DAY - DAY / 2);
-  await p.seed();
-  const c35 = await signIn(p.db, p.clock, { cookie: "cookie-latest" });
-  const day35 = await p.run(ask, c35);
-  assert.equal(day35.status, 200);
-  assert.deepEqual(body(day35), withMedia(job));
-  assert.deepEqual(p.s3.copies, [key, key]);
+  const picture = async () => [await p.db.get(p.pk, `job#${job}`), await p.db.get(p.pk, `media#${job}`), (await p.db.query(p.pk, { skPrefix: "gen#" }))[0]];
+  for (const rec of await picture()) assert.equal(rec.expires_at, undefined);
+  assert.equal((await p.db.get(p.pk, `media#${job}`)).key, key);
+  let n = 0;
+  for (const days of [1, 40, 365]) {
+    p.clock.advance(days * DAY);
+    await p.seed();
+    const c = await signIn(p.db, p.clock, { cookie: `cookie-later-${n++}` });
+    const later = await p.run(ask, c);
+    assert.equal(later.status, 200);
+    assert.deepEqual(body(later), withMedia(job));
+    for (const rec of await picture()) assert.equal(rec.expires_at, undefined);
+    assert.ok(p.s3.objects[`${BUCKET}/${key}`], "the object is still there");
+  }
   assert.equal(p.openai.calls.length, calls);
-  // Past 30 days without a use it is made again.
-  p.clock.advance(31 * DAY);
-  await p.seed();
-  const c66 = await signIn(p.db, p.clock, { cookie: "cookie-last" });
-  const fresh = await p.run(ask, c66);
+  // A record made before the rule still has its expiry; a use takes it off.
+  for (const sk of [`job#${job}`, `media#${job}`]) await p.db.put({ ...(await p.db.get(p.pk, sk)), expires_at: p.clock.now() + 5 });
+  const [gen] = await p.db.query(p.pk, { skPrefix: "gen#" });
+  await p.db.put({ ...gen, expires_at: p.clock.now() + 5 });
+  const healed = await p.run(ask, await signIn(p.db, p.clock, { cookie: "cookie-healed" }));
+  assert.equal(healed.status, 200);
+  for (const rec of await picture()) assert.equal(rec.expires_at, undefined);
+  // An object that is gone (an erase or purge took it) is made again.
+  delete p.s3.objects[`${BUCKET}/${key}`];
+  const fresh = await p.run(ask, await signIn(p.db, p.clock, { cookie: "cookie-last" }));
   assert.equal(fresh.status, 202);
   assert.notEqual(body(fresh).job, job);
 });
@@ -1075,7 +1067,7 @@ test("shared: made once, and a second player's run is a free hit", async (t) => 
   await p.drain();
   const [done] = await sharedItems(p);
   assert.equal(done.status, "done");
-  assert.equal(done.expires_at, p.clock.now() + 30 * DAY);
+  assert.equal(done.expires_at, undefined);
   const objectKey = `media/${APP}/shared/${createHash("sha256").update(stored.shared).digest("hex").slice(0, 32)}.png`;
   assert.equal(done.media_key, objectKey);
   assert.deepEqual(sharedObjects(p), [`${BUCKET}/${objectKey}`]);
@@ -1138,20 +1130,18 @@ test("shared: a new avatar makes a new creature for every player, their own reus
   assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), withMedia(body(waitB).job));
 });
 
-test("shared: a new image model or quality makes a new creature, and a reuse refreshes the shared item", async (t) => {
+test("shared: a new image model or quality makes a new creature, and a reuse leaves the shared item kept", async (t) => {
   quietly(t);
   const p = await refPlatform();
   const first = body(await p.run({ recipe: "portrait", ref: MOOT.ref })).job;
   await p.drain();
-  // A reuse 10 days on extends the shared item too.
+  // A reuse 10 days on changes no expiry: there is none.
   p.clock.advance(10 * DAY);
   await p.seed();
   const c = await signIn(p.db, p.clock, { cookie: "cookie-a-10" });
   assert.deepEqual(body(await p.run({ recipe: "portrait", ref: MOOT.ref }, c)), withMedia(first));
-  assert.equal((await sharedItems(p))[0].expires_at, p.clock.now() + 30 * DAY);
-  assert.equal((await p.db.get(p.pk, `media#${first}`)).expires_at, p.clock.now() + 30 * DAY);
-  // One copy of the object, by the shared item's rule (not one per item).
-  assert.equal(p.s3.copies.length, 1);
+  assert.equal((await sharedItems(p))[0].expires_at, undefined);
+  assert.equal((await p.db.get(p.pk, `media#${first}`)).expires_at, undefined);
   for (const [k, v] of [["IMAGE_QUALITY", "high"], ["IMAGE_MODEL", "image-model-test-2"]]) {
     p.env[k] = v;
     const r = await p.run({ recipe: "portrait", ref: MOOT.ref }, c);
@@ -1250,7 +1240,7 @@ test("shared: an avatar URL whose CID can't be read is keyed by the URL's hash",
   assert.equal(avatarCid("not a url", MOOT_DID), `u${hash16("not a url")}`);
 });
 
-test("shared: a used shared image lives 30 days from its last use, its object copied onto itself", async (t) => {
+test("shared: a used shared image is kept, and an object gone from the bucket is made again", async (t) => {
   quietly(t);
   const p = await refPlatform();
   await p.run({ recipe: "portrait", ref: MOOT.ref });
@@ -1261,9 +1251,8 @@ test("shared: a used shared image lives 30 days from its last use, its object co
   const b = await signIn(p.db, p.clock, { cookie: "cookie-b-later", did: DID_B });
   assert.equal((await p.run({ recipe: "portrait", ref: MOOT.ref }, b)).status, 200);
   const [done] = await sharedItems(p);
-  assert.equal(done.expires_at, p.clock.now() + 30 * DAY);
-  assert.equal(done.stored_at, p.clock.now());
-  assert.deepEqual(p.s3.copies, [done.media_key]);
+  assert.equal(done.expires_at, undefined);
+  assert.deepEqual(p.s3.heads.at(-1), done.media_key);
   // An object gone from the bucket is made again.
   delete p.s3.objects[`${BUCKET}/${done.media_key}`];
   const c = await signIn(p.db, p.clock, { cookie: "cookie-a-later" });
@@ -2405,4 +2394,91 @@ test("hide, erase and sign-out still stop a picture, and what they refuse is nev
     if (how === "hide") assert.equal((await p.run({ recipe: "portrait", ref: MOOT.ref })).status, 404, "the page can't learn the path again");
     if (how === "signout") assert.equal((await p.run({ recipe: "portrait", ref: MOOT.ref })).status, 401);
   }
+});
+
+test("only a picture is kept: a text and its gen item still run out 30 days from their last use", async (t) => {
+  quietly(t);
+  const p = await aiPlatform();
+  const job = body(await p.run({ recipe: "sign" })).job;
+  await p.drain();
+  const [gen] = await p.db.query(p.pk, { skPrefix: "gen#" });
+  for (const rec of [gen, await p.db.get(p.pk, `job#${job}`)]) assert.equal(rec.expires_at, p.clock.now() + 30 * DAY);
+  p.clock.advance(10 * DAY);
+  await p.seed();
+  assert.equal((await p.run({ recipe: "sign" }, await signIn(p.db, p.clock, { cookie: "cookie-text" }))).status, 200);
+  assert.equal((await p.db.get(p.pk, `job#${job}`)).expires_at, p.clock.now() + 30 * DAY);
+});
+
+test("a picture whose job fails after the object was written is taken back, records first", async (t) => {
+  quietly(t);
+  const p = await aiPlatform();
+  const put = p.db.put;
+  p.db.put = (item, opts) => (item.sk.startsWith("gen#") ? Promise.reject(new Error("table down")) : put(item, opts));
+  const job = body(await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
+  await p.drain();
+  p.db.put = put;
+  assert.equal(body(await p.get(`/_platform/v1/ai/jobs/${job}`)).status, "failed");
+  assert.equal(await p.db.get(p.pk, `media#${job}`), null);
+  assert.deepEqual(Object.keys(p.s3.objects).filter((k) => k.includes("/media/")), []);
+  // The failed job still runs out.
+  assert.equal((await p.db.get(p.pk, `job#${job}`)).expires_at, p.clock.now() + DAY);
+});
+
+test("a kept picture a year old still goes with DELETE /me, records and object together", async (t) => {
+  quietly(t);
+  const p = await refPlatform();
+  await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } });
+  await p.drain();
+  await p.run({ recipe: "portrait", ref: MOOT.ref });
+  await p.drain();
+  p.clock.advance(400 * DAY);
+  const c = await signIn(p.db, p.clock, { cookie: "cookie-year" });
+  assert.equal((await p.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: c }))).status, 204);
+  const left = (await p.db.query(p.pk)).map((it) => it.sk).filter((sk) => !sk.startsWith("meter#day#") && sk !== LOCK_SK);
+  assert.deepEqual(left, []);
+  assert.deepEqual(Object.keys(p.s3.objects).filter((k) => k.includes(`/media/${APP}/${hash16(DID_A)}/`)), []);
+  // The shared picture is not the player's: it stays, for the other players.
+  assert.equal(sharedObjects(p).length, 1);
+  assert.equal((await sharedItems(p)).length, 1);
+});
+
+test("purge-shared removes one person's shared picture from every player, records first, and nothing else", async (t) => {
+  quietly(t);
+  const p = await refPlatform();
+  await p.run({ recipe: "portrait", ref: MOOT.ref });
+  await p.drain();
+  await p.runB({ recipe: "portrait", ref: MOOT.ref });
+  await p.run({ recipe: "portrait", ref: BARE.ref });
+  await p.drain();
+  await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } });
+  await p.drain();
+  assert.equal(sharedObjects(p).length, 2);
+  const media = async (pk) => (await p.db.query(pk, { skPrefix: "media#" })).length;
+  assert.equal(await media(p.pk), 3);
+  const args = { db: p.db, s3: p.s3, bucket: BUCKET };
+  const lines = [];
+  const print = (l) => lines.push(l);
+  // A dry run changes nothing and says counts only.
+  const dry = await purgeShared({ ...args, print }, APP, MOOT_DID);
+  assert.deepEqual(dry, { images: 1, players: 2, records: 6, objects: 1, pending: 0 });
+  assert.equal(sharedObjects(p).length, 2);
+  assert.equal(await media(p.pk), 3);
+  for (const l of lines) for (const secret of [MOOT_DID, DID_A, DID_B, hash16(MOOT_DID)]) assert.ok(!l.includes(secret), l);
+  await purgeShared({ ...args, print, apply: true }, APP, MOOT_DID);
+  // The moot's shared picture, and each player's records of it (media, job, gen), are gone; the others stay.
+  assert.equal(sharedObjects(p).length, 1);
+  assert.equal((await sharedItems(p)).length, 1);
+  assert.equal(await media(p.pk), 2);
+  assert.equal(await media(PB), 0);
+  for (const pk of [p.pk, PB]) {
+    for (const it of await p.db.query(pk, { skPrefix: "media#" })) assert.ok(p.s3.objects[`${BUCKET}/${it.key}`], "no record points at a missing object");
+    for (const it of await p.db.query(pk, { skPrefix: "gen#" })) assert.ok(await p.db.get(pk, `job#${it.job}`));
+  }
+  // Again: nothing left to do.
+  assert.deepEqual(await purgeShared({ ...args, print, apply: true }, APP, MOOT_DID), { images: 0, players: 0, records: 0, objects: 0, pending: 0 });
+  // A picture still being made is not purged.
+  await p.run({ recipe: "portrait", ref: MOOT.ref });
+  await assert.rejects(purgeShared({ ...args, print, apply: true }, APP, MOOT_DID), /being made/);
+  await assert.rejects(purgeShared({ ...args, print }, APP, "not-a-did"), /not a DID/);
+  await assert.rejects(purgeShared({ ...args, print }, "Bad Name", MOOT_DID), /app name/);
 });
