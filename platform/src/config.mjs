@@ -123,7 +123,8 @@ const TYPO_KEY = /data|deny|registry/i;
  */
 export function dataStatus(config, name) {
   if (config?.platform_enabled !== true) return "platform_disabled";
-  if (Object.hasOwn(config.apps ?? {}, name) && config.apps[name].enabled === false) return "app_disabled";
+  const key = entryKey(config.apps ?? {}, name);
+  if (key !== null && config.apps[key].enabled === false) return "app_disabled";
   if (config.data_apps_ok === false) return "data_config_bad";
   if (Array.isArray(config.data_deny) && config.data_deny.includes(name)) return "denied";
   if (Array.isArray(config.data_apps) && config.data_apps.includes(name)) return "ok";
@@ -156,10 +157,26 @@ const capOf = (caps, key, ceiling) => {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(v, ceiling) : 0;
 };
 
-/** One app's settings. An app the config doesn't name is on, invites no one and may spend nothing. */
+// The entry that holds for every app the config doesn't name: who may play, and what it may spend.
+export const DEFAULT_APP = "default";
+// Apps that never take it: without an entry of their own they invite no one. `interview` files builds in Nathan's name.
+const OWN_ENTRY_ONLY = new Set(["interview"]);
+
+// The entry that holds for an app: its own, else `default`, else none (null).
+function entryKey(apps, name) {
+  if (Object.hasOwn(apps, name)) return name;
+  return !OWN_ENTRY_ONLY.has(name) && Object.hasOwn(apps, DEFAULT_APP) ? DEFAULT_APP : null;
+}
+
+/**
+ * One app's settings: its own entry, else the `default` entry, else on, inviting no one and spending nothing.
+ * `audience_key` is the app whose stored audience holds (audience.mjs): one list serves every app on the default.
+ */
 export function appSettings(config, name) {
-  const a = Object.hasOwn(config.apps, name) ? config.apps[name] : null;
+  const key = entryKey(config.apps, name);
+  const a = key === null ? null : config.apps[key];
   return {
+    audience_key: key ?? name,
     enabled: a ? a.enabled === true : true,
     allowlist: new Set(a?.allowlist_dids ?? []),
     // AI jobs at once per player: the config's `ai_slots` (a whole number 1 to the ceiling; anything else is 1,

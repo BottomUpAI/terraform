@@ -25,6 +25,8 @@
 //     max_add:       25                     the most one source may add in one refresh
 //   }
 //
+// Every app the config does not name uses the `default` entry (config.mjs), whose list is stored once, under audience#default.
+//
 // Stored (table items, no TTL), partition audience#<app>:
 //   members  { dids (sorted), count, sig, per_source: [n...], built_at }
 //   denied   { dids (sorted), count, sig (of the block lists read), built_at }

@@ -1396,7 +1396,8 @@ var DATA_KEYS = /* @__PURE__ */ new Set(["data_apps", "data_registry", "data_den
 var TYPO_KEY = /data|deny|registry/i;
 function dataStatus(config, name) {
   if (config?.platform_enabled !== true) return "platform_disabled";
-  if (Object.hasOwn(config.apps ?? {}, name) && config.apps[name].enabled === false) return "app_disabled";
+  const key = entryKey(config.apps ?? {}, name);
+  if (key !== null && config.apps[key].enabled === false) return "app_disabled";
   if (config.data_apps_ok === false) return "data_config_bad";
   if (Array.isArray(config.data_deny) && config.data_deny.includes(name)) return "denied";
   if (Array.isArray(config.data_apps) && config.data_apps.includes(name)) return "ok";
@@ -1412,6 +1413,12 @@ async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
       return null;
     }
   });
+}
+var DEFAULT_APP = "default";
+var OWN_ENTRY_ONLY = /* @__PURE__ */ new Set(["interview"]);
+function entryKey(apps, name) {
+  if (Object.hasOwn(apps, name)) return name;
+  return !OWN_ENTRY_ONLY.has(name) && Object.hasOwn(apps, DEFAULT_APP) ? DEFAULT_APP : null;
 }
 var isMissing = (err) => err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404;
 async function loadManifest(s3, name, clock = systemClock, bucket = process.env.BUCKET) {

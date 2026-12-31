@@ -20450,9 +20450,17 @@ var capOf = (caps, key, ceiling) => {
   if (caps && v === void 0) return ceiling;
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(v, ceiling) : 0;
 };
+var DEFAULT_APP = "default";
+var OWN_ENTRY_ONLY = /* @__PURE__ */ new Set(["interview"]);
+function entryKey(apps, name) {
+  if (Object.hasOwn(apps, name)) return name;
+  return !OWN_ENTRY_ONLY.has(name) && Object.hasOwn(apps, DEFAULT_APP) ? DEFAULT_APP : null;
+}
 function appSettings(config, name) {
-  const a = Object.hasOwn(config.apps, name) ? config.apps[name] : null;
+  const key = entryKey(config.apps, name);
+  const a = key === null ? null : config.apps[key];
   return {
+    audience_key: key ?? name,
     enabled: a ? a.enabled === true : true,
     allowlist: new Set(a?.allowlist_dids ?? []),
     // AI jobs at once per player: the config's `ai_slots` (a whole number 1 to the ceiling; anything else is 1,
@@ -36422,7 +36430,7 @@ function createPlatform(deps) {
     if (!settings.enabled) return failure(410, "closed");
     if (settings.audience) {
       try {
-        settings = withAudience(settings, settings.audience, await loadAudience(db, clock, app));
+        settings = withAudience(settings, settings.audience, await loadAudience(db, clock, settings.audience_key));
       } catch {
         entry.reason = "store_failed";
         return failure(503, "platform unavailable");

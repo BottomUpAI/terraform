@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CEILINGS, appSettings, loadConfig, loadManifest } from "../src/config.mjs";
+import { CEILINGS, appSettings, dataStatus, loadConfig, loadManifest } from "../src/config.mjs";
 import { log } from "../src/log.mjs";
 import { playerPk } from "../src/app.mjs";
 import { rateKey } from "../src/ratelimit.mjs";
@@ -336,6 +336,28 @@ test("appSettings: an app the config names without a cap has the household budge
   assert.deepEqual(appSettings(config, "odd").caps, { app_month_usd: 0, player_day_usd: 0 });
   config.apps["typo"] = { enabled: true, allowlist_dids: [DID_A], caps: { ai_usd_per_app_mnth: 5 } };
   assert.deepEqual(appSettings(config, "typo").caps, { app_month_usd: 0, player_day_usd: 0 });
+});
+
+test("appSettings: the default entry holds for every app the config doesn't name, but never for interview", () => {
+  const config = testConfig();
+  config.apps["default"] = { enabled: true, allowlist_dids: [DID_B], audience: { lists: ["x"] } };
+  const s = appSettings(config, "brand-new");
+  assert.equal(s.audience_key, "default");
+  assert.ok(s.allowlist.has(DID_B));
+  assert.deepEqual(s.audience, { lists: ["x"] });
+  assert.deepEqual(s.caps, { app_month_usd: CEILINGS.app_month_usd, player_day_usd: CEILINGS.player_day_usd });
+  assert.equal(appSettings(config, APP).audience_key, APP);
+  assert.equal(appSettings(config, APP).audience, null);
+  for (const name of ["constructor", "__proto__"]) assert.equal(appSettings(config, name).audience_key, "default");
+  // Switching the default off closes every app on it, its live data too; an app with its own entry stays open.
+  const off = { platform_enabled: true, apps: { default: { enabled: false, allowlist_dids: [] }, named: { enabled: true, allowlist_dids: [] } }, data_registry: true, data_apps: ["brand-new"], data_deny: [] };
+  assert.equal(appSettings(off, "brand-new").enabled, false);
+  assert.equal(dataStatus(off, "brand-new"), "app_disabled");
+  assert.equal(dataStatus(off, "named"), "registry");
+  const page = appSettings(config, "interview");
+  assert.equal(page.allowlist.size, 0);
+  assert.equal(page.audience, null);
+  assert.deepEqual(page.caps, { app_month_usd: 0, player_day_usd: 0 });
 });
 
 test("loadConfig caches a good read for 60 s and never caches a failure", async () => {
