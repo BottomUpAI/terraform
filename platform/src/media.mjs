@@ -44,11 +44,12 @@
 // object of its sharedSk in this app, with the moot's ref still resolving in
 // the player's own list now (bsky.mjs resolveRef: blocked, hidden and dropped
 // moots don't) to the moot whose sha256(did)[:16] is in that sharedSk.
-// Anything else is 404.
+// Anything else is 404. ?size=small answers a copy of at most 384 px, drawn again from the pixels (no marks): see thumb.mjs.
 import { createHash } from "node:crypto";
 import { sharedPk } from "./app.mjs";
 import { resolveRef } from "./bsky.mjs";
 import { failure, readCapped } from "./http.mjs";
+import { shrinkPng } from "./thumb.mjs";
 
 export const AVATAR_HOST = "cdn.bsky.app";
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
@@ -220,9 +221,19 @@ export async function refreshShared(deps, app, sk, until) {
   return out;
 }
 
+// What a browser may keep of a picture: this player's own browser only (private), a week, no asking again.
+// An id's picture never changes: an id is one job's, its object is written once, and a shared object is only
+// written again after it was lost, which can't happen while a media# item of any player still points at it (their
+// 30 days run from a use, and a use also renews the object). Hiding, erasing and signing out refuse the id here
+// (404 or 401, never kept: failure() says no-store), and the page only learns an id from /ai/run, which refuses too.
+// The edge must pass this header on: build.tf's /_platform/v1/media/* behavior (the rest of /_platform/* says no-store).
+export const MEDIA_CACHE = "private, max-age=604800, immutable";
+
 async function getMedia(req, deps) {
   const id = req.params.id;
   if (!MEDIA_ID_RE.test(id)) return failure(404, "not found");
+  // ?size=small: a copy of at most 384 px (thumb.mjs) for lists and play; the original is what is saved.
+  if (req.query.size !== undefined && req.query.size !== "small") return failure(400, "bad request");
   const item = await deps.db.get(req.player.pk, mediaSk(id));
   if (!item) return failure(404, "not found");
   if (item.shared !== undefined) {
@@ -243,7 +254,7 @@ async function getMedia(req, deps) {
     if (err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404) return failure(404, "not found");
     return failure(503, "platform unavailable");
   }
-  return { status: 200, headers: { "content-type": "image/png", "cache-control": "private, max-age=3600" }, body: png };
+  return { status: 200, headers: { "content-type": "image/png", "cache-control": MEDIA_CACHE }, body: (req.query.size && shrinkPng(png)) || png };
 }
 
 /** Registers GET /_platform/v1/media/:id (a signed-in call). */

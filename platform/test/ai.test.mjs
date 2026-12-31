@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { crc32, deflateSync } from "node:zlib";
 import { readFileSync } from "node:fs";
 import { playerPk } from "../src/app.mjs";
 import { dynamoDb, memoryDb } from "../src/db.mjs";
@@ -11,7 +12,7 @@ import { fakeDocClient } from "./fake-doc-client.mjs";
 import { MOOTS_SK, ME_SK, POSTS_SK, dropOnly, dropStale, refreshOwn } from "../src/bsky.mjs";
 import { purgeApp } from "../scripts/purge-app.mjs";
 import { FUNCTION_TIMEOUT_SECONDS, LOCK_SECONDS, LOCK_SK, MOTIF_INSTRUCTION, SAFETY_RULES, START_BY_SECONDS, THEMES_INSTRUCTION } from "../src/ai.mjs";
-import { avatarCid, avatarReader, sharedSk } from "../src/media.mjs";
+import { MEDIA_CACHE, avatarCid, avatarReader, sharedSk } from "../src/media.mjs";
 import { REASONING_ROOM, openaiApi, openaiKey, reasoningEffort, textFailure, textLimits } from "../src/openai.mjs";
 import { TRIPPED_KEY } from "../src/meter.mjs";
 import { APP, BUCKET, DID_A, DID_B, ENV, SAME_SITE, fixedClock, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
@@ -122,7 +123,7 @@ async function aiPlatform({ makeDb, manifest = MANIFEST, key = "sk-test-not-a-re
   };
   await seed();
   const run = (b, c = cookies) => p.platform.handle(request({ method: "POST", path: "/_platform/v1/ai/run", headers: SAME_SITE, cookies: c, body: JSON.stringify(b) }));
-  const get = (path, c = cookies, headers = {}) => p.platform.handle(request({ path, cookies: c, headers }));
+  const get = (path, c = cookies, headers = {}, query = {}) => p.platform.handle(request({ path, cookies: c, headers, query }));
   const drain = async () => {
     while (lambda.events.length) await p.platform.work(lambda.events.shift());
   };
@@ -286,6 +287,9 @@ test("second job while one runs is 429", async (t) => {
   assert.equal((await p.run({ recipe: "sign" }, b)).status, 202);
 });
 
+// What a run answers for a finished picture: its job, and the path of the picture (so a page needn't poll).
+const withMedia = (job) => ({ job, media: `/_platform/v1/media/${job}` });
+
 test("reuse within 30 days costs nothing", async (t) => {
   quietly(t);
   const p = await aiPlatform();
@@ -301,7 +305,7 @@ test("reuse within 30 days costs nothing", async (t) => {
 
   const again = await p.run(ask);
   assert.equal(again.status, 200);
-  assert.deepEqual(body(again), { job });
+  assert.deepEqual(body(again), withMedia(job));
   assert.equal(await p.spent(), spend);
   assert.equal(p.openai.calls.length, calls);
   assert.equal(p.lambda.events.length, 0);
@@ -318,7 +322,7 @@ test("reuse within 30 days costs nothing", async (t) => {
   await p.seed();
   const c10 = await signIn(p.db, p.clock, { cookie: "cookie-later" });
   const later = await p.run(ask, c10);
-  assert.deepEqual(body(later), { job });
+  assert.deepEqual(body(later), withMedia(job));
   assert.equal(later.status, 200);
   const key = `media/${APP}/${hash16(DID_A)}/${job}.png`;
   assert.deepEqual(p.s3.copies, [key]);
@@ -331,7 +335,7 @@ test("reuse within 30 days costs nothing", async (t) => {
   p.clock.advance(DAY / 2);
   await p.seed();
   const c10h = await signIn(p.db, p.clock, { cookie: "cookie-10h" });
-  assert.deepEqual(body(await p.run(ask, c10h)), { job });
+  assert.deepEqual(body(await p.run(ask, c10h)), withMedia(job));
   assert.equal(p.s3.copies.length, 1);
   // Day 35 (past the 31 days from creation, within 31 of the day-10 copy): still
   // the same creature, free, and copied again.
@@ -340,7 +344,7 @@ test("reuse within 30 days costs nothing", async (t) => {
   const c35 = await signIn(p.db, p.clock, { cookie: "cookie-latest" });
   const day35 = await p.run(ask, c35);
   assert.equal(day35.status, 200);
-  assert.deepEqual(body(day35), { job });
+  assert.deepEqual(body(day35), withMedia(job));
   assert.deepEqual(p.s3.copies, [key, key]);
   assert.equal(p.openai.calls.length, calls);
   // Past 30 days without a use it is made again.
@@ -1095,10 +1099,10 @@ test("shared: made once, and a second player's run is a free hit", async (t) => 
   assert.deepEqual(body(await p.getB(`/_platform/v1/ai/jobs/${jobB}`)), { status: "done", media: `/_platform/v1/media/${jobB}` });
   const media = await p.getB(`/_platform/v1/media/${jobB}`);
   assert.equal(media.status, 200);
-  assert.equal(media.headers["cache-control"], "private, max-age=3600");
+  assert.equal(media.headers["cache-control"], MEDIA_CACHE);
   assert.ok(media.body.equals(PNG));
   // B's own later run is B's own reuse of that job.
-  assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), { job: jobB });
+  assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), withMedia(jobB));
   // AI off does not stop a hit.
   p.ssm.params[ENV.OPENAI_KEY_PARAM] = "unset";
   await p.db.delete(PB, (await p.db.query(PB, { skPrefix: "gen#" }))[0].sk);
@@ -1130,8 +1134,8 @@ test("shared: a new avatar makes a new creature for every player, their own reus
   assert.equal((await p.db.get(PB, `media#${body(waitB).job}`)).key, newKey, "the same creature for both");
   assert.equal(editCalls(p.openai).length, 2);
   // From then on both reuse the new one.
-  assert.deepEqual(body(await p.run({ recipe: "portrait", ref: MOOT.ref })), { job: body(again).job });
-  assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), { job: body(waitB).job });
+  assert.deepEqual(body(await p.run({ recipe: "portrait", ref: MOOT.ref })), withMedia(body(again).job));
+  assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), withMedia(body(waitB).job));
 });
 
 test("shared: a new image model or quality makes a new creature, and a reuse refreshes the shared item", async (t) => {
@@ -1143,7 +1147,7 @@ test("shared: a new image model or quality makes a new creature, and a reuse ref
   p.clock.advance(10 * DAY);
   await p.seed();
   const c = await signIn(p.db, p.clock, { cookie: "cookie-a-10" });
-  assert.deepEqual(body(await p.run({ recipe: "portrait", ref: MOOT.ref }, c)), { job: first });
+  assert.deepEqual(body(await p.run({ recipe: "portrait", ref: MOOT.ref }, c)), withMedia(first));
   assert.equal((await sharedItems(p))[0].expires_at, p.clock.now() + 30 * DAY);
   assert.equal((await p.db.get(p.pk, `media#${first}`)).expires_at, p.clock.now() + 30 * DAY);
   // One copy of the object, by the shared item's rule (not one per item).
@@ -1293,7 +1297,7 @@ test("shared: a run while the image is being made waits, and is never charged", 
   assert.equal((await p.getB(`/_platform/v1/media/${jobB}`)).status, 200);
   assert.equal(await spentB(p), 0);
   // B's next run reuses B's job.
-  assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), { job: jobB });
+  assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), withMedia(jobB));
 });
 
 test("shared: losing the claim gives the lock and the reserve back", async (t) => {
@@ -2165,7 +2169,7 @@ test("me: the player's own picture is the one their moots see, made once", async
   assert.equal(png.status, 200);
   assert.ok(png.body.equals(PNG));
   // B's own reuse is free too, and a second run is the same job.
-  assert.deepEqual(body(await meRun(p)), { job: jobB });
+  assert.deepEqual(body(await meRun(p)), withMedia(jobB));
 });
 
 test("me: made first for the player, a moot who plays gets it free", async (t) => {
@@ -2292,4 +2296,111 @@ test("a shared key is pinned: the same moot, recipe hash and avatar always give 
     sharedSk({ recipe: "moth", recipeHash: "0123456789abcdef", did: DID_A, cid: "bafkreiabcdefghijklmnopqrstuvwxyz234567" }),
     "shared#moth#0123456789abcdef#693c5d2d2f93d841#bafkreiabcdefghijklmnopqrstuvwxyz234567",
   );
+});
+
+// --- a finished picture comes quickly and is kept by the browser ------------------
+
+// A real 800 x 800 RGBA PNG (the other tests' PNG is a signature and a few bytes).
+const realPng = (() => {
+  const w = 800, ihdr = Buffer.alloc(13), rows = Buffer.alloc((w * 4 + 1) * w, 0x40);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(w, 4); ihdr[8] = 8; ihdr[9] = 6;
+  for (let y = 0; y < w; y++) rows[y * (w * 4 + 1)] = 0;
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4), crc = Buffer.alloc(4), b = Buffer.concat([Buffer.from(type), data]);
+    len.writeUInt32BE(data.length); crc.writeUInt32BE(crc32(b));
+    return Buffer.concat([len, b, crc]);
+  };
+  return Buffer.concat([PNG.subarray(0, 8), chunk("IHDR", ihdr), chunk("tEXt", Buffer.from("Comment\0marks")), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
+})();
+const pngWidth = (buf) => buf.readUInt32BE(16);
+
+test("a finished picture: the run answers 200 with its path; the same id every time, kept a week, a small copy for the asking", async (t) => {
+  quietly(t);
+  const p = await refPlatform();
+  const first = await p.run({ recipe: "portrait", ref: MOOT.ref });
+  assert.equal(first.status, 202);
+  assert.deepEqual(body(first), { job: body(first).job }, "a new job has no path yet");
+  await p.drain();
+  const job = body(first).job;
+  const key = (await p.db.get(p.pk, `media#${job}`)).key;
+  p.s3.objects[`${BUCKET}/${key}`] = realPng;
+
+  const again = await p.run({ recipe: "portrait", ref: MOOT.ref });
+  assert.equal(again.status, 200);
+  assert.deepEqual(body(again), withMedia(job), "the very job and path the first poll gave");
+  assert.deepEqual(body(await p.get(`/_platform/v1/ai/jobs/${job}`)), { status: "done", media: body(again).media });
+
+  const big = await p.get(body(again).media);
+  assert.equal(big.status, 200);
+  assert.equal(big.headers["cache-control"], "private, max-age=604800, immutable");
+  assert.equal(big.headers["content-type"], "image/png");
+  assert.ok(big.body.equals(realPng), "the original, byte for byte, marks and all");
+  const small = await p.get(`${body(again).media}`, p.cookies, {}, { size: "small" });
+  assert.equal(small.status, 200);
+  assert.equal(small.headers["cache-control"], big.headers["cache-control"]);
+  assert.equal(pngWidth(small.body), 384);
+  assert.ok(small.body.length < big.body.length);
+  assert.ok(!small.body.includes("marks"), "a copy drawn again carries none of the original's text chunks");
+  assert.ok((await p.get(body(again).media)).body.equals(realPng), "the original is still the original afterwards");
+  // Not a size we make: refused, and not kept.
+  for (const size of ["big", "", "384", "small,", "SMALL"]) {
+    const bad = await p.get(body(again).media, p.cookies, {}, { size });
+    assert.equal(bad.status, 400, JSON.stringify(size));
+    assert.equal(bad.headers["cache-control"], "no-store");
+  }
+  // A picture the reader can't take (the other tests' bytes) comes back whole.
+  p.s3.objects[`${BUCKET}/${key}`] = PNG;
+  assert.ok((await p.get(body(again).media, p.cookies, {}, { size: "small" })).body.equals(PNG));
+});
+
+test("a second player's free hit has its own path, and it is not served to the first, nor the first's to the second", async (t) => {
+  quietly(t);
+  const p = await refPlatform();
+  const job = body(await p.run({ recipe: "portrait", ref: MOOT.ref })).job;
+  await p.drain();
+  const hit = await p.runB({ recipe: "portrait", ref: MOOT.ref });
+  assert.equal(hit.status, 200);
+  const b = body(hit);
+  assert.notEqual(b.job, job);
+  assert.equal(b.media, `/_platform/v1/media/${b.job}`);
+  assert.equal((await p.getB(b.media)).status, 200);
+  assert.equal((await p.get(b.media)).status, 404, "A can't read B's path");
+  assert.equal((await p.getB(`/_platform/v1/media/${job}`)).status, 404, "nor B's A's");
+  assert.deepEqual(body(await p.runB({ recipe: "portrait", ref: MOOT.ref })), b, "and B's next run is B's same path");
+});
+
+test("a finished text answers 200 with its job only; a recipe with no picture gives no path", async (t) => {
+  quietly(t);
+  const p = await aiPlatform();
+  const job = body(await p.run({ recipe: "sign" })).job;
+  await p.drain();
+  const again = await p.run({ recipe: "sign" });
+  assert.equal(again.status, 200);
+  assert.deepEqual(body(again), { job });
+});
+
+test("hide, erase and sign-out still stop a picture, and what they refuse is never kept by a browser", async (t) => {
+  quietly(t);
+  for (const how of ["hide", "erase", "signout"]) {
+    const p = await refPlatform();
+    const job = body(await p.run({ recipe: "portrait", ref: MOOT.ref })).job;
+    await p.drain();
+    const again = body(await p.run({ recipe: "portrait", ref: MOOT.ref }));
+    assert.equal(again.media, `/_platform/v1/media/${job}`, how);
+    assert.equal((await p.get(again.media)).status, 200, how);
+    const act = {
+      hide: () => p.platform.handle(request({ method: "POST", path: `/_platform/v1/bsky/moots/${MOOT.ref}/hide`, headers: SAME_SITE, cookies: p.cookies })),
+      erase: () => p.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: p.cookies })),
+      signout: () => p.platform.handle(request({ method: "POST", path: "/_platform/v1/auth/logout", headers: SAME_SITE, cookies: p.cookies })),
+    }[how];
+    assert.equal((await act()).status, 204, how);
+    for (const query of [{}, { size: "small" }]) {
+      const gone = await p.get(again.media, p.cookies, {}, query);
+      assert.ok(gone.status === 404 || gone.status === 401, `${how}: ${gone.status}`);
+      assert.equal(gone.headers["cache-control"], "no-store", how);
+      assert.ok(!gone.body.includes("PNG"), how);
+    }
+    if (how === "hide") assert.equal((await p.run({ recipe: "portrait", ref: MOOT.ref })).status, 404, "the page can't learn the path again");
+    if (how === "signout") assert.equal((await p.run({ recipe: "portrait", ref: MOOT.ref })).status, 401);
+  }
 });
