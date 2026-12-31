@@ -146,8 +146,13 @@ export async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
   });
 }
 
+// An app the config names, without a cap of its own, gets the ceiling: one household budget holds for all of them, and a
+// per-app number is only for lowering it. A cap that isn't a number is 0, and so is every cap of an app the config doesn't name.
+const CAP_KEYS = new Set(["ai_usd_per_app_month", "ai_usd_per_player_day"]);
 const capOf = (caps, key, ceiling) => {
   const v = caps?.[key];
+  if (caps && Object.keys(caps).some((k) => !CAP_KEYS.has(k))) return 0; // a misspelled cap was meant to lower something
+  if (caps && v === undefined) return ceiling;
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(v, ceiling) : 0;
 };
 
@@ -163,8 +168,8 @@ export function appSettings(config, name) {
     // The audience Nathan's config names, if any (audience.mjs adds the stored people to the allowlist).
     audience: a?.audience ?? null,
     caps: {
-      app_month_usd: capOf(a?.caps, "ai_usd_per_app_month", CEILINGS.app_month_usd),
-      player_day_usd: capOf(a?.caps, "ai_usd_per_player_day", CEILINGS.player_day_usd),
+      app_month_usd: capOf(a ? (a.caps ?? {}) : null, "ai_usd_per_app_month", CEILINGS.app_month_usd),
+      player_day_usd: capOf(a ? (a.caps ?? {}) : null, "ai_usd_per_player_day", CEILINGS.player_day_usd),
     },
   };
 }

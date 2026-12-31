@@ -321,6 +321,23 @@ test("appSettings: config caps, never past the ceilings; an absent app has none"
   }
 });
 
+test("appSettings: an app the config names without a cap has the household budget, not zero", () => {
+  const config = testConfig();
+  const full = { app_month_usd: CEILINGS.app_month_usd, player_day_usd: CEILINGS.player_day_usd };
+  config.apps["plain"] = { enabled: true, allowlist_dids: [DID_A] };
+  config.apps["empty"] = { enabled: true, allowlist_dids: [DID_A], caps: {} };
+  config.apps["one"] = { enabled: true, allowlist_dids: [DID_A], caps: { ai_usd_per_player_day: 2 } };
+  config.apps["zero"] = { enabled: true, allowlist_dids: [DID_A], caps: { ai_usd_per_app_month: 0, ai_usd_per_player_day: 0 } };
+  config.apps["odd"] = { enabled: true, allowlist_dids: [DID_A], caps: { ai_usd_per_app_month: "5", ai_usd_per_player_day: null } };
+  assert.deepEqual(appSettings(config, "plain").caps, full);
+  assert.deepEqual(appSettings(config, "empty").caps, full);
+  assert.deepEqual(appSettings(config, "one").caps, { app_month_usd: CEILINGS.app_month_usd, player_day_usd: 2 });
+  assert.deepEqual(appSettings(config, "zero").caps, { app_month_usd: 0, player_day_usd: 0 });
+  assert.deepEqual(appSettings(config, "odd").caps, { app_month_usd: 0, player_day_usd: 0 });
+  config.apps["typo"] = { enabled: true, allowlist_dids: [DID_A], caps: { ai_usd_per_app_mnth: 5 } };
+  assert.deepEqual(appSettings(config, "typo").caps, { app_month_usd: 0, player_day_usd: 0 });
+});
+
 test("loadConfig caches a good read for 60 s and never caches a failure", async () => {
   const clock = fixedClock();
   const ssm = fakeSsm({ [ENV.CONFIG_PARAM]: new Error("down") });

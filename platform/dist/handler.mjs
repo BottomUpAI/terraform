@@ -20438,8 +20438,11 @@ async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
     }
   });
 }
+var CAP_KEYS = /* @__PURE__ */ new Set(["ai_usd_per_app_month", "ai_usd_per_player_day"]);
 var capOf = (caps, key, ceiling) => {
   const v = caps?.[key];
+  if (caps && Object.keys(caps).some((k) => !CAP_KEYS.has(k))) return 0;
+  if (caps && v === void 0) return ceiling;
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(v, ceiling) : 0;
 };
 function appSettings(config, name) {
@@ -20453,8 +20456,8 @@ function appSettings(config, name) {
     // The audience Nathan's config names, if any (audience.mjs adds the stored people to the allowlist).
     audience: a?.audience ?? null,
     caps: {
-      app_month_usd: capOf(a?.caps, "ai_usd_per_app_month", CEILINGS.app_month_usd),
-      player_day_usd: capOf(a?.caps, "ai_usd_per_player_day", CEILINGS.player_day_usd)
+      app_month_usd: capOf(a ? a.caps ?? {} : null, "ai_usd_per_app_month", CEILINGS.app_month_usd),
+      player_day_usd: capOf(a ? a.caps ?? {} : null, "ai_usd_per_player_day", CEILINGS.player_day_usd)
     }
   };
 }
