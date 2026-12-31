@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { CEILINGS, appSettings, dataStatus, loadConfig, loadManifest } from "../src/config.mjs";
-import { log, setLogKey } from "../src/log.mjs";
+import { REASONS, log, setLogKey } from "../src/log.mjs";
 import { playerPk } from "../src/app.mjs";
 import { rateKey } from "../src/ratelimit.mjs";
 import {
@@ -440,4 +441,16 @@ test("loadManifest validates and caches for 60 s", async () => {
   assert.equal(s3.calls, 1);
   assert.equal(await loadManifest(s3, "other-app", clock, BUCKET), null);
   assert.equal(await loadManifest(s3, "../x", clock, BUCKET), null);
+});
+
+test("the metric filters in apps.tf count words the platform really logs (the three counted outcomes)", () => {
+  const tf = readFileSync(new URL("../../apps.tf", import.meta.url), "utf8");
+  const source = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
+  for (const [word, metric, file] of [["login_refused", "LoginRefused", "auth.mjs"], ["login_allowed", "LoginAllowed", "auth.mjs"], ["ai_failed", "PictureFailed", "ai.mjs"]]) {
+    assert.ok(tf.includes(`pattern        = "\\"${word}\\""`), `${word} is a filter pattern`);
+    assert.ok(tf.includes(`name          = "${metric}"`), metric);
+    assert.ok(source(file).includes(`"${word}"`), `${file} logs ${word}`);
+    assert.ok(!REASONS.has(word), "a reason code must not look like a counted outcome");
+  }
+  assert.ok(source("app.mjs").includes('new Set(["login_refused", "login_allowed"])'));
 });
