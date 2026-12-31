@@ -156,10 +156,20 @@ const capOf = (caps, key, ceiling) => {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(v, ceiling) : 0;
 };
 
-/** One app's settings. An app the config doesn't name is on, invites no one and may spend nothing. */
+// The entry that holds for every app the config doesn't name: who may play, and what it may spend.
+export const DEFAULT_APP = "default";
+// Apps that never take it: without an entry of their own they invite no one. `interview` files builds in Nathan's name.
+const OWN_ENTRY_ONLY = new Set(["interview"]);
+
+/**
+ * One app's settings: its own entry, else the `default` entry, else on, inviting no one and spending nothing.
+ * `audience_key` is the app whose stored audience holds (audience.mjs): one list serves every app on the default.
+ */
 export function appSettings(config, name) {
-  const a = Object.hasOwn(config.apps, name) ? config.apps[name] : null;
+  const key = Object.hasOwn(config.apps, name) ? name : OWN_ENTRY_ONLY.has(name) || !Object.hasOwn(config.apps, DEFAULT_APP) ? null : DEFAULT_APP;
+  const a = key === null ? null : config.apps[key];
   return {
+    audience_key: key ?? name,
     enabled: a ? a.enabled === true : true,
     allowlist: new Set(a?.allowlist_dids ?? []),
     // AI jobs at once per player: the config's `ai_slots` (a whole number 1 to the ceiling; anything else is 1,

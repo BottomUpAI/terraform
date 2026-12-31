@@ -338,6 +338,23 @@ test("appSettings: an app the config names without a cap has the household budge
   assert.deepEqual(appSettings(config, "typo").caps, { app_month_usd: 0, player_day_usd: 0 });
 });
 
+test("appSettings: the default entry holds for every app the config doesn't name, but never for interview", () => {
+  const config = testConfig();
+  config.apps["default"] = { enabled: true, allowlist_dids: [DID_B], audience: { lists: ["x"] } };
+  const s = appSettings(config, "brand-new");
+  assert.equal(s.audience_key, "default");
+  assert.ok(s.allowlist.has(DID_B));
+  assert.deepEqual(s.audience, { lists: ["x"] });
+  assert.deepEqual(s.caps, { app_month_usd: CEILINGS.app_month_usd, player_day_usd: CEILINGS.player_day_usd });
+  assert.equal(appSettings(config, APP).audience_key, APP);
+  assert.equal(appSettings(config, APP).audience, null);
+  for (const name of ["constructor", "__proto__"]) assert.equal(appSettings(config, name).audience_key, "default");
+  const page = appSettings(config, "interview");
+  assert.equal(page.allowlist.size, 0);
+  assert.equal(page.audience, null);
+  assert.deepEqual(page.caps, { app_month_usd: 0, player_day_usd: 0 });
+});
+
 test("loadConfig caches a good read for 60 s and never caches a failure", async () => {
   const clock = fixedClock();
   const ssm = fakeSsm({ [ENV.CONFIG_PARAM]: new Error("down") });

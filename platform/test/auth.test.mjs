@@ -1218,6 +1218,22 @@ test("a person in the stored audience can sign in end to end; everyone else is t
   assert.equal(p.oauth.authorized.length, 1, "nothing started for the stranger");
 });
 
+test("an app the config doesn't name takes the default entry's guests; the interview page never does", async (t) => {
+  quietly(t);
+  const apps = { default: { enabled: true, allowlist_dids: [DID_A], audience: { lists: [AUD_LIST] } } };
+  const p = authPlatform({ config: testConfig({ apps }), oauth: fakeOAuth({ did: DID_B }) });
+  await p.db.put({ pk: "audience#default", sk: "members", dids: [DID_B], count: 1 });
+  const r = await loginAndCallback(p, "player-b.test");
+  assert.equal(r.status, 302);
+  assert.ok(sessionCookie(r));
+  const no = await p.platform.handle(request({ path: LOGIN, query: { handle: "stranger.test" }, headers: { accept: "application/json" } }));
+  assert.equal(no.status, 403);
+  // An entry of its own is the whole answer: nothing is added from the default.
+  const own = authPlatform({ config: testConfig({ apps: { ...apps, [APP]: { enabled: true, allowlist_dids: [DID_A] } } }), oauth: fakeOAuth({ did: DID_B }) });
+  await own.db.put({ pk: "audience#default", sk: "members", dids: [DID_B], count: 1 });
+  assert.equal((await own.platform.handle(request({ path: LOGIN, query: { handle: "player-b.test" }, headers: { accept: "application/json" } }))).status, 403);
+});
+
 test("the callback checks the audience again for the DID that really signed in", async (t) => {
   quietly(t);
   // The browser started as the invited DID_A, but Bluesky signed in DID_B, who is not in the audience.

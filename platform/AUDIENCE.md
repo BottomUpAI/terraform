@@ -1,6 +1,6 @@
 # An app's audience: who may play
 
-Nathan, Dec 23: "In general, I would like anyone from the Simcluster on Bluesky to be able to play." An app's **audience** adds people to its allowlist from public Bluesky lists, starter packs and the mutuals of an account he names. It is set only by his config (`APPS_CONFIG`, `apps.<name>.audience`) and never by an app's manifest (`app.json` has no such field, and the builder refuses unknown keys). A new app still admits no one.
+Nathan, Dec 23: "In general, I would like anyone from the Simcluster on Bluesky to be able to play." An app's **audience** adds people to its allowlist from public Bluesky lists, starter packs and the mutuals of an account he names. It is set only by his config (`APPS_CONFIG`, `apps.<name>.audience`) and never by an app's manifest (`app.json` has no such field, and the builder refuses unknown keys). A new app takes the `default` entry (`ATTENDED.md`, "A new app").
 
 Nothing here has been run against Bluesky or AWS by the council. The steps for a person at a terminal are at the end.
 
