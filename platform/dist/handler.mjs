@@ -19778,7 +19778,7 @@ var require_undici_v6 = __commonJS({
 import { randomBytes as randomBytes6 } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 
@@ -20085,14 +20085,14 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
     } else if (itemBytes([...denied]) > MAX_ITEM_BYTES) {
       blocksTrouble = ["failed", "audience_too_big", { denied: denied.size }];
     } else {
-      const kept2 = new Set(denied);
+      const kept3 = new Set(denied);
       let freed = 0;
       if (!unblock && prevDenied?.sig === blocksSig(spec) && Array.isArray(prevDenied.dids)) {
-        for (const d of prevDenied.dids) if (!kept2.has(d)) kept2.add(d), freed++;
+        for (const d of prevDenied.dids) if (!kept3.has(d)) kept3.add(d), freed++;
       }
-      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(kept2), count: kept2.size, sig: blocksSig(spec), built_at: at });
-      deniedCount = kept2.size;
-      if (freed > 0) blocksTrouble = ["held", "audience_shrunk", { denied: kept2.size, denied_would_free: freed }];
+      await db.put({ pk: audiencePk(app), sk: DENIED_SK, dids: sorted(kept3), count: kept3.size, sig: blocksSig(spec), built_at: at });
+      deniedCount = kept3.size;
+      if (freed > 0) blocksTrouble = ["held", "audience_shrunk", { denied: kept3.size, denied_would_free: freed }];
       deniedHeld = blocksTrouble;
       blocksTrouble = null;
     }
@@ -20805,9 +20805,9 @@ function excludedMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSec
   }
   return out;
 }
-async function dropStale(db, s3, app, did, kept2, bucket) {
-  const keptRefs = new Set(kept2.map((m) => m.ref));
-  const keptMotifs = new Set(kept2.map((m) => `motif#${sha16(m.did)}`));
+async function dropStale(db, s3, app, did, kept3, bucket) {
+  const keptRefs = new Set(kept3.map((m) => m.ref));
+  const keptMotifs = new Set(kept3.map((m) => `motif#${sha16(m.did)}`));
   return dropWhere(db, s3, app, did, bucket, (ref) => !keptRefs.has(ref), (sk) => !keptMotifs.has(sk));
 }
 async function dropOnly(db, s3, app, did, gone, bucket) {
@@ -21089,8 +21089,6 @@ function shrinkPng(png, side = SMALL_SIDE) {
 var AVATAR_HOST = "cdn.bsky.app";
 var MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 var MAX_MEDIA_BYTES = 4 * 1024 * 1024;
-var MEDIA_RETAIN_SECONDS = 30 * 86400;
-var MEDIA_COPY_AFTER_SECONDS = 86400;
 var MEDIA_ID_RE = /^[0-9a-f]{32}$/;
 var AVATAR_TIMEOUT_MS = 1e4;
 var MAX_HOPS = 3;
@@ -21171,21 +21169,22 @@ async function storeMedia({ db, s3, clock, env }, { app, did, pk, id, ref, recip
   const key = mediaKey(app, did, id);
   await s3.putObject(env.BUCKET, key, png, "image/png");
   const now2 = clock.now();
-  await db.put({ pk, sk: mediaSk(id), ref, key, recipe, stored_at: now2, expires_at: now2 + MEDIA_RETAIN_SECONDS });
+  await db.put({ pk, sk: mediaSk(id), ref, key, recipe, stored_at: now2 });
   return key;
 }
-async function touchObject({ s3, clock, env }, item) {
-  const now2 = clock.now();
-  const storedAt = Number.isFinite(item.stored_at) ? item.stored_at : 0;
-  if (now2 - storedAt <= MEDIA_COPY_AFTER_SECONDS) return storedAt;
+var kept = ({ expires_at, ...rest }) => rest;
+var keep = async (db, item) => {
+  if (item.expires_at !== void 0) await db.put(kept(item));
+};
+async function objectThere({ s3, env }, key) {
   if (!env.BUCKET) throw new Error("no bucket");
   try {
-    await s3.copyObject(env.BUCKET, item.key);
+    await s3.headObject(env.BUCKET, key);
+    return true;
   } catch (err) {
-    if (err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404) return null;
+    if (err?.name === "NoSuchKey" || err?.name === "NotFound" || err?.$metadata?.httpStatusCode === 404) return false;
     throw err;
   }
-  return now2;
 }
 async function storeSharedMedia({ s3, env }, { app, sk, png }) {
   if (!env.BUCKET) throw new Error("no bucket");
@@ -21193,26 +21192,22 @@ async function storeSharedMedia({ s3, env }, { app, sk, png }) {
   await s3.putObject(env.BUCKET, key, png, "image/png");
   return key;
 }
-async function refreshMedia(deps, pk, id, until) {
+async function refreshMedia(deps, pk, id) {
   const item = await deps.db.get(pk, mediaSk(id));
-  if (!item || typeof item.key !== "string") return false;
-  const storedAt = await touchObject(deps, item);
-  if (storedAt === null) return false;
-  await deps.db.put({ ...item, stored_at: storedAt, expires_at: until });
+  if (!item || typeof item.key !== "string" || !await objectThere(deps, item.key)) return false;
+  await keep(deps.db, item);
   return true;
 }
-async function refreshShared(deps, app, sk, until) {
+async function refreshShared(deps, app, sk) {
   const pk = sharedPk(app);
   const item = await deps.db.get(pk, sk);
   if (item?.status !== "done" || item.media_key !== sharedMediaKey(app, sk)) return null;
-  const storedAt = await touchObject(deps, { ...item, key: item.media_key });
-  if (storedAt === null) {
+  if (!await objectThere(deps, item.media_key)) {
     await deps.db.delete(pk, sk);
     return null;
   }
-  const out = { ...item, stored_at: storedAt, expires_at: until };
-  await deps.db.put(out);
-  return out;
+  await keep(deps.db, item);
+  return item;
 }
 var MEDIA_CACHE = "private, max-age=129600";
 async function getMedia(req, deps) {
@@ -21293,7 +21288,7 @@ function checkOps(ops) {
     if (seen.has(id)) throw new Error("addWithCaps: two ops on the same item");
     seen.add(id);
     const add = op.add ?? {};
-    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0) throw new TypeError("addWithCaps: each op needs an add or a set");
+    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0 && (op.unset ?? []).length === 0) throw new TypeError("addWithCaps: each op needs an add, a set or an unset");
     for (const [f, v] of Object.entries(add)) {
       if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
       if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
@@ -21304,6 +21299,9 @@ function checkOps(ops) {
     }
     for (const f of Object.keys(op.set ?? {})) {
       if (f === "pk" || f === "sk" || f in add) throw new TypeError(`addWithCaps: cannot set ${f}`);
+    }
+    for (const f of op.unset ?? []) {
+      if (f === "pk" || f === "sk" || f in add || f in (op.set ?? {})) throw new TypeError(`addWithCaps: cannot unset ${f}`);
     }
   }
 }
@@ -21364,7 +21362,7 @@ function dynamoDb({ client, table, clock, sleep: sleep2 = sleepMs, random = Math
     checkKey(pk, sk);
     await client.send(new DeleteCommand({ TableName: table, Key: { pk, sk } }));
   }
-  async function deletePartition(pk, { keep } = {}) {
+  async function deletePartition(pk, { keep: keep2 } = {}) {
     checkKey(pk, "x");
     let count = 0;
     let start;
@@ -21379,7 +21377,7 @@ function dynamoDb({ client, table, clock, sleep: sleep2 = sleepMs, random = Math
         ExclusiveStartKey: start
       }));
       start = r.LastEvaluatedKey;
-      const keys2 = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
+      const keys2 = (r.Items ?? []).filter(({ sk }) => !keep2?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
       for (let i = 0; i < keys2.length; i += 25) {
         let pending = keys2.slice(i, i + 25).map((Key2) => ({ DeleteRequest: { Key: Key2 } }));
         for (let attempt = 0; pending.length > 0; attempt++) {
@@ -21401,6 +21399,7 @@ function dynamoDb({ client, table, clock, sleep: sleep2 = sleepMs, random = Math
       const values = {};
       const adds = [];
       const sets = [];
+      const removes = [];
       const conds = [];
       let n = 0;
       for (const [f, v] of Object.entries(op.add ?? {})) {
@@ -21420,12 +21419,18 @@ function dynamoDb({ client, table, clock, sleep: sleep2 = sleepMs, random = Math
         values[`:s${i}`] = v;
         sets.push(`#s${i} = :s${i}`);
       }
+      for (const f of op.unset ?? []) {
+        const i = n++;
+        names[`#r${i}`] = f;
+        removes.push(`#r${i}`);
+      }
       if (op.exists === true) {
         names["#pk"] = "pk";
         conds.unshift("attribute_exists(#pk)");
       }
       const update = { TableName: table, Key: { pk: op.pk, sk: op.sk }, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
-      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : ""].filter(Boolean).join(" ");
+      if (Object.keys(values).length === 0) delete update.ExpressionAttributeValues;
+      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : "", removes.length ? `REMOVE ${removes.join(", ")}` : ""].filter(Boolean).join(" ");
       if (conds.length) update.ConditionExpression = conds.join(" AND ");
       items.push({ Update: update });
     }
@@ -21979,23 +21984,28 @@ async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   if (!item || typeof item.job !== "string" || !MEDIA_ID_RE.test(item.job)) return null;
   const job = await db.get(pk, jobSk(item.job));
   if (!job || job.status !== "done") return null;
-  const until = now(deps) + RETAIN_SECONDS;
+  const picture = typeof job.media === "string";
   if (shared) {
-    const media = typeof job.media === "string" ? await db.get(pk, mediaSk(job.media)) : null;
+    const media = picture ? await db.get(pk, mediaSk(job.media)) : null;
     if (media?.shared !== shared) return null;
-    const hit = await refreshShared(deps, app, shared, until);
-    if (hit) await db.put({ ...media, stored_at: hit.stored_at ?? media.stored_at, expires_at: until });
-    else if (!await refreshMedia(deps, pk, job.media, until)) return null;
-  } else if (job.media && !await refreshMedia(deps, pk, job.media, until)) return null;
-  await db.put({ ...job, expires_at: until });
-  await db.put({ ...item, expires_at: until });
+    if (await refreshShared(deps, app, shared)) await keep(db, media);
+    else if (!await refreshMedia(deps, pk, job.media)) return null;
+  } else if (picture && !await refreshMedia(deps, pk, job.media)) return null;
+  if (picture) {
+    await keep(db, job);
+    await keep(db, item);
+  } else {
+    const until = now(deps) + RETAIN_SECONDS;
+    await db.put({ ...job, expires_at: until });
+    await db.put({ ...item, expires_at: until });
+  }
   return { job: item.job, ...typeof job.media === "string" ? { media: `/_platform/v1/media/${job.media}` } : {} };
 }
 var sharedRecipeHash = (recipe, env) => sha163(JSON.stringify([recipe.template, recipe.kind, recipe.size, env.IMAGE_QUALITY, env.IMAGE_MODEL, recipe.reference ?? null, ...recipe.background ? [recipe.background] : []]));
 var sharedKeyFor = (name, recipe, moot, env) => sharedSk({ recipe: name, recipeHash: sharedRecipeHash(recipe, env), did: moot.did, cid: avatarCid(moot.avatar, moot.did) });
 async function attachShared(db, { pk, id, sk, shared, ref, recipe, gen, t }) {
-  await db.put({ pk, sk: mediaSk(id), ref, key: shared.media_key, shared: sk, recipe, stored_at: shared.stored_at ?? t, expires_at: t + MEDIA_RETAIN_SECONDS });
-  if (gen) await db.put({ pk, sk: gen, job: id, expires_at: t + RETAIN_SECONDS });
+  await db.put({ pk, sk: mediaSk(id), ref, key: shared.media_key, shared: sk, recipe, stored_at: shared.stored_at ?? t });
+  if (gen) await db.put({ pk, sk: gen, job: id });
 }
 async function sharedHit(deps, { pk, sk, shared, name, recipe, ref, params, gen }) {
   const id = newId(deps);
@@ -22013,10 +22023,13 @@ async function sharedHit(deps, { pk, sk, shared, name, recipe, ref, params, gen 
     shared: sk,
     media: id,
     created_at: t,
-    finished_at: t,
-    expires_at: t + RETAIN_SECONDS
+    finished_at: t
   });
   await attachShared(deps.db, { pk, id, sk, shared, ref, recipe: name, gen, t });
+  if (!await deps.db.get(pk, MOOTS_SK) && !await deps.db.get(pk, ME_SK)) {
+    for (const s of [gen, mediaSk(id), jobSk(id)]) if (s) await deps.db.delete(pk, s);
+    return null;
+  }
   return id;
 }
 async function sharedWait(deps, { pk, sk, name, recipe, ref, params, gen }) {
@@ -22084,9 +22097,10 @@ async function runRecipe(req, deps) {
   const reused = await reuse(deps, pk, gen, { app: req.app, shared });
   if (reused) return { status: 200, body: reused };
   if (shared) {
-    const hit = await refreshShared(deps, req.app, shared, now(deps) + RETAIN_SECONDS);
+    const hit = await refreshShared(deps, req.app, shared);
     if (hit) {
       const job = await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen });
+      if (!job) return failure(404, "not found");
       return { status: 200, body: { job, media: `/_platform/v1/media/${job}` } };
     }
     const open = await db.get(sharedPk(req.app), shared);
@@ -22356,17 +22370,19 @@ async function storeShared(deps, { app, pk, id, job, png }) {
   const shared = { media_key: key, stored_at: t };
   const cur = await db.get(sharedPk(app), job.shared);
   if (cur?.status === "pending" && cur.job === id) {
-    await db.put({ pk: sharedPk(app), sk: job.shared, status: "done", job: id, media_key: key, created_at: cur.created_at, stored_at: t, expires_at: t + RETAIN_SECONDS });
+    await db.put({ pk: sharedPk(app), sk: job.shared, status: "done", job: id, media_key: key, created_at: cur.created_at, stored_at: t });
   }
   await attachShared(db, { pk, id, sk: job.shared, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
 }
 async function finish(deps, { pk, id, gen, reservation, status, result = {}, usd, app, did, reason, tokens, retries, quiet = false }) {
   const { db } = deps;
   const t = now(deps);
-  const set = { status, finished_at: t, expires_at: t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS) };
+  const picture = status === "done" && typeof result.media === "string";
+  const set = { status, finished_at: t };
+  if (!picture) set.expires_at = t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS);
   if (typeof result.text === "string") set.text = result.text;
   if (typeof result.media === "string") set.media = result.media;
-  const won = await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, exists: true }]);
+  const won = await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, ...picture ? { unset: ["expires_at"] } : {}, exists: true }]);
   if (!won && await db.get(pk, jobSk(id))) return { gone: false };
   const gone = !won;
   const s = await settle(db, reservation, usd);
@@ -22416,9 +22432,14 @@ async function aiWorker(event, deps) {
   try {
     result = await runJob(tracked, { app, did, pk, id, job, cost });
     const t = now(deps);
-    await tracked.db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
+    await tracked.db.put({ pk, sk: job.gen, job: id, ...typeof result.media === "string" ? {} : { expires_at: t + RETAIN_SECONDS } });
   } catch (err) {
     result = null;
+    try {
+      for (const sk of wrote.sks) if (sk.startsWith("media#")) await db.delete(pk, sk);
+      for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key);
+    } catch {
+    }
     reason = failReason(err);
     tokens = err?.tokens;
   }
@@ -22472,8 +22493,8 @@ async function waitingJob(req, deps, id, job) {
     const moot = await resolveRef(db, pk, job.ref);
     if (m && moot && sha163(moot.did) === m[3]) {
       await attachShared(db, { pk, id, sk, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
-      const set = { status: "done", media: id, shared: sk, finished_at: t, expires_at: t + RETAIN_SECONDS };
-      if (!await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, exists: true }])) {
+      const set = { status: "done", media: id, shared: sk, finished_at: t };
+      if (!await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, unset: ["expires_at"], exists: true }])) {
         const cur = await db.get(pk, jobSk(id));
         if (!cur) {
           await db.delete(pk, mediaSk(id));
@@ -22484,7 +22505,7 @@ async function waitingJob(req, deps, id, job) {
           return { status: 200, body: { status: "failed" } };
         }
       }
-      if (typeof job.gen === "string") await db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
+      if (typeof job.gen === "string") await db.put({ pk, sk: job.gen, job: id });
       return { status: 200, body: { status: "done", media: `/_platform/v1/media/${id}` } };
     }
   } else if (shared?.status === "pending" && t - job.created_at <= LOCK_SECONDS) {
@@ -35526,7 +35547,7 @@ async function closeness(repos, did, found, { now: now2, signal, budgetMs = CLOS
 // src/erase.mjs
 var SESSION_PTR_PREFIX = "session#";
 var clearCookie = () => `${SESSION_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
-var kept = (sk) => sk.startsWith("meter#day#") || sk.startsWith(LOCK_SK);
+var kept2 = (sk) => sk.startsWith("meter#day#") || sk.startsWith(LOCK_SK);
 var sessionPointer = (app, did, cookie, expiresAt) => ({ pk: playerPk(app, did), sk: sessionPk(cookie), expires_at: expiresAt });
 async function eraseAll(db, s3, app, did, { bucket, cookie } = {}) {
   if (!bucket) throw new Error("no bucket");
@@ -35539,7 +35560,7 @@ async function eraseAll(db, s3, app, did, { bucket, cookie } = {}) {
     await s3.deleteObject(bucket, key);
     objects++;
   }
-  const items = await db.deletePartition(pk, { keep: kept });
+  const items = await db.deletePartition(pk, { keep: kept2 });
   const sessions = new Set(pointers.map((p) => p.sk));
   if (typeof cookie === "string" && cookie !== "" && cookie.length <= 512) sessions.add(sessionPk(cookie));
   for (const spk of sessions) {
@@ -36738,11 +36759,9 @@ function awsDeps(env) {
       async putObject(bucket, key, body, contentType) {
         await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType }));
       },
-      // A copy onto itself, which restarts the object's lifecycle clock. S3 allows
-      // that only with a metadata change, so the content type is set again.
-      async copyObject(bucket, key) {
-        const source = `${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
-        await s3Client.send(new CopyObjectCommand({ Bucket: bucket, Key: key, CopySource: source, MetadataDirective: "REPLACE", ContentType: "image/png" }));
+      // Throws NotFound (404) for a missing object; s3:GetObject covers it.
+      async headObject(bucket, key) {
+        await s3Client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
       }
     },
     // The public Bluesky AppView, no token (bsky.mjs).

@@ -65,7 +65,7 @@ export function fakeSsm(params = {}) {
 }
 
 // objects: { "<bucket>/<key>": Buffer | string }. A missing object, or an Error, throws.
-// putObject and copyObject (onto itself) record what they did in `puts` and `copies`.
+// putObject and headObject record what they did in `puts` and `heads`.
 export function fakeS3(objects = {}) {
   const s3 = {
     objects: { ...objects },
@@ -97,13 +97,13 @@ export function fakeS3(objects = {}) {
       if (s3.listError) throw s3.listError;
       return Object.keys(s3.objects).filter((k) => k.startsWith(`${bucket}/${prefix}`)).map((k) => k.slice(bucket.length + 1)).sort();
     },
-    copies: [],
-    async copyObject(bucket, key) {
+    heads: [],
+    async headObject(bucket, key) {
       s3.calls++;
       const v = s3.objects[`${bucket}/${key}`];
       if (v instanceof Error) throw v;
-      if (v === undefined) throw Object.assign(new Error("no such key"), { name: "NoSuchKey" });
-      s3.copies.push(key);
+      if (v === undefined) throw Object.assign(new Error("not found"), { name: "NotFound", $metadata: { httpStatusCode: 404 } });
+      s3.heads.push(key);
     },
   };
   return s3;

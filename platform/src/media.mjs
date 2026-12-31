@@ -11,14 +11,20 @@
 //
 // Out: generated PNGs, one per image job, kept per player per app:
 //   S3   media/<app>/<sha256(did)[:16]>/<id>.png
-//   Db   <playerPk> / media#<id>   { ref, key, recipe, stored_at, expires_at }
+//   Db   <playerPk> / media#<id>   { ref, key, recipe, stored_at }  (no expires_at: kept)
 // `ref` is the moot's ref, or "-" for a recipe whose input isn't a moot
-// (bsky.mjs dropStale deletes a dropped moot's media by it). The item lives
-// 30 days from last use. The bucket's lifecycle deletes media/ objects 31 days
-// after they were written, so a use that finds the object older than a day
-// copies it onto itself to restart that clock: the object then outlives the
-// item (31 days from at most a day before the use, against 30 from the use).
-// That is at most one copy per object per day.
+// (bsky.mjs dropStale deletes a dropped moot's media by it).
+//
+// A finished picture is kept for as long as its game is up: neither the item nor
+// the object expires (no `expires_at`, no lifecycle rule on media/). They go only
+// when the player erases themselves (DELETE /me), the moot is dropped or hidden,
+// or the app is purged (scripts/purge-app.mjs, scripts/purge-shared.mjs); each
+// removes the object and its records together. The object is written first, so a
+// failure leaves at worst an object that its prefix still finds, never a record
+// without its object; a job that fails after writing one takes both back (ai.mjs).
+// A use that finds the object gone (refreshMedia) lets the picture be made again.
+// A record that still has an `expires_at` (one made before this rule) loses it on
+// its next use (keep()). Everything else in the table keeps its expiry.
 //
 // Shared per-moot images (a recipe with shared: true, see ai.mjs) are kept
 // once per app, not per player:
@@ -28,10 +34,9 @@
 // rh16 is ai.mjs's hash of the recipe (template_hash plus the image model and
 // quality); cid is the avatar's CID from its CDN URL (avatarCid), "u" and
 // sha256(the URL)[:16] for an avatar whose CID can't be read, or "none".
-// The item is "pending" (the job making it, for LOCK_SECONDS) or "done" (30
-// days from last use, the object refreshed by the same copy-onto-itself rule).
-// Under media/, so the bucket's 31-day lifecycle, the Lambda's media/* access
-// and purge-app's sweep of media/<app>/ cover it. A player's own folder is 16
+// The item is "pending" (the job making it, for LOCK_SECONDS) or "done" (kept,
+// as above). Under media/, so the Lambda's media/* access and purge-app's sweep
+// of media/<app>/ cover it. A player's own folder is 16
 // hex characters, never "shared", so DELETE /me (which empties
 // media/<app>/<sha256(did)[:16]>/) and dropStale (which deletes only under it)
 // never touch a shared object. A player who has a shared image holds their own
@@ -55,8 +60,6 @@ export const AVATAR_HOST = "cdn.bsky.app";
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 // A Lambda function URL answer is at most 6 MB, and base64 adds a third.
 export const MAX_MEDIA_BYTES = 4 * 1024 * 1024;
-export const MEDIA_RETAIN_SECONDS = 30 * 86400;
-export const MEDIA_COPY_AFTER_SECONDS = 86400;
 export const MEDIA_ID_RE = /^[0-9a-f]{32}$/;
 const AVATAR_TIMEOUT_MS = 10_000;
 const MAX_HOPS = 3;
@@ -64,7 +67,7 @@ const MAX_HOPS = 3;
 const AVATAR_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-const sha16 = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+export const sha16 = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
 /** The player's own media folder in one app. */
 export const mediaDir = (app, did) => `media/${app}/${sha16(did)}/`;
@@ -159,24 +162,28 @@ export async function storeMedia({ db, s3, clock, env }, { app, did, pk, id, ref
   const key = mediaKey(app, did, id);
   await s3.putObject(env.BUCKET, key, png, "image/png");
   const now = clock.now();
-  await db.put({ pk, sk: mediaSk(id), ref, key, recipe, stored_at: now, expires_at: now + MEDIA_RETAIN_SECONDS });
+  await db.put({ pk, sk: mediaSk(id), ref, key, recipe, stored_at: now });
   return key;
 }
 
-// The object behind an item, copied onto itself when the item's stored_at is
-// over a day old. -> the stored_at to keep, or null when the object is gone.
-async function touchObject({ s3, clock, env }, item) {
-  const now = clock.now();
-  const storedAt = Number.isFinite(item.stored_at) ? item.stored_at : 0;
-  if (now - storedAt <= MEDIA_COPY_AFTER_SECONDS) return storedAt;
+/** The item without its expiry: what a finished picture's records are. */
+export const kept = ({ expires_at, ...rest }) => rest;
+
+/** A finished picture's record is stored as kept: written again only if it still has an expiry. */
+export const keep = async (db, item) => {
+  if (item.expires_at !== undefined) await db.put(kept(item));
+};
+
+// Whether the object is there (it can be gone only by an erase or a purge, which take its records too).
+async function objectThere({ s3, env }, key) {
   if (!env.BUCKET) throw new Error("no bucket");
   try {
-    await s3.copyObject(env.BUCKET, item.key);
+    await s3.headObject(env.BUCKET, key);
+    return true;
   } catch (err) {
-    if (err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404) return null;
+    if (err?.name === "NoSuchKey" || err?.name === "NotFound" || err?.$metadata?.httpStatusCode === 404) return false;
     throw err;
   }
-  return now;
 }
 
 /** Store a shared job's PNG at its shared object key (the shared item is ai.mjs's to write). -> the key. */
@@ -188,43 +195,36 @@ export async function storeSharedMedia({ s3, env }, { app, sk, png }) {
 }
 
 /**
- * A use of stored media: its item lives until `until`, and an object older
- * than a day is copied onto itself. false when the item or the object is
- * gone (the caller makes it again); any other failure throws.
+ * A use of stored media. false when the item or the object is gone (the caller
+ * makes it again); any other failure throws.
  */
-export async function refreshMedia(deps, pk, id, until) {
+export async function refreshMedia(deps, pk, id) {
   const item = await deps.db.get(pk, mediaSk(id));
-  if (!item || typeof item.key !== "string") return false;
-  const storedAt = await touchObject(deps, item);
-  if (storedAt === null) return false;
-  await deps.db.put({ ...item, stored_at: storedAt, expires_at: until });
+  if (!item || typeof item.key !== "string" || !(await objectThere(deps, item.key))) return false;
+  await keep(deps.db, item);
   return true;
 }
 
 /**
- * A use of a shared image: the same rule as refreshMedia, for the shared item
- * `sk` of `app`. -> the refreshed item when it is done and its object is
- * there, else null. A done item whose object is gone is deleted, so the next
- * run can make it again; any other failure throws.
+ * A use of a shared image, for the shared item `sk` of `app`. -> the item when
+ * it is done and its object is there, else null. A done item whose object is
+ * gone is deleted, so the next run can make it again; any other failure throws.
  */
-export async function refreshShared(deps, app, sk, until) {
+export async function refreshShared(deps, app, sk) {
   const pk = sharedPk(app);
   const item = await deps.db.get(pk, sk);
   if (item?.status !== "done" || item.media_key !== sharedMediaKey(app, sk)) return null;
-  const storedAt = await touchObject(deps, { ...item, key: item.media_key });
-  if (storedAt === null) {
+  if (!(await objectThere(deps, item.media_key))) {
     await deps.db.delete(pk, sk);
     return null;
   }
-  const out = { ...item, stored_at: storedAt, expires_at: until };
-  await deps.db.put(out);
-  return out;
+  await keep(deps.db, item);
+  return item;
 }
 
 // What a browser may keep of a picture: this player's own browser only (private), 36 hours (to the next evening), not immutable.
 // Short on purpose: a refused picture (hidden, blocked, erased) can still show from the browser's copy until it ends, so a page must not keep paths of its own. An id's picture does not change: an id is one job's, its object is written once, and a shared object is only
-// written again after it was lost, which can't happen while a media# item of any player still points at it (their
-// 30 days run from a use, and a use also renews the object). Hiding, erasing and signing out refuse the id here
+// written again after it was lost, which can't happen while its shared item stands (it is never deleted but by purge-app and purge-shared, which delete the objects too). Hiding, erasing and signing out refuse the id here
 // (404 or 401, never kept: failure() says no-store), and the page only learns an id from /ai/run, which refuses too.
 // The edge must pass this header on: build.tf's /_platform/v1/media/* behavior (the rest of /_platform/* says no-store).
 export const MEDIA_CACHE = "private, max-age=129600";
