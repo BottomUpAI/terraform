@@ -2367,9 +2367,9 @@ var require_request = __commonJS({
               processHeader(this, header[0], header[1]);
             }
           } else {
-            const keys = Object.keys(headers);
-            for (let i = 0; i < keys.length; ++i) {
-              processHeader(this, keys[i], headers[keys[i]]);
+            const keys2 = Object.keys(headers);
+            for (let i = 0; i < keys2.length; ++i) {
+              processHeader(this, keys2[i], headers[keys2[i]]);
             }
           }
         } else if (headers != null) {
@@ -2416,14 +2416,14 @@ var require_request = __commonJS({
       onResponseStarted() {
         return this[kHandler].onResponseStarted?.();
       }
-      onHeaders(statusCode, headers, resume, statusText) {
+      onHeaders(statusCode, headers, resume2, statusText) {
         assert2(!this.aborted);
         assert2(!this.completed);
         if (channels.headers.hasSubscribers) {
           channels.headers.publish({ request: this, response: { statusCode, headers, statusText } });
         }
         try {
-          return this[kHandler].onHeaders(statusCode, headers, resume, statusText);
+          return this[kHandler].onHeaders(statusCode, headers, resume2, statusText);
         } catch (err) {
           this.abort(err);
         }
@@ -4426,16 +4426,16 @@ var require_webidl = __commonJS({
         }
         const result = {};
         if (!types4.isProxy(O)) {
-          const keys2 = [...Object.getOwnPropertyNames(O), ...Object.getOwnPropertySymbols(O)];
-          for (const key of keys2) {
+          const keys3 = [...Object.getOwnPropertyNames(O), ...Object.getOwnPropertySymbols(O)];
+          for (const key of keys3) {
             const typedKey = keyConverter(key, prefix, argument);
             const typedValue = valueConverter(O[key], prefix, argument);
             result[typedKey] = typedValue;
           }
           return result;
         }
-        const keys = Reflect.ownKeys(O);
-        for (const key of keys) {
+        const keys2 = Reflect.ownKeys(O);
+        for (const key of keys2) {
           const desc = Reflect.getOwnPropertyDescriptor(O, key);
           if (desc?.enumerable) {
             const typedKey = keyConverter(key, prefix, argument);
@@ -5149,7 +5149,7 @@ var require_util2 = __commonJS({
           writable: true,
           enumerable: true,
           configurable: true,
-          value: function keys() {
+          value: function keys2() {
             webidl.brandCheck(this, object);
             return makeIterator(this, "key");
           }
@@ -8089,7 +8089,7 @@ var require_redirect_handler = __commonJS({
       onError(error) {
         this.handler.onError(error);
       }
-      onHeaders(statusCode, headers, resume, statusText) {
+      onHeaders(statusCode, headers, resume2, statusText) {
         this.location = this.history.length >= this.maxRedirections || util4.isDisturbed(this.opts.body) ? null : parseLocation(statusCode, headers);
         if (this.opts.throwOnMaxRedirect && this.history.length >= this.maxRedirections) {
           if (this.request) {
@@ -8103,7 +8103,7 @@ var require_redirect_handler = __commonJS({
           this.history.push(new URL(this.opts.path, this.opts.origin));
         }
         if (!this.location) {
-          return this.handler.onHeaders(statusCode, headers, resume, statusText);
+          return this.handler.onHeaders(statusCode, headers, resume2, statusText);
         }
         const { origin, pathname, search } = util4.parseURL(new URL(this.location, this.opts.origin && new URL(this.opts.path, this.opts.origin)));
         const path = search ? `${pathname}${search}` : pathname;
@@ -8428,7 +8428,7 @@ var require_client = __commonJS({
         this[kQueue] = [];
         this[kRunningIdx] = 0;
         this[kPendingIdx] = 0;
-        this[kResume] = (sync) => resume(this, sync);
+        this[kResume] = (sync) => resume2(this, sync);
         this[kOnError] = (err) => onError(this, err);
       }
       get pipelining() {
@@ -8467,7 +8467,7 @@ var require_client = __commonJS({
         if (this[kResuming]) {
         } else if (util4.bodyLength(request.body) == null && util4.isIterable(request.body)) {
           this[kResuming] = 1;
-          queueMicrotask(() => resume(this));
+          queueMicrotask(() => resume2(this));
         } else {
           this[kResume](true);
         }
@@ -8633,7 +8633,7 @@ var require_client = __commonJS({
       client[kNeedDrain] = 0;
       client.emit("drain", client[kUrl], [client]);
     }
-    function resume(client, sync) {
+    function resume2(client, sync) {
       if (client[kResuming] === 2) {
         return;
       }
@@ -8685,7 +8685,7 @@ var require_client = __commonJS({
           client[kServerName] = request.servername;
           client[kHTTPContext]?.destroy(new InformationalError("servername changed"), () => {
             client[kHTTPContext] = null;
-            resume(client);
+            resume2(client);
           });
         }
         if (client[kConnecting]) {
@@ -9340,14 +9340,14 @@ var require_proxy_agent = __commonJS({
       }
       [kDispatch](opts, handler2) {
         const onHeaders = handler2.onHeaders;
-        handler2.onHeaders = function(statusCode, data, resume) {
+        handler2.onHeaders = function(statusCode, data, resume2) {
           if (statusCode === 407) {
             if (typeof handler2.onError === "function") {
               handler2.onError(new InvalidArgumentError("Proxy Authentication Required (407)"));
             }
             return;
           }
-          if (onHeaders) onHeaders.call(this, statusCode, data, resume);
+          if (onHeaders) onHeaders.call(this, statusCode, data, resume2);
         };
         const {
           origin,
@@ -9754,7 +9754,7 @@ var require_retry_handler = __commonJS({
           }
         });
       }
-      checkpointResponseEnd(headers, resume) {
+      checkpointResponseEnd(headers, resume2) {
         if (this.end == null && this.opts.method !== "HEAD") {
           const contentLength = headers["content-length"];
           this.end = contentLength != null ? Number(contentLength) - 1 : null;
@@ -9763,7 +9763,7 @@ var require_retry_handler = __commonJS({
             "invalid content-length"
           );
         }
-        this.resume = this.end != null ? resume : null;
+        this.resume = this.end != null ? resume2 : null;
       }
       onRequestSent() {
         if (this.handler.onRequestSent) {
@@ -9822,17 +9822,17 @@ var require_retry_handler = __commonJS({
         const retryTimeout = retryAfterHeader > 0 ? Math.min(retryAfterHeader, maxTimeout) : Math.min(minTimeout * timeoutFactor ** (counter - 1), maxTimeout);
         setTimeout(() => cb(null), retryTimeout);
       }
-      onHeaders(statusCode, rawHeaders, resume, statusMessage) {
+      onHeaders(statusCode, rawHeaders, resume2, statusMessage) {
         const headers = parseHeaders(rawHeaders);
         this.retryCount += 1;
         if (statusCode >= 300) {
           if (!this.headersSent && this.retryOpts.statusCodes.includes(statusCode) === false) {
             this.headersSent = true;
-            this.checkpointResponseEnd(headers, resume);
+            this.checkpointResponseEnd(headers, resume2);
             return this.handler.onHeaders(
               statusCode,
               rawHeaders,
-              resume,
+              resume2,
               statusMessage
             );
           } else {
@@ -9892,7 +9892,7 @@ var require_retry_handler = __commonJS({
             );
             return false;
           }
-          this.resume = resume;
+          this.resume = resume2;
           return true;
         }
         if (this.end == null) {
@@ -9903,7 +9903,7 @@ var require_retry_handler = __commonJS({
               return this.handler.onHeaders(
                 statusCode,
                 rawHeaders,
-                resume,
+                resume2,
                 statusMessage
               );
             }
@@ -9930,7 +9930,7 @@ var require_retry_handler = __commonJS({
             this.end == null || Number.isFinite(this.end),
             "invalid content-length"
           );
-          this.resume = resume;
+          this.resume = resume2;
           this.headersSent = true;
           this.etag = headers.etag != null ? headers.etag : null;
           if (this.etag != null && this.etag.startsWith("W/")) {
@@ -9939,7 +9939,7 @@ var require_retry_handler = __commonJS({
           return this.handler.onHeaders(
             statusCode,
             rawHeaders,
-            resume,
+            resume2,
             statusMessage
           );
         }
@@ -10059,7 +10059,7 @@ var require_readable = __commonJS({
     };
     var BodyReadable = class extends Readable {
       constructor({
-        resume,
+        resume: resume2,
         abort,
         contentType = "",
         contentLength,
@@ -10068,7 +10068,7 @@ var require_readable = __commonJS({
       }) {
         super({
           autoDestroy: true,
-          read: resume,
+          read: resume2,
           highWaterMark
         });
         this._readableState.dataEmitted = false;
@@ -10482,7 +10482,7 @@ var require_api_request = __commonJS({
         this.abort = abort;
         this.context = context;
       }
-      onHeaders(statusCode, rawHeaders, resume, statusMessage) {
+      onHeaders(statusCode, rawHeaders, resume2, statusMessage) {
         const { callback, opaque, abort, context, responseHeaders, highWaterMark } = this;
         const headers = responseHeaders === "raw" ? util4.parseRawHeaders(rawHeaders) : util4.parseHeaders(rawHeaders);
         if (statusCode < 200) {
@@ -10495,7 +10495,7 @@ var require_api_request = __commonJS({
         const contentType = parsedHeaders["content-type"];
         const contentLength = parsedHeaders["content-length"];
         const res = new Readable({
-          resume,
+          resume: resume2,
           abort,
           contentType,
           contentLength: this.method !== "HEAD" && contentLength ? Number(contentLength) : null,
@@ -10699,7 +10699,7 @@ var require_api_stream = __commonJS({
         this.abort = abort;
         this.context = context;
       }
-      onHeaders(statusCode, rawHeaders, resume, statusMessage) {
+      onHeaders(statusCode, rawHeaders, resume2, statusMessage) {
         const { factory, opaque, context, callback, responseHeaders } = this;
         const headers = responseHeaders === "raw" ? util4.parseRawHeaders(rawHeaders) : util4.parseHeaders(rawHeaders);
         if (statusCode < 200) {
@@ -10749,7 +10749,7 @@ var require_api_stream = __commonJS({
           });
           this.responseStarted = true;
         }
-        res.on("drain", resume);
+        res.on("drain", resume2);
         this.res = res;
         const needDrain = res.writableNeedDrain !== void 0 ? res.writableNeedDrain : res._writableState?.needDrain;
         return needDrain !== true;
@@ -10833,10 +10833,10 @@ var require_api_pipeline = __commonJS({
         this[kResume] = null;
       }
       _read() {
-        const { [kResume]: resume } = this;
-        if (resume) {
+        const { [kResume]: resume2 } = this;
+        if (resume2) {
           this[kResume] = null;
-          resume();
+          resume2();
         }
       }
       _destroy(err, callback) {
@@ -10845,9 +10845,9 @@ var require_api_pipeline = __commonJS({
       }
     };
     var PipelineResponse = class extends Readable {
-      constructor(resume) {
+      constructor(resume2) {
         super({ autoDestroy: true });
-        this[kResume] = resume;
+        this[kResume] = resume2;
       }
       _read() {
         this[kResume]();
@@ -10934,7 +10934,7 @@ var require_api_pipeline = __commonJS({
         this.abort = abort;
         this.context = context;
       }
-      onHeaders(statusCode, rawHeaders, resume) {
+      onHeaders(statusCode, rawHeaders, resume2) {
         const { opaque, handler: handler2, context } = this;
         if (statusCode < 200) {
           if (this.onInfo) {
@@ -10943,7 +10943,7 @@ var require_api_pipeline = __commonJS({
           }
           return;
         }
-        this.res = new PipelineResponse(resume);
+        this.res = new PipelineResponse(resume2);
         let body;
         try {
           this.handler = null;
@@ -11419,10 +11419,10 @@ var require_mock_utils = __commonJS({
       };
     }
     function generateKeyValues(data) {
-      const keys = Object.keys(data);
+      const keys2 = Object.keys(data);
       const result = [];
-      for (let i = 0; i < keys.length; ++i) {
-        const key = keys[i];
+      for (let i = 0; i < keys2.length; ++i) {
+        const key = keys2[i];
         const value = data[key];
         const name = Buffer.from(`${key}`);
         if (Array.isArray(value)) {
@@ -11479,12 +11479,12 @@ var require_mock_utils = __commonJS({
         const responseHeaders = generateKeyValues(headers);
         const responseTrailers = generateKeyValues(trailers);
         handler2.onConnect?.((err) => handler2.onError(err), null);
-        handler2.onHeaders?.(statusCode, responseHeaders, resume, getStatusText(statusCode));
+        handler2.onHeaders?.(statusCode, responseHeaders, resume2, getStatusText(statusCode));
         handler2.onData?.(Buffer.from(responseData));
         handler2.onComplete?.(responseTrailers);
         deleteMockDispatch(mockDispatches, key);
       }
-      function resume() {
+      function resume2() {
       }
       return true;
     }
@@ -11842,9 +11842,9 @@ var require_pluralizer = __commonJS({
       }
       pluralize(count) {
         const one = count === 1;
-        const keys = one ? singulars : plurals;
+        const keys2 = one ? singulars : plurals;
         const noun = one ? this.singular : this.plural;
-        return { ...keys, count, noun };
+        return { ...keys2, count, noun };
       }
     };
   }
@@ -12183,7 +12183,7 @@ var require_dump = __commonJS({
         this.#reason = reason;
       }
       // TODO: will require adjustment after new hooks are out
-      onHeaders(statusCode, rawHeaders, resume, statusMessage) {
+      onHeaders(statusCode, rawHeaders, resume2, statusMessage) {
         const headers = util4.parseHeaders(rawHeaders);
         const contentLength = headers["content-length"];
         if (contentLength != null && contentLength > this.#maxSize) {
@@ -12197,7 +12197,7 @@ var require_dump = __commonJS({
         return this.#handler.onHeaders(
           statusCode,
           rawHeaders,
-          resume,
+          resume2,
           statusMessage
         );
       }
@@ -12577,9 +12577,9 @@ var require_headers = __commonJS({
           appendHeader(headers, header[0], header[1]);
         }
       } else if (typeof object === "object" && object !== null) {
-        const keys = Object.keys(object);
-        for (let i = 0; i < keys.length; ++i) {
-          appendHeader(headers, keys[i], object[keys[i]]);
+        const keys2 = Object.keys(object);
+        for (let i = 0; i < keys2.length; ++i) {
+          appendHeader(headers, keys2[i], object[keys2[i]]);
         }
       } else {
         throw webidl.errors.conversionFailed({
@@ -15070,7 +15070,7 @@ var require_fetch = __commonJS({
             onResponseStarted() {
               timingInfo.finalNetworkResponseStartTime = coarsenedSharedCurrentTime(fetchParams.crossOriginIsolatedCapability);
             },
-            onHeaders(status, rawHeaders, resume, statusText) {
+            onHeaders(status, rawHeaders, resume2, statusText) {
               if (status < 200) {
                 return;
               }
@@ -15117,7 +15117,7 @@ var require_fetch = __commonJS({
                   }
                 }
               }
-              this.body = new Readable({ read: resume });
+              this.body = new Readable({ read: resume2 });
               const onError = this.onError.bind(this);
               resolve({
                 status,
@@ -16670,8 +16670,8 @@ var require_cachestorage = __commonJS({
        */
       async keys() {
         webidl.brandCheck(this, _CacheStorage);
-        const keys = this.#caches.keys();
-        return [...keys];
+        const keys2 = this.#caches.keys();
+        return [...keys2];
       }
     };
     Object.defineProperties(CacheStorage.prototype, {
@@ -18942,7 +18942,7 @@ var require_eventsource_stream = __commonJS({
     var defaultMaxEventSize = buffer.kStringMaxLength;
     var DATA = Buffer.from("data");
     var EVENT = Buffer.from("event");
-    var ID = Buffer.from("id");
+    var ID2 = Buffer.from("id");
     var RETRY = Buffer.from("retry");
     var minParserItems = 1024;
     var maxParserItems = 131072;
@@ -19158,7 +19158,7 @@ ${value}`;
           }
           return;
         }
-        if (isFieldName(line, fieldLength, ID)) {
+        if (isFieldName(line, fieldLength, ID2)) {
           if (isValidLastEventIdBytes(line, valueStart)) {
             this.setEventFieldSize("id", line.length - valueStart);
             event.id = line.toString("utf8", valueStart);
@@ -19775,7 +19775,7 @@ var require_undici_v6 = __commonJS({
 });
 
 // src/handler.mjs
-import { randomBytes as randomBytes5 } from "node:crypto";
+import { randomBytes as randomBytes6 } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
@@ -19783,7 +19783,7 @@ import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 
 // src/app.mjs
-import { createHash as createHash9, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+import { createHash as createHash10, timingSafeEqual as timingSafeEqual4 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
 
 // src/audience.mjs
@@ -19992,7 +19992,7 @@ function sourcesSig(spec) {
 var malformed = (what) => Object.assign(new Error(`${what} answer malformed`), { reason: "appview_malformed" });
 var failed = (err) => err?.reason ? err : Object.assign(new Error("AppView failed"), { reason: "appview_failed", cause: err });
 var defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function get(bsky, nsid, params, { signal, sleep }) {
+async function get(bsky, nsid, params, { signal, sleep: sleep2 }) {
   let last;
   for (let attempt = 0; attempt <= RETRIES; attempt++) {
     signal?.throwIfAborted();
@@ -20001,7 +20001,7 @@ async function get(bsky, nsid, params, { signal, sleep }) {
     } catch (err) {
       last = err;
       if (signal?.aborted) break;
-      if (attempt < RETRIES) await sleep(500 * (attempt + 1));
+      if (attempt < RETRIES) await sleep2(500 * (attempt + 1));
     }
   }
   throw failed(last);
@@ -20037,10 +20037,10 @@ async function mutualsOf(bsky, did, ctx) {
 }
 var sourceMembers = (bsky, s, ctx) => s.kind === "list" ? listMembers(bsky, s.uri, ctx) : s.kind === "pack" ? packMembers(bsky, s.uri, ctx) : mutualsOf(bsky, s.did, ctx);
 var sorted = (set) => [...set].sort();
-async function refreshApp(deps, app, spec, { accept = false, expectCount, unblock = false, sleep = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
+async function refreshApp(deps, app, spec, { accept = false, expectCount, unblock = false, sleep: sleep2 = defaultSleep, deadlineMs = REFRESH_DEADLINE_MS } = {}) {
   const { db, bsky, clock } = deps;
   const at = clock.now();
-  const ctx = { signal: AbortSignal.timeout(deadlineMs), sleep };
+  const ctx = { signal: AbortSignal.timeout(deadlineMs), sleep: sleep2 };
   const prevStatus = await db.get(audiencePk(app), STATUS_SK);
   const failStreak = Number.isSafeInteger(prevStatus?.fail_streak) ? prevStatus.fail_streak : 0;
   const result = { at, outcome: "ok" };
@@ -20120,7 +20120,7 @@ async function refreshApp(deps, app, spec, { accept = false, expectCount, unbloc
   if (deniedHeld) return finish2(deniedHeld[0], deniedHeld[1], { ...info, ...deniedHeld[2] });
   return finish2("ok", void 0, info);
 }
-async function refreshAudiences(deps, { app, accept = false, expectCount, unblock = false, sleep } = {}) {
+async function refreshAudiences(deps, { app, accept = false, expectCount, unblock = false, sleep: sleep2 } = {}) {
   const config = await loadConfig(deps.ssm, deps.clock, deps.env.CONFIG_PARAM);
   const out = {};
   if (!config) return { error: "config unreadable" };
@@ -20135,7 +20135,7 @@ async function refreshAudiences(deps, { app, accept = false, expectCount, unbloc
       continue;
     }
     try {
-      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, expectCount, unblock: unblock === true, sleep, deadlineMs: left });
+      out[name] = await refreshApp(deps, name, a.audience, { accept: accept === true, expectCount, unblock: unblock === true, sleep: sleep2, deadlineMs: left });
     } catch {
       log({ at: new Date(deps.clock.now() * 1e3).toISOString(), app: name, call: "audience refresh", outcome: "audience_failed", reason: "store_failed" });
       out[name] = { outcome: "failed", reason: "store_failed" };
@@ -20179,7 +20179,7 @@ var MAX_MANIFEST_BYTES = 32 * 1024;
 var MAX_DATA_USES = 4;
 var DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
-var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
+var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store", "interview"];
 var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
 var REFERENCES = ["avatar"];
 var RECIPE_NAME = /^[a-z0-9_-]{1,32}$/;
@@ -20205,7 +20205,7 @@ var isObject2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isInt = (v) => typeof v === "number" && Number.isInteger(v);
 var isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 var isText = (v, lo, hi) => typeof v === "string" && v.isWellFormed() && v.length >= lo && v.length <= hi;
-var shown = (keys) => [...keys].map((k) => k.replace(/[^\x20-\x7e]/g, "?").slice(0, 40)).sort().join(", ").slice(0, 80);
+var shown = (keys2) => [...keys2].map((k) => k.replace(/[^\x20-\x7e]/g, "?").slice(0, 40)).sort().join(", ").slice(0, 80);
 function recipeProblems(name, r, uses5, out) {
   if (!RECIPE_NAME.test(name)) return ["a recipe name isn't 1-32 of a-z, 0-9, _ and -"];
   if (!isObject2(r)) return [`recipe ${name} isn't an object`];
@@ -21154,7 +21154,7 @@ function checkOps(ops) {
     }
   }
 }
-function dynamoDb({ client, table, clock, sleep = sleepMs, random = Math.random, onRetry }) {
+function dynamoDb({ client, table, clock, sleep: sleep2 = sleepMs, random = Math.random, onRetry }) {
   const now2 = () => clock.now();
   const noteRetry = onRetry ?? (() => log({ at: new Date(now2() * 1e3).toISOString(), call: "db write", outcome: "retried", reason: "store_busy" }));
   async function get2(pk, sk) {
@@ -21226,16 +21226,16 @@ function dynamoDb({ client, table, clock, sleep = sleepMs, random = Math.random,
         ExclusiveStartKey: start
       }));
       start = r.LastEvaluatedKey;
-      const keys = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
-      for (let i = 0; i < keys.length; i += 25) {
-        let pending = keys.slice(i, i + 25).map((Key2) => ({ DeleteRequest: { Key: Key2 } }));
+      const keys2 = (r.Items ?? []).filter(({ sk }) => !keep?.(sk)).map(({ pk: p, sk }) => ({ pk: p, sk }));
+      for (let i = 0; i < keys2.length; i += 25) {
+        let pending = keys2.slice(i, i + 25).map((Key2) => ({ DeleteRequest: { Key: Key2 } }));
         for (let attempt = 0; pending.length > 0; attempt++) {
           if (attempt >= 8) throw new Error("deletePartition: DynamoDB kept returning unprocessed deletes");
           if (attempt > 0) await new Promise((res) => setTimeout(res, 25 * 2 ** attempt));
           const b = await client.send(new BatchWriteCommand({ RequestItems: { [table]: pending } }));
           pending = b.UnprocessedItems?.[table] ?? [];
         }
-        count += Math.min(25, keys.length - i);
+        count += Math.min(25, keys2.length - i);
       }
     } while (start);
     return count;
@@ -21288,7 +21288,7 @@ function dynamoDb({ client, table, clock, sleep = sleepMs, random = Math.random,
         if (!isBusy(e)) throw e;
         if (attempt >= WRITE_ATTEMPTS) throw e;
         noteRetry({ attempt });
-        await sleep(Math.floor(random() * Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt)));
+        await sleep2(Math.floor(random() * Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt)));
       }
     }
   }
@@ -21422,8 +21422,8 @@ var UNAVAILABLE = Object.freeze({ ok: false, reason: "unavailable" });
 var BUSY = Object.freeze({ ok: false, reason: "busy" });
 async function reserve(db, { app, did, kind, usd, caps, day: day2, month } = {}) {
   const capsMicro = checkCaps(caps);
-  const keys = meterKeys({ app, did, day: day2, month });
-  if (!capsMicro || !keys || !Object.hasOwn(COUNT_FIELD, kind) || !isAmount(usd) || !(usd > 0)) return UNAVAILABLE;
+  const keys2 = meterKeys({ app, did, day: day2, month });
+  if (!capsMicro || !keys2 || !Object.hasOwn(COUNT_FIELD, kind) || !isAmount(usd) || !(usd > 0)) return UNAVAILABLE;
   const micro = Math.max(1, toMicro(usd));
   const count = COUNT_FIELD[kind];
   const op = (k, cap, extra = {}) => ({
@@ -21436,19 +21436,19 @@ async function reserve(db, { app, did, kind, usd, caps, day: day2, month } = {})
   try {
     if (await db.get(TRIPPED_KEY.pk, TRIPPED_KEY.sk)) return { ok: false, reason: "tripped" };
     const ok = await db.addWithCaps([
-      op(keys.all, capsMicro.all),
-      op(keys.app, capsMicro.app),
-      op(keys.player, capsMicro.player, { add: { [count]: 1 }, caps: { [count]: COUNT_CEILING[kind] } })
+      op(keys2.all, capsMicro.all),
+      op(keys2.app, capsMicro.app),
+      op(keys2.player, capsMicro.player, { add: { [count]: 1 }, caps: { [count]: COUNT_CEILING[kind] } })
     ]);
     if (!ok) {
-      const day3 = await db.get(keys.player.pk, keys.player.sk);
+      const day3 = await db.get(keys2.player.pk, keys2.player.sk);
       return { ok: false, reason: (day3?.[count] ?? 0) + 1 > COUNT_CEILING[kind] ? "count" : "budget" };
     }
   } catch (err) {
     return isBusy(err) ? BUSY : UNAVAILABLE;
   }
   const id = randomUUID();
-  return { ok: true, id, reservation: { id, app, did, kind, day: day2, month, reserved_micro: micro, keys, settled: false } };
+  return { ok: true, id, reservation: { id, app, did, kind, day: day2, month, reserved_micro: micro, keys: keys2, settled: false } };
 }
 async function settle(db, reservation, actualUsd) {
   const r = reservation;
@@ -21484,11 +21484,11 @@ async function settle(db, reservation, actualUsd) {
 async function remaining(db, { app, did, caps, day: day2, month, prices = loadPrices() } = {}) {
   const none = { images: 0, texts: 0 };
   const capsMicro = checkCaps(caps);
-  const keys = meterKeys({ app, did, day: day2, month });
-  if (!capsMicro || !keys || !checkPrices(prices)) return none;
+  const keys2 = meterKeys({ app, did, day: day2, month });
+  if (!capsMicro || !keys2 || !checkPrices(prices)) return none;
   try {
     if (await db.get(TRIPPED_KEY.pk, TRIPPED_KEY.sk)) return none;
-    const [all, appItem, player] = await Promise.all([keys.all, keys.app, keys.player].map((k) => db.get(k.pk, k.sk)));
+    const [all, appItem, player] = await Promise.all([keys2.all, keys2.app, keys2.player].map((k) => db.get(k.pk, k.sk)));
     const spent = (it) => it?.spent_micro ?? 0;
     const money = Math.max(0, Math.min(
       capsMicro.all - spent(all),
@@ -22061,11 +22061,11 @@ function parseJson(text3) {
   }
 }
 var words = (v, max, n) => Array.isArray(v) ? v.map((x) => clean(x, max)).filter((x) => x !== "").slice(0, n) : [];
-function keepMotifs(answer) {
-  if (!isObject6(answer)) return null;
-  const palette = words(answer.palette, 40, 6);
-  if (!KEEP_ALL.has(answer.subject)) return { palette, shapes: [], objects: [], texture: "" };
-  return { palette, shapes: words(answer.shapes, 40, 6), objects: words(answer.objects, 40, 6), texture: clean(answer.texture, 60) };
+function keepMotifs(answer2) {
+  if (!isObject6(answer2)) return null;
+  const palette = words(answer2.palette, 40, 6);
+  if (!KEEP_ALL.has(answer2.subject)) return { palette, shapes: [], objects: [], texture: "" };
+  return { palette, shapes: words(answer2.shapes, 40, 6), objects: words(answer2.objects, 40, 6), texture: clean(answer2.texture, 60) };
 }
 var validMotifs = (m) => isObject6(m) && ["palette", "shapes", "objects"].every((k) => Array.isArray(m[k]) && m[k].every((x) => typeof x === "string")) && typeof m.texture === "string";
 async function motifsFor(deps, { pk, moot, vision, key, prices, cost, readAvatar }) {
@@ -22117,9 +22117,9 @@ async function themesFor(deps, { pk, did, key, prices, cost }) {
   }, key, cost, textPrice(prices));
   const themesText = outputText(res);
   if (themesText === null) throw textFailure(res);
-  const answer = parseJson(themesText);
-  if (!isObject6(answer) || !Array.isArray(answer.themes)) throw new Error("no themes in the answer");
-  return answer.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
+  const answer2 = parseJson(themesText);
+  if (!isObject6(answer2) || !Array.isArray(answer2.themes)) throw new Error("no themes in the answer");
+  return answer2.themes.map(cleanTheme).filter((x) => x !== "").slice(0, 8);
 }
 function avatarOnce(deps, moot) {
   let read3 = null;
@@ -23334,13 +23334,13 @@ var util;
     });
   };
   util4.objectKeys = typeof Object.keys === "function" ? (obj) => Object.keys(obj) : (object) => {
-    const keys = [];
+    const keys2 = [];
     for (const key in object) {
       if (Object.prototype.hasOwnProperty.call(object, key)) {
-        keys.push(key);
+        keys2.push(key);
       }
     }
-    return keys;
+    return keys2;
   };
   util4.find = (arr, checker) => {
     for (const item of arr) {
@@ -25568,8 +25568,8 @@ var ZodObject = class _ZodObject extends ZodType {
     if (this._cached !== null)
       return this._cached;
     const shape = this._def.shape();
-    const keys = util.objectKeys(shape);
-    this._cached = { shape, keys };
+    const keys2 = util.objectKeys(shape);
+    this._cached = { shape, keys: keys2 };
     return this._cached;
   }
   _parse(input) {
@@ -29309,10 +29309,10 @@ function roughSizeOfObject(value) {
           stack.push(...value2);
         } else {
           bytes += 8;
-          const keys = Object.getOwnPropertyNames(value2);
-          for (let i = 0; i < keys.length; i++) {
+          const keys2 = Object.getOwnPropertyNames(value2);
+          for (let i = 0; i < keys2.length; i++) {
             bytes += 4;
-            const key = keys[i];
+            const key = keys2[i];
             const val = value2[key];
             if (val !== void 0)
               stack.push(val);
@@ -30467,12 +30467,12 @@ var Keyset = (() => {
       "HS512"
     ]) {
       this.preferredSigningAlgorithms = (__runInitializers2(this, _instanceExtraInitializers), preferredSigningAlgorithms);
-      const keys = [];
+      const keys2 = [];
       const keyIds = /* @__PURE__ */ new Set();
       for (const key of iterable) {
         if (!key)
           continue;
-        keys.push(key);
+        keys2.push(key);
         if (key.kid) {
           if (keyIds.has(key.kid))
             throw new JwkError(`Duplicate key: ${key.kid}`);
@@ -30480,7 +30480,7 @@ var Keyset = (() => {
             keyIds.add(key.kid);
         }
       }
-      this.keys = Object.freeze(keys);
+      this.keys = Object.freeze(keys2);
     }
     get size() {
       return this.keys.length;
@@ -35190,8 +35190,8 @@ function allowedUrl(url) {
   if (url.pathname === DID_DOC) return url.search === "";
   if (url.pathname === LIST_RECORDS) {
     const q = url.searchParams;
-    const keys = [...q.keys()];
-    if (keys.some((k) => !LIST_PARAMS.has(k)) || keys.length !== new Set(keys).size) return false;
+    const keys2 = [...q.keys()];
+    if (keys2.some((k) => !LIST_PARAMS.has(k)) || keys2.length !== new Set(keys2).size) return false;
     return COLLECTIONS.has(q.get("collection")) && DID_RE3.test(q.get("repo") ?? "") && LIMIT_RE.test(q.get("limit") ?? "");
   }
   return false;
@@ -35581,8 +35581,8 @@ async function putOne(req, deps, win) {
   const pk = req.player.pk;
   const sk = storeSk(key, win.version);
   const { all } = await read2(deps, pk, win);
-  const keys = new Set(all.map((it) => it.key));
-  if (!keys.has(key) && keys.size >= MAX_KEYS) return failure(413, "too many keys");
+  const keys2 = new Set(all.map((it) => it.key));
+  if (!keys2.has(key) && keys2.size >= MAX_KEYS) return failure(413, "too many keys");
   let total = bytes;
   for (const it of all) if (it.sk !== sk) total += Buffer.byteLength(it.value);
   if (total > MAX_PLAYER_BYTES) return failure(413, "store full");
@@ -35623,15 +35623,20 @@ var usesAuth = (req) => Array.isArray(req.manifest?.uses) && req.manifest.uses.i
 var uses4 = (req, what) => Array.isArray(req.manifest?.uses) && req.manifest.uses.includes(what);
 var notFound = () => failure(404, "not found");
 var NOT_INVITED_MESSAGE = "This game is shared with people in the Simcluster community and a few friends of its maker, and your account isn't on the list yet. If you'd like to play, ask whoever shared the link with you, or write to the maker on Bluesky and ask to be added. Nothing about you was kept, and nobody was told you tried.";
+var PRIVATE_MESSAGE = "This page is private, and it isn't open to your account. Nothing about you was kept, and nobody was told you tried.";
 var escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 function notInvited(req) {
   const accept = String(req.headers?.accept ?? "");
+  const priv = req.app === "interview";
   if (/\bapplication\/json\b/i.test(accept) && !/\btext\/html\b/i.test(accept)) {
-    return { status: 403, body: { error: "not invited", message: NOT_INVITED_MESSAGE } };
+    return { status: 403, body: { error: "not invited", message: priv ? PRIVATE_MESSAGE : NOT_INVITED_MESSAGE } };
   }
   const title = escapeHtml(text2(req.manifest?.title, 80) || "This game");
-  const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></main></body></html>`;
-  return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };
+  if (priv) {
+    return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>Private</h1><p>${escapeHtml(PRIVATE_MESSAGE)}</p></main></body></html>` };
+  }
+  const page2 = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></main></body></html>`;
+  return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page2 };
 }
 var unavailable2 = () => failure(503, "platform unavailable");
 var text2 = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
@@ -35982,12 +35987,171 @@ function atprotoHandles() {
   };
 }
 
+// src/interview.mjs
+import { createHash as createHash9, createHmac as createHmac3, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+var APP = "interview";
+var BASE = "/_platform/v1/interview";
+var RET_COOKIE = "__Host-iv_ret";
+var MAX_BODY = 65536;
+var MAX_ANSWER = 2e5;
+var TOKEN = /^[A-Za-z0-9_-]{43}$/;
+var ID = /^[A-Za-z0-9_-]{16}$/;
+var NONCE = /^[A-Za-z0-9_-]{16,64}$/;
+var SKEW = 60;
+var LIFE = 40;
+var sha = (b) => createHash9("sha256").update(b).digest("hex");
+var mac = (key, parts) => createHmac3("sha256", key).update(parts.join("\n")).digest("hex");
+var same = (a, b) => typeof a === "string" && a.length === b.length && timingSafeEqual3(Buffer.from(a), Buffer.from(b));
+var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+var CSS = "*{box-sizing:border-box}body{margin:0;min-height:100vh;color:#efe3c6;font:18px/1.45 Georgia,serif;background:linear-gradient(#10213a,#0a1424 70%)}main{max-width:34rem;margin:0 auto;padding:18px 16px 48px}h1{margin:6px auto 18px;width:max-content;max-width:100%;padding:6px 22px;font-size:15px;font-weight:400;letter-spacing:.32em;text-transform:uppercase;color:#e9c46a;border:3px double #b98d3c}p{margin:0 0 14px}.state{font-size:24px;color:#e9c46a}.fine{margin-top:14px;color:#9c937c;font-size:14px}input{display:block;width:100%;min-height:54px;margin:8px 0 18px;padding:10px 12px;border:2px solid #b98d3c;border-radius:6px;background:#0a1424;color:inherit;font:inherit}button{width:100%;min-height:56px;border:2px solid #b98d3c;border-radius:6px;background:#6f1d2b;color:#f6ecd0;font:inherit}";
+var CSP = `default-src 'none'; style-src 'sha256-${createHash9("sha256").update(CSS).digest("base64")}'; base-uri 'none'; frame-ancestors 'none'`;
+var SAFE_CSP = "default-src 'none'; frame-ancestors 'none'";
+var HEAD = { "content-type": "text/html; charset=utf-8", "referrer-policy": "same-origin", "x-frame-options": "DENY", "x-robots-tag": "noindex" };
+var shell = (body) => `<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=robots content=noindex><title>Bagatelle</title><style>${CSS}</style><main><h1>Bagatelle</h1>${body}</main>`;
+var html = (status, body, extra = {}) => ({ status, headers: { ...HEAD, "content-security-policy": CSP }, body: shell(body), ...extra });
+var SIGN_IN = `<p class=state>Sign in to open this page</p><form method=get action="/_platform/v1/auth/login"><label for=h>Your Bluesky handle</label><input id=h name=handle autocomplete=username autocapitalize=none autocorrect=off spellcheck=false required><button>Sign in with Bluesky</button></form><p class=fine>Bluesky is asked only who you are.</p>`;
+var SIGN_OUT = `<form method=post action="signout"><p class=bar><button>Sign out</button></p></form>`;
+var LATER = (what) => html(504, `<p class=state>${what}</p><p class=fine>Nothing was lost. Reload this page in a minute.</p>`);
+var retCookie = (v, age) => `${RET_COOKIE}=${v}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Lax`;
+async function keys(deps) {
+  const param = deps.env.INTERVIEW_KEY_PARAM;
+  if (!param) return null;
+  const raw = await cachedRead(deps.ssm, `iv-key:${param}`, deps.clock, async () => {
+    try {
+      const v = await deps.ssm.getParameter(param);
+      return typeof v === "string" && v.length >= 32 ? v : null;
+    } catch {
+      return null;
+    }
+  });
+  return raw && { up: mac(raw, ["lefford-to-aws"]), down: mac(raw, ["aws-to-lefford"]) };
+}
+var ours = (req) => req.app === APP && ["auth", "interview"].every((u) => req.manifest?.uses?.includes(u));
+async function visit(req, deps, sub) {
+  if (!ours(req)) return failure(404, "not found");
+  if (background(req.headers) || req.method === "POST" && req.headers["sec-fetch-site"] === "cross-site") return failure(403, "forbidden");
+  const token = req.params.token;
+  const post = req.method === "POST";
+  if (!req.player) {
+    if (!await req.limit("iv-anon", req.ip ?? "-", 30)) return failure(429, "too many requests");
+    return html(post ? 401 : 200, SIGN_IN, TOKEN.test(token) ? { cookies: [retCookie(token, 600)] } : {});
+  }
+  const k = await keys(deps);
+  if (!k) return failure(503, "closed");
+  if (!TOKEN.test(token)) return failure(404, "not found");
+  if (post && !/^application\/x-www-form-urlencoded\b/i.test(req.headers["content-type"] ?? "")) return failure(415, "unsupported");
+  if (req.body.length > MAX_BODY) return failure(413, "too large");
+  const got = await relay(deps, k, req.player.did, post ? "POST" : "GET", `/${token}${sub ? `/${sub}` : ""}`, req.body);
+  if (!got) return LATER("The house isn't answering just now");
+  return answer(got, token);
+}
+async function relay(deps, k, did, method, tail, body) {
+  const { db, clock } = deps;
+  const id = randomBytes5(12).toString("base64url");
+  const exp = clock.now() + LIFE;
+  const b64 = body.toString("base64");
+  const sig = mac(k.down, [id, did, exp, method, tail, sha(body)]);
+  await db.put({ pk: "iv#q", sk: `${String(exp).padStart(12, "0")}#${id}`, id, did, exp, method, tail, body: b64, sig, expires_at: exp });
+  const polls = deps.interview?.polls ?? 50;
+  for (let i = 0; i < polls; i++) {
+    const r = await db.get(`iv#r#${id}`, "r");
+    if (r) {
+      await db.delete(`iv#r#${id}`, "r");
+      return r;
+    }
+    await (deps.interview?.sleep ?? sleep)(deps.interview?.gapMs ?? 400);
+  }
+  return null;
+}
+var SRC = /^(?:'none'|'self'|'sha256-[A-Za-z0-9+/]{43}='|data:)$/;
+var DIRS = /* @__PURE__ */ new Set(["default-src", "style-src", "script-src", "img-src", "connect-src", "form-action", "base-uri", "frame-ancestors"]);
+function strictCsp(csp) {
+  if (typeof csp !== "string" || csp.length > 600 || !csp.startsWith("default-src 'none'")) return false;
+  const seen = /* @__PURE__ */ new Set();
+  for (const d of csp.split(";")) {
+    const [name, ...srcs] = d.trim().split(/\s+/);
+    if (!DIRS.has(name) || seen.has(name) || !srcs.length || !srcs.every((x) => SRC.test(x) && (x !== "data:" || name === "img-src"))) return false;
+    seen.add(name);
+  }
+  return true;
+}
+var background = (h) => {
+  const site = h["sec-fetch-site"];
+  if (site === void 0 || site === "same-origin" || site === "none") return false;
+  return !(site === "cross-site" && h["sec-fetch-mode"] === "navigate" && h["sec-fetch-dest"] === "document");
+};
+function answer(r, token) {
+  const ok = [200, 204, 303, 400, 404, 405, 410, 413, 429].includes(r.status);
+  const strict = strictCsp(r.csp);
+  if (!ok) return LATER("The house sent something odd");
+  const headers = { ...HEAD, "content-security-policy": strict ? r.csp : SAFE_CSP };
+  if (r.status === 303) return { status: 303, headers: { ...headers, location: `${BASE}/s/${token}` } };
+  if (r.status === 204) return { status: 204, headers };
+  return { status: r.status, headers, body: Buffer.from(r.body ?? "", "base64").toString("utf8") };
+}
+var page = (sub) => (req, deps) => visit(req, deps, sub);
+async function resume(req) {
+  if (!ours(req)) return failure(404, "not found");
+  if (background(req.headers)) return failure(403, "forbidden");
+  const t = req.cookies?.[RET_COOKIE];
+  if (!req.player) return html(200, SIGN_IN);
+  if (typeof t === "string" && TOKEN.test(t)) return { status: 302, headers: { location: `${BASE}/s/${t}` }, cookies: [retCookie("", 0)] };
+  return html(200, `<p class=state>Signed in</p><p class=fine>Open the link from your message.</p>${SIGN_OUT}`);
+}
+async function signout(req, deps) {
+  if (!ours(req) || background(req.headers) || req.headers["sec-fetch-site"] === "cross-site") return failure(ours(req) ? 403 : 404, ours(req) ? "forbidden" : "not found");
+  const out = await authRoutes.find(([m, p]) => m === "POST" && p.endsWith("/auth/logout"))[2](req, deps);
+  return { status: 303, headers: { location: `${BASE}/resume` }, cookies: out.cookies };
+}
+async function lefford(req, deps, work) {
+  if (!ours(req)) return failure(404, "not found");
+  const k = await keys(deps);
+  if (!k) return failure(503, "closed");
+  const { ["x-iv-ts"]: ts, ["x-iv-nonce"]: nonce, ["x-iv-sig"]: sig } = req.headers;
+  const now2 = deps.clock.now();
+  if (req.body.length > MAX_ANSWER * 2 || !/^\d{9,12}$/.test(ts ?? "") || Math.abs(now2 - Number(ts)) > SKEW || !NONCE.test(nonce ?? "")) return failure(403, "forbidden");
+  if (!same(sig, mac(k.up, [req.method, req.path, ts, nonce, sha(req.body)]))) return failure(403, "forbidden");
+  if (!await deps.db.put({ pk: "iv#n", sk: nonce, expires_at: now2 + 2 * SKEW + 5 }, { ifAbsent: true })) return failure(403, "forbidden");
+  return work(req, deps, now2);
+}
+async function pull(req, { db }, now2) {
+  const items = await db.query("iv#q", { limit: 5 });
+  const out = [];
+  for (const it of items) {
+    await db.delete("iv#q", it.sk);
+    if (it.exp > now2) out.push({ id: it.id, did: it.did, exp: it.exp, method: it.method, tail: it.tail, body: it.body, sig: it.sig });
+  }
+  return { status: 200, body: { items: out } };
+}
+async function push(req, { db }, now2) {
+  let a;
+  try {
+    a = JSON.parse(req.body.toString("utf8"));
+  } catch {
+    return failure(400, "bad request");
+  }
+  const ok = a && typeof a === "object" && ID.test(a.id ?? "") && Number.isInteger(a.status) && typeof a.body === "string" && a.body.length <= MAX_ANSWER && (a.csp === void 0 || typeof a.csp === "string");
+  if (!ok) return failure(400, "bad request");
+  await db.put({ pk: `iv#r#${a.id}`, sk: "r", status: a.status, csp: a.csp ?? "", body: a.body, expires_at: now2 + 60 }, { ifAbsent: true });
+  return { status: 204 };
+}
+function registerInterview(platform) {
+  const url = (p) => `${BASE}/${p}`;
+  platform.route("GET", url("s/:token"), page(""), { auth: "optional" });
+  platform.route("POST", url("s/:token/go"), page("go"), { auth: "optional", form: true });
+  platform.route("POST", url("s/:token/save"), page("save"), { auth: "optional", form: true });
+  platform.route("GET", url("resume"), resume, { auth: "optional" });
+  platform.route("POST", url("signout"), signout, { auth: "optional", form: true });
+  platform.route("POST", url("lefford/pull"), (req, deps) => lefford(req, deps, pull));
+  platform.route("POST", url("lefford/push"), (req, deps) => lefford(req, deps, push));
+}
+
 // src/ratelimit.mjs
-import { createHmac as createHmac3 } from "node:crypto";
+import { createHmac as createHmac4 } from "node:crypto";
 var PLAYER_PER_MINUTE = 120;
 var LOGIN_IP_PER_MINUTE = 10;
 function rateKey(kind, value, secret) {
-  return `rate#${kind}#${createHmac3("sha256", secret).update(`${kind}\0${value}`).digest("hex")}`;
+  return `rate#${kind}#${createHmac4("sha256", secret).update(`${kind}\0${value}`).digest("hex")}`;
 }
 async function allow(db, clock, pk, limit) {
   const minute2 = Math.floor(clock.now() / 60);
@@ -36020,11 +36184,11 @@ function cleanName(v) {
   const text3 = v.slice(0, 2e3).normalize("NFC").replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}\u115f\u1160\u2800\u3164\uffa0]/gu, "").replace(new RegExp("(\\p{M}{2})\\p{M}+", "gu"), "$1").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
   return Array.from(text3).slice(0, MAX_NAME).join("").trim();
 }
-function clean2(answer) {
-  if (typeof answer !== "object" || answer === null || !Array.isArray(answer.actors)) throw Object.assign(new Error("malformed"), { noBackoff: true });
+function clean2(answer2) {
+  if (typeof answer2 !== "object" || answer2 === null || !Array.isArray(answer2.actors)) throw Object.assign(new Error("malformed"), { noBackoff: true });
   const out = [];
   const seen = /* @__PURE__ */ new Set();
-  for (const a of answer.actors.slice(0, ASK_FOR * 2)) {
+  for (const a of answer2.actors.slice(0, ASK_FOR * 2)) {
     if (typeof a !== "object" || a === null) continue;
     if (Array.isArray(a.labels) && a.labels.some((l) => HIDDEN_LABELS2.has(l?.val))) continue;
     const handle = normalizeHandle2(a.handle);
@@ -36122,13 +36286,13 @@ var SESSION_COOKIE = "__Host-akmon_session";
 var LOGIN_PATH = "/_platform/v1/auth/login";
 var SECRET_CACHE_SECONDS = 60;
 var SAFE_METHODS = /* @__PURE__ */ new Set(["GET", "HEAD"]);
-var sha256 = (s) => createHash9("sha256").update(s).digest();
+var sha256 = (s) => createHash10("sha256").update(s).digest();
 var playerPk = (app, did) => `app#${app}/player#${did}`;
 var sharedPk = (app) => `app#${app}/shared`;
 var sessionPk = (cookie) => `session#${sha256(cookie).toString("hex")}`;
 function sameSecret(given, secret) {
   if (typeof given !== "string" || given === "") return false;
-  return timingSafeEqual3(sha256(given), sha256(secret));
+  return timingSafeEqual4(sha256(given), sha256(secret));
 }
 var segments = (path) => path.split("/").slice(1);
 function matchPattern(parts, path) {
@@ -36217,7 +36381,7 @@ function createPlatform(deps) {
     const route2 = found?.route;
     if (!SAFE_METHODS.has(req.method) || route2?.mutating) {
       if (!env.DOMAIN) return failure(503, "platform unavailable");
-      if (req.headers.origin !== `https://${app}.${env.DOMAIN}` || req.headers["x-platform"] !== "1") {
+      if (req.headers.origin !== `https://${app}.${env.DOMAIN}` || req.headers["x-platform"] !== "1" && !route2?.form) {
         return failure(403, "forbidden");
       }
     }
@@ -36225,10 +36389,12 @@ function createPlatform(deps) {
     try {
       if (route2?.auth) {
         player = await session(req, app, settings);
-        if (!player) return failure(401, "not signed in");
-        entry.did = player.did;
-        if (!await allow(db, clock, rateKey("player", player.pk, secret), PLAYER_PER_MINUTE)) {
-          return failure(429, "too many requests");
+        if (!player && route2.auth !== "optional") return failure(401, "not signed in");
+        if (player) {
+          entry.did = player.did;
+          if (!await allow(db, clock, rateKey("player", player.pk, secret), PLAYER_PER_MINUTE)) {
+            return failure(429, "too many requests");
+          }
         }
       }
       if (req.method === "GET" && req.path === LOGIN_PATH) {
@@ -36264,12 +36430,12 @@ function createPlatform(deps) {
     return respond(out);
   }
   const platform = {
-    route(method, pattern, fn, { auth = false, mutating = false } = {}) {
+    route(method, pattern, fn, { auth = false, mutating = false, form = false } = {}) {
       const m = String(method).toUpperCase();
       if (typeof pattern !== "string" || !pattern.startsWith("/_platform/")) throw new Error(`route ${pattern}: must start with /_platform/`);
       if (typeof fn !== "function") throw new Error(`route ${m} ${pattern}: needs a function`);
       if (routes.some((r) => r.method === m && r.pattern === pattern)) throw new Error(`route ${m} ${pattern}: already registered`);
-      routes.push({ method: m, pattern, parts: segments(pattern), fn, auth: auth === true, mutating: mutating === true || !SAFE_METHODS.has(m) });
+      routes.push({ method: m, pattern, parts: segments(pattern), fn, auth: auth === true || auth === "optional" ? auth : false, form: form === true, mutating: mutating === true || !SAFE_METHODS.has(m) });
     },
     worker(name, fn) {
       if (workers.has(name)) throw new Error(`worker ${name}: already registered`);
@@ -36319,6 +36485,7 @@ function createPlatform(deps) {
   registerMedia(platform);
   registerStore(platform);
   registerErase(platform);
+  registerInterview(platform);
   return platform;
 }
 
@@ -36354,14 +36521,14 @@ function awsDeps(env) {
       },
       // Every key under a prefix, all pages. The role can list media/ and nothing else (DELETE /me).
       async listObjects(bucket, prefix) {
-        const keys = [];
+        const keys2 = [];
         let token;
         do {
           const r = await s3Client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token }));
-          for (const o of r.Contents ?? []) if (typeof o.Key === "string") keys.push(o.Key);
+          for (const o of r.Contents ?? []) if (typeof o.Key === "string") keys2.push(o.Key);
           token = r.IsTruncated ? r.NextContinuationToken : void 0;
         } while (token);
-        return keys;
+        return keys2;
       },
       // Generated media only (media.mjs); the role can write media/* and nothing else.
       async putObject(bucket, key, body, contentType) {
@@ -36397,7 +36564,7 @@ function awsDeps(env) {
     openai: openaiApi(),
     avatars: avatarReader(),
     clock: systemClock2,
-    random: (n) => randomBytes5(n),
+    random: (n) => randomBytes6(n),
     env
   };
 }

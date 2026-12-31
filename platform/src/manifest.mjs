@@ -24,7 +24,7 @@ export const MAX_DATA_USES = 4;
 const DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 const MANIFEST_KEYS = new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
-const USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store"];
+const USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store", "interview"];
 const RECIPE_KEYS = new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
 const REFERENCES = ["avatar"];
 const RECIPE_NAME = /^[a-z0-9_-]{1,32}$/;

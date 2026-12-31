@@ -53,3 +53,12 @@ test("any other host is a 404 and never reaches the bucket", () => {
     assert.equal(handler(ev(host, "/")).statusCode, 404, host);
   }
 });
+
+test("the interview's own host sends its root to the page's way back, and serves no file of any kind", () => {
+  const r = handler(ev("interview.build.bitterbridge.net", "/"));
+  assert.equal(r.statusCode, 302);
+  assert.equal(r.headers.location.value, "/_platform/v1/interview/resume");
+  for (const uri of ["/about", "/index.html", "/app.js", "/x/"]) assert.equal(handler(ev("interview.build.bitterbridge.net", uri)).statusCode, 404, uri);
+  assert.equal(handler(ev("tide-clock.build.bitterbridge.net", "/")).uri, "/tide-clock/index.html");
+  assert.equal(handler(ev("Interview.Build.BitterBridge.net", "/")).statusCode, 302);
+});

@@ -19,6 +19,13 @@ function handler(event) {
     return { statusCode: 404, statusDescription: "Not Found" };
   }
 
+  // The interview page (platform/src/interview.mjs): the sign-in comes back to "/", which goes on to the link that was open.
+  // That host serves no files at all: nothing a build could ever put there runs on the page's origin.
+  if (match[1] === "interview") {
+    if (request.uri === "/") return { statusCode: 302, statusDescription: "Found", headers: { location: { value: "/_platform/v1/interview/resume" } } };
+    return { statusCode: 404, statusDescription: "Not Found" };
+  }
+
   var uri = request.uri;
   if (uri.endsWith("/")) {
     uri = uri + "index.html";

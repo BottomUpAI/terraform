@@ -114,6 +114,8 @@ export const NOT_INVITED_MESSAGE =
   "This game is shared with people in the Simcluster community and a few friends of its maker, and your account isn't on the list yet. " +
   "If you'd like to play, ask whoever shared the link with you, or write to the maker on Bluesky and ask to be added. Nothing about you was kept, and nobody was told you tried.";
 
+// The interview page (interview.mjs) is one person's: its refusal says so and nothing else.
+export const PRIVATE_MESSAGE = "This page is private, and it isn't open to your account. Nothing about you was kept, and nobody was told you tried.";
 const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 /**
@@ -124,10 +126,14 @@ export function notInvited(req) {
   // Login and the callback are page navigations, and CloudFront forwards no Accept header, so a browser looks the same as a
   // fetch. The page is the default; a caller that explicitly asks for JSON (and not HTML) gets JSON.
   const accept = String(req.headers?.accept ?? "");
+  const priv = req.app === "interview";
   if (/\bapplication\/json\b/i.test(accept) && !/\btext\/html\b/i.test(accept)) {
-    return { status: 403, body: { error: "not invited", message: NOT_INVITED_MESSAGE } };
+    return { status: 403, body: { error: "not invited", message: priv ? PRIVATE_MESSAGE : NOT_INVITED_MESSAGE } };
   }
   const title = escapeHtml(text(req.manifest?.title, 80) || "This game");
+  if (priv) {
+    return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>Private</h1><p>${escapeHtml(PRIVATE_MESSAGE)}</p></main></body></html>` };
+  }
   // No inline style: the platform's CSP is default-src 'none', so the browser's own styling it is.
   const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></main></body></html>`;
   return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };

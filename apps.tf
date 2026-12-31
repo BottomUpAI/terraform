@@ -37,6 +37,8 @@ locals {
   # a placeholder is ever in state or plan. The role's ssm:GetParameter on
   # /apps/* covers it; until it is put, AI calls fail closed.
   apps_openai_key_param = "/apps/openai-api-key"
+  # The key shared with lefford for the interview page (platform/src/interview.mjs); put by hand, never in Terraform or its state.
+  apps_interview_key_param = "/apps/interview-key"
 
   apps_ceilings = {
     month_usd             = 100
@@ -459,6 +461,7 @@ resource "aws_lambda_function" "apps_platform" {
       DOMAIN                = local.build_domain
       CONFIG_PARAM          = aws_ssm_parameter.apps_config.name
       OPENAI_KEY_PARAM      = local.apps_openai_key_param
+      INTERVIEW_KEY_PARAM   = local.apps_interview_key_param
       ORIGIN_SECRET_PARAM   = aws_ssm_parameter.apps_origin_secret.name
       REF_SECRET_PARAM      = aws_ssm_parameter.apps_ref_secret.name
       KEYS_PREFIX           = local.apps_keys_prefix
