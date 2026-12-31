@@ -35989,6 +35989,39 @@ function atprotoHandles() {
 
 // src/interview.mjs
 import { createHash as createHash9, createHmac as createHmac3, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+
+// src/signin-suggest.mjs
+var AVATAR_HOST2 = "https://cdn.bsky.app";
+var SUGGEST_CSS = ".who{position:relative}.who img,.who .ph,li img,li .ph{border-radius:50%;background:#1d3250;object-fit:cover;flex:none}.who input{margin-bottom:0}.who.on input{padding-left:60px}.who>span{position:absolute;left:11px;top:9px;width:36px;height:36px}.who>span img,.who>span .ph{display:block;width:36px;height:36px}#pick{min-height:1.45em;margin:6px 2px 12px;color:#cdbf9b;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#sg{list-style:none;margin:6px 0 0;padding:0;overflow-y:auto;overscroll-behavior:contain;border:2px solid #b98d3c;border-radius:6px;background:#0a1424}#sg li{display:flex;align-items:center;gap:12px;min-height:56px;padding:7px 11px;cursor:pointer;border-left:4px solid transparent}#sg li+li{border-top:1px solid #2b3f5c}#sg li img,#sg li .ph{width:40px;height:40px}#sg li:hover{background:#14263f}#sg li[aria-selected=true]{background:#2a2136;border-left-color:#e9c46a}#sg div{min-width:0}#sg b,#sg i{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-style:normal;font-weight:400}#sg b{unicode-bidi:isolate}#sg i{color:#b9ab88;font-size:15px}[hidden]{display:none!important}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}";
+var SUGGEST_FORM = `<form method=get action="/_platform/v1/auth/login"><label for=h>Your Bluesky handle</label><div class=who id=who><span id=face aria-hidden=true hidden></span><input id=h name=handle autocomplete=username autocapitalize=none autocorrect=off spellcheck=false required></div><ul id=sg role=listbox aria-label="Matching accounts" hidden></ul><p id=pick></p><p id=say class=sr role=status></p><button>Sign in with Bluesky</button></form>`;
+var SUGGEST_JS = String.raw`(function(){
+var d=document,h=d.getElementById("h"),sg=d.getElementById("sg"),who=d.getElementById("who"),face=d.getElementById("face"),pickEl=d.getElementById("pick"),sayEl=d.getElementById("say"),KEY="iv-account";
+var PIC=/^https:\/\/cdn\.bsky\.app\/img\/avatar_thumbnail\/plain\/did:[a-z0-9:%._-]{5,120}\/[a-z0-9]{20,100}(@[a-z]{3,5})?$/i,OK=/^[a-z0-9][a-z0-9.-]{0,98}[a-z0-9]$/;
+var items=[],active=-1,timer=0,ticket=0,ctl=null,cache={},fails=0,rest=0;
+function norm(v){return String(v||"").trim().replace(/^@/,"").toLowerCase()}
+function fit(s){if(!s||typeof s.handle!=="string"||!OK.test(s.handle))return null;return{handle:s.handle,displayName:typeof s.displayName==="string"?s.displayName.slice(0,64):"",avatar:typeof s.avatar==="string"&&PIC.test(s.avatar)?s.avatar:""}}
+function pic(s){var p=d.createElement("span");p.className="ph";if(!s.avatar)return p;var i=d.createElement("img");i.alt="";i.width=i.height=40;i.onerror=function(){i.replaceWith(p)};i.src=s.avatar;return i}
+function show(s){face.replaceChildren();face.hidden=!s;who.className=s?"who on":"who";pickEl.textContent=s?s.displayName:"";if(s)face.append(pic(s))}
+function mark(i){active=i;[].forEach.call(sg.children,function(li,n){li.setAttribute("aria-selected",String(n===i))});if(i<0)h.removeAttribute("aria-activedescendant");else{h.setAttribute("aria-activedescendant","o"+i);sg.children[i].scrollIntoView({block:"nearest"})}}
+function close(){clearTimeout(timer);ticket++;if(ctl)ctl.abort();ctl=null;sg.hidden=true;sg.replaceChildren();items=[];active=-1;h.setAttribute("aria-expanded","false");h.removeAttribute("aria-activedescendant")}
+var chosen=null;
+function pick(i){var s=items[i];if(!s)return;chosen=s;h.value=s.handle;close();show(s);sayEl.textContent="Picked "+s.handle;h.focus()}
+function draw(list){items=list;active=-1;sg.replaceChildren();h.removeAttribute("aria-activedescendant");if(!list.length){sg.hidden=true;h.setAttribute("aria-expanded","false");sayEl.textContent="";return}
+list.forEach(function(s,n){var li=d.createElement("li"),t=d.createElement("div"),b=d.createElement("b"),i=d.createElement("i");li.id="o"+n;li.setAttribute("role","option");li.setAttribute("aria-selected","false");b.dir="auto";b.textContent=s.displayName||s.handle;i.textContent="@"+s.handle;t.append(b,i);li.append(pic(s),t);sg.append(li)});
+var v=(window.visualViewport&&visualViewport.height)||innerHeight;sg.style.maxHeight=(v<430?2:v<640?3:6)*57+"px";sg.hidden=false;h.setAttribute("aria-expanded","true");sayEl.textContent=list.length+(list.length===1?" account":" accounts")}
+function known(q,list){var s=list.filter(function(x){return x.handle===q})[0];if(s){chosen=s;show(s)}}
+function ask(q){var my=++ticket;if(cache[q]){draw(cache[q]);known(q,cache[q]);return}if(Date.now()<rest){draw([]);return}if(ctl)ctl.abort();var c=ctl=new AbortController(),t=setTimeout(function(){c.abort()},4000);
+fetch("/_platform/v1/auth/suggest?q="+encodeURIComponent(q),{credentials:"same-origin",headers:{"X-Platform":"1"},signal:c.signal}).then(function(r){if(r.status!==200)throw 0;return r.json()}).then(function(j){clearTimeout(t);fails=0;var l=(Array.isArray(j.suggestions)?j.suggestions:[]).map(fit).filter(Boolean).slice(0,6);if(l.length)cache[q]=l;if(my===ticket&&norm(h.value)===q){draw(l);known(q,l)}}).catch(function(){clearTimeout(t);if(my!==ticket)return;if(++fails>2){fails=0;rest=Date.now()+30000}draw([])})}
+h.setAttribute("role","combobox");h.setAttribute("aria-autocomplete","list");h.setAttribute("aria-controls","sg");h.setAttribute("aria-expanded","false");h.autocomplete="off";
+h.addEventListener("input",function(){clearTimeout(timer);ticket++;if(active>=0)mark(-1);var q=norm(h.value);if(!chosen||chosen.handle!==q){chosen=null;show(null)}if(!/^[a-z0-9][a-z0-9.-]{1,63}$/.test(q)){close();return}timer=setTimeout(function(){ask(q)},180)});
+h.addEventListener("keydown",function(e){if(e.isComposing)return;var n=items.length;if(e.key==="ArrowDown"&&n){e.preventDefault();mark((active+1)%n)}else if(e.key==="ArrowUp"&&n){e.preventDefault();mark(active<1?n-1:active-1)}else if(e.key==="Enter"&&(e.repeat||active>=0)){e.preventDefault();if(!e.repeat)pick(active)}else if(e.key==="Escape"&&n){e.preventDefault();close()}});
+h.addEventListener("blur",close);sg.addEventListener("mousedown",function(e){e.preventDefault()});h.form.querySelector("button").addEventListener("mousedown",function(e){if(!sg.hidden)e.preventDefault()});
+sg.addEventListener("click",function(e){var li=e.target.closest("li");if(li)pick([].indexOf.call(sg.children,li))});
+h.form.addEventListener("submit",function(){close();var q=norm(h.value);h.value=q;try{localStorage.setItem(KEY,JSON.stringify(chosen&&chosen.handle===q?chosen:{handle:q}))}catch(e){}});
+try{var last=fit(JSON.parse(localStorage.getItem(KEY)));if(last&&!h.value){h.value=last.handle;if(last.displayName||last.avatar){chosen=last;show(last)}}}catch(e){}
+})()`;
+
+// src/interview.mjs
 var APP = "interview";
 var BASE = "/_platform/v1/interview";
 var RET_COOKIE = "__Host-iv_ret";
@@ -36003,13 +36036,16 @@ var sha = (b) => createHash9("sha256").update(b).digest("hex");
 var mac = (key, parts) => createHmac3("sha256", key).update(parts.join("\n")).digest("hex");
 var same = (a, b) => typeof a === "string" && a.length === b.length && timingSafeEqual3(Buffer.from(a), Buffer.from(b));
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-var CSS = "*{box-sizing:border-box}body{margin:0;min-height:100vh;color:#efe3c6;font:18px/1.45 Georgia,serif;background:linear-gradient(#10213a,#0a1424 70%)}main{max-width:34rem;margin:0 auto;padding:18px 16px 48px}h1{margin:6px auto 18px;width:max-content;max-width:100%;padding:6px 22px;font-size:15px;font-weight:400;letter-spacing:.32em;text-transform:uppercase;color:#e9c46a;border:3px double #b98d3c}p{margin:0 0 14px}.state{font-size:24px;color:#e9c46a}.fine{margin-top:14px;color:#9c937c;font-size:14px}input{display:block;width:100%;min-height:54px;margin:8px 0 18px;padding:10px 12px;border:2px solid #b98d3c;border-radius:6px;background:#0a1424;color:inherit;font:inherit}button{width:100%;min-height:56px;border:2px solid #b98d3c;border-radius:6px;background:#6f1d2b;color:#f6ecd0;font:inherit}";
-var CSP = `default-src 'none'; style-src 'sha256-${createHash9("sha256").update(CSS).digest("base64")}'; base-uri 'none'; frame-ancestors 'none'`;
+var CSS = "*{box-sizing:border-box}body{margin:0;min-height:100vh;color:#efe3c6;font:18px/1.45 Georgia,serif;background:linear-gradient(#10213a,#0a1424 70%)}main{max-width:34rem;margin:0 auto;padding:18px 16px 48px}h1{margin:6px auto 18px;width:max-content;max-width:100%;padding:6px 22px;font-size:15px;font-weight:400;letter-spacing:.32em;text-transform:uppercase;color:#e9c46a;border:3px double #b98d3c}p{margin:0 0 14px}.state{font-size:24px;color:#e9c46a}.fine{margin-top:14px;color:#9c937c;font-size:14px}input{display:block;width:100%;min-height:54px;margin:8px 0 18px;padding:10px 12px;border:2px solid #b98d3c;border-radius:6px;background:#0a1424;color:inherit;font:inherit}button{width:100%;min-height:56px;border:2px solid #b98d3c;border-radius:6px;background:#6f1d2b;color:#f6ecd0;font:inherit}" + SUGGEST_CSS;
+var pin = (s) => `'sha256-${createHash9("sha256").update(s).digest("base64")}'`;
+var CSP = `default-src 'none'; style-src ${pin(CSS)}; base-uri 'none'; frame-ancestors 'none'`;
 var SAFE_CSP = "default-src 'none'; frame-ancestors 'none'";
 var HEAD = { "content-type": "text/html; charset=utf-8", "referrer-policy": "same-origin", "x-frame-options": "DENY", "x-robots-tag": "noindex" };
 var shell = (body) => `<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=robots content=noindex><title>Bagatelle</title><style>${CSS}</style><main><h1>Bagatelle</h1>${body}</main>`;
 var html = (status, body, extra = {}) => ({ status, headers: { ...HEAD, "content-security-policy": CSP }, body: shell(body), ...extra });
-var SIGN_IN = `<p class=state>Sign in to open this page</p><form method=get action="/_platform/v1/auth/login"><label for=h>Your Bluesky handle</label><input id=h name=handle autocomplete=username autocapitalize=none autocorrect=off spellcheck=false required><button>Sign in with Bluesky</button></form><p class=fine>Bluesky is asked only who you are.</p>`;
+var SIGN_IN = `<p class=state>Sign in to open this page</p>${SUGGEST_FORM}<p class=fine>Bluesky is asked only who you are.</p><script>${SUGGEST_JS}</script>`;
+var SIGN_IN_CSP = `${CSP}; script-src ${pin(SUGGEST_JS)}; connect-src 'self'; img-src ${AVATAR_HOST2}`;
+var signIn = (status, extra = {}) => ({ status, headers: { ...HEAD, "content-security-policy": SIGN_IN_CSP }, body: shell(SIGN_IN), ...extra });
 var SIGN_OUT = `<form method=post action="signout"><p class=bar><button>Sign out</button></p></form>`;
 var LATER = (what) => html(504, `<p class=state>${what}</p><p class=fine>Nothing was lost. Reload this page in a minute.</p>`);
 var retCookie = (v, age) => `${RET_COOKIE}=${v}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Lax`;
@@ -36034,7 +36070,7 @@ async function visit(req, deps, sub) {
   const post = req.method === "POST";
   if (!req.player) {
     if (!await req.limit("iv-anon", req.ip ?? "-", 30)) return failure(429, "too many requests");
-    return html(post ? 401 : 200, SIGN_IN, TOKEN.test(token) ? { cookies: [retCookie(token, 600)] } : {});
+    return signIn(post ? 401 : 200, TOKEN.test(token) ? { cookies: [retCookie(token, 600)] } : {});
   }
   const k = await keys(deps);
   if (!k) return failure(503, "closed");
@@ -36094,7 +36130,7 @@ async function resume(req) {
   if (!ours(req)) return failure(404, "not found");
   if (background(req.headers)) return failure(403, "forbidden");
   const t = req.cookies?.[RET_COOKIE];
-  if (!req.player) return html(200, SIGN_IN);
+  if (!req.player) return signIn(200);
   if (typeof t === "string" && TOKEN.test(t)) return { status: 302, headers: { location: `${BASE}/s/${t}` }, cookies: [retCookie("", 0)] };
   return html(200, `<p class=state>Signed in</p><p class=fine>Open the link from your message.</p>${SIGN_OUT}`);
 }
@@ -36170,6 +36206,8 @@ var BACKOFF_SECONDS = 15;
 var MAX_ANSWER_BYTES5 = 128 * 1024;
 var MAX_NAME = 64;
 var Q_RE = /^[a-z0-9][a-z0-9.-]{1,63}$/;
+var AVATAR_RE = /^https:\/\/cdn\.bsky\.app\/img\/avatar(?:_thumbnail)?\/plain\/(did:[a-z0-9:%._-]{5,120}\/[a-z0-9]{20,100}(?:@[a-z]{3,5})?)$/i;
+var WITH_PICTURES = /* @__PURE__ */ new Set(["interview"]);
 var HIDDEN_LABELS2 = /* @__PURE__ */ new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
 var CACHE_SECONDS4 = 30;
 var FAILURE_CACHE_SECONDS = 5;
@@ -36184,7 +36222,11 @@ function cleanName(v) {
   const text3 = v.slice(0, 2e3).normalize("NFC").replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}\u115f\u1160\u2800\u3164\uffa0]/gu, "").replace(new RegExp("(\\p{M}{2})\\p{M}+", "gu"), "$1").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
   return Array.from(text3).slice(0, MAX_NAME).join("").trim();
 }
-function clean2(answer2) {
+function thumbnail(v) {
+  const m = typeof v === "string" && v.length < 300 ? AVATAR_RE.exec(v) : null;
+  return m ? `https://cdn.bsky.app/img/avatar_thumbnail/plain/${m[1]}` : void 0;
+}
+function clean2(answer2, pictures = false) {
   if (typeof answer2 !== "object" || answer2 === null || !Array.isArray(answer2.actors)) throw Object.assign(new Error("malformed"), { noBackoff: true });
   const out = [];
   const seen = /* @__PURE__ */ new Set();
@@ -36194,7 +36236,8 @@ function clean2(answer2) {
     const handle = normalizeHandle2(a.handle);
     if (!handle || handle.length > 100 || seen.has(handle)) continue;
     seen.add(handle);
-    out.push({ handle, displayName: cleanName(a.displayName) });
+    const avatar = pictures ? thumbnail(a.avatar) : void 0;
+    out.push({ handle, displayName: cleanName(a.displayName), ...avatar ? { avatar } : {} });
     if (out.length === MAX_RESULTS) break;
   }
   return out;
@@ -36233,11 +36276,11 @@ function addressKey(ip) {
 var empty2 = () => ({ status: 200, body: { suggestions: [] } });
 var caches3 = /* @__PURE__ */ new WeakMap();
 var backoff = /* @__PURE__ */ new WeakMap();
-async function lookup2(typeahead, clock, who, q, allowCall) {
+async function lookup2(typeahead, clock, who, q, allowCall, pictures) {
   let cache2 = caches3.get(typeahead);
   if (!cache2) caches3.set(typeahead, cache2 = /* @__PURE__ */ new Map());
   const now2 = clock.now();
-  const key = `${who}\0${q}`;
+  const key = `${who}\0${q}${pictures ? "\0p" : ""}`;
   const hit = cache2.get(key);
   if (hit && now2 - hit.at < hit.ttl) return hit.promise;
   cache2.delete(key);
@@ -36248,7 +36291,7 @@ async function lookup2(typeahead, clock, who, q, allowCall) {
   for (const [k, v] of cache2) if (now2 - v.at >= v.ttl) cache2.delete(k);
   while (cache2.size >= CACHE_MAX) cache2.delete(cache2.keys().next().value);
   const entry = { at: now2, ttl: CACHE_SECONDS4, promise: null };
-  entry.promise = Promise.resolve().then(() => typeahead.search(q)).then(clean2).catch((err) => {
+  entry.promise = Promise.resolve().then(() => typeahead.search(q)).then((answer2) => clean2(answer2, pictures)).catch((err) => {
     entry.ttl = FAILURE_CACHE_SECONDS;
     if (!err?.noBackoff) backoff.set(typeahead, clock.now() + BACKOFF_SECONDS);
     return [];
@@ -36272,7 +36315,7 @@ async function suggestRoute(req, deps) {
         return false;
       }
     };
-    return { status: 200, body: { suggestions: await lookup2(deps.typeahead, deps.clock, addressKey(req.ip), q, allowCall) } };
+    return { status: 200, body: { suggestions: await lookup2(deps.typeahead, deps.clock, addressKey(req.ip), q, allowCall, WITH_PICTURES.has(req.app)) } };
   } catch {
     return empty2();
   }

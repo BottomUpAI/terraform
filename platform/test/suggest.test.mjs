@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { LOGIN_PATH } from "../src/app.mjs";
-import { APP_MISSES_PER_MINUTE, IP_PER_MINUTE, addressKey, SUGGEST_PATH, TYPEAHEAD, cleanName, clean, normalizeQuery, publicTypeahead } from "../src/suggest.mjs";
+import { APP_MISSES_PER_MINUTE, IP_PER_MINUTE, addressKey, SUGGEST_PATH, TYPEAHEAD, cleanName, clean, normalizeQuery, publicTypeahead, thumbnail } from "../src/suggest.mjs";
 import { APP, DOMAIN, ENV, SAME_SITE, request, testPlatform } from "./fakes.mjs";
 
 const body = (res) => JSON.parse(res.body);
@@ -445,4 +445,20 @@ test("cleanName and clean on their own", () => {
   assert.equal(cleanName("x" + "\u0301".repeat(500)), "x\u0301\u0301");
   assert.deepEqual(clean({ actors: [] }), []);
   assert.throws(() => clean({}));
+});
+
+const DID = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
+const PIC = `https://cdn.bsky.app/img/avatar/plain/${DID}/bafkreihwihm6kpd6zuwhhlro75p5qks5qtrcu55jp3gddbfjsieiv7wuka`;
+
+test("a thumbnail address is Bluesky's own shape or nothing", () => {
+  assert.equal(thumbnail(PIC), PIC.replace("/avatar/", "/avatar_thumbnail/"));
+  assert.equal(thumbnail(`${PIC}@jpeg`), `${PIC}@jpeg`.replace("/avatar/", "/avatar_thumbnail/"));
+  for (const bad of [undefined, 7, "", "https://cdn.bsky.app/x", PIC.replace("cdn.bsky.app", "cdn.bsky.app.evil.example"), PIC.replace("https", "http"), `${PIC}?x=1`, `${PIC}/../a`, `${PIC}" onerror="x`, PIC + "a".repeat(400)])
+    assert.equal(thumbnail(bad), undefined, String(bad).slice(0, 60));
+});
+
+test("pictures go to the interview page's form alone; every other app still gets two fields", () => {
+  const answer = { actors: [actor("amy.test", "Amy", { avatar: PIC }), actor("bob.test", "Bob")] };
+  assert.deepEqual(clean(answer, true), [{ handle: "amy.test", displayName: "Amy", avatar: thumbnail(PIC) }, { handle: "bob.test", displayName: "Bob" }]);
+  assert.deepEqual(clean(answer), [{ handle: "amy.test", displayName: "Amy" }, { handle: "bob.test", displayName: "Bob" }]);
 });

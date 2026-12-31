@@ -21,6 +21,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { cachedRead } from "./config.mjs";
 import { authRoutes } from "./auth.mjs";
 import { failure } from "./http.mjs";
+import { AVATAR_HOST, SUGGEST_CSS, SUGGEST_FORM, SUGGEST_JS } from "./signin-suggest.mjs";
 
 export const APP = "interview";
 export const BASE = "/_platform/v1/interview";
@@ -41,15 +42,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const CSS = "*{box-sizing:border-box}body{margin:0;min-height:100vh;color:#efe3c6;font:18px/1.45 Georgia,serif;background:linear-gradient(#10213a,#0a1424 70%)}main{max-width:34rem;margin:0 auto;padding:18px 16px 48px}" +
   "h1{margin:6px auto 18px;width:max-content;max-width:100%;padding:6px 22px;font-size:15px;font-weight:400;letter-spacing:.32em;text-transform:uppercase;color:#e9c46a;border:3px double #b98d3c}" +
   "p{margin:0 0 14px}.state{font-size:24px;color:#e9c46a}.fine{margin-top:14px;color:#9c937c;font-size:14px}input{display:block;width:100%;min-height:54px;margin:8px 0 18px;padding:10px 12px;border:2px solid #b98d3c;border-radius:6px;background:#0a1424;color:inherit;font:inherit}" +
-  "button{width:100%;min-height:56px;border:2px solid #b98d3c;border-radius:6px;background:#6f1d2b;color:#f6ecd0;font:inherit}";
-const CSP = `default-src 'none'; style-src 'sha256-${createHash("sha256").update(CSS).digest("base64")}'; base-uri 'none'; frame-ancestors 'none'`;
+  "button{width:100%;min-height:56px;border:2px solid #b98d3c;border-radius:6px;background:#6f1d2b;color:#f6ecd0;font:inherit}" + SUGGEST_CSS;
+const pin = (s) => `'sha256-${createHash("sha256").update(s).digest("base64")}'`;
+const CSP = `default-src 'none'; style-src ${pin(CSS)}; base-uri 'none'; frame-ancestors 'none'`;
 const SAFE_CSP = "default-src 'none'; frame-ancestors 'none'";
 // same-origin, not no-referrer: under no-referrer browsers send `Origin: null` with a form post, which the exact Origin check refuses. The link still never leaves this origin.
 const HEAD = { "content-type": "text/html; charset=utf-8", "referrer-policy": "same-origin", "x-frame-options": "DENY", "x-robots-tag": "noindex" };
 const shell = (body) => `<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=robots content=noindex><title>Bagatelle</title><style>${CSS}</style><main><h1>Bagatelle</h1>${body}</main>`;
 const html = (status, body, extra = {}) => ({ status, headers: { ...HEAD, "content-security-policy": CSP }, body: shell(body), ...extra });
-const SIGN_IN = `<p class=state>Sign in to open this page</p><form method=get action="/_platform/v1/auth/login"><label for=h>Your Bluesky handle</label>` +
-  `<input id=h name=handle autocomplete=username autocapitalize=none autocorrect=off spellcheck=false required><button>Sign in with Bluesky</button></form><p class=fine>Bluesky is asked only who you are.</p>`;
+const SIGN_IN = `<p class=state>Sign in to open this page</p>${SUGGEST_FORM}<p class=fine>Bluesky is asked only who you are.</p><script>${SUGGEST_JS}</script>`;
+// The sign-in page's own policy: its one script by hash, its own host to ask for suggestions, Bluesky's picture host for the faces.
+const SIGN_IN_CSP = `${CSP}; script-src ${pin(SUGGEST_JS)}; connect-src 'self'; img-src ${AVATAR_HOST}`;
+const signIn = (status, extra = {}) => ({ status, headers: { ...HEAD, "content-security-policy": SIGN_IN_CSP }, body: shell(SIGN_IN), ...extra });
 const SIGN_OUT = `<form method=post action="signout"><p class=bar><button>Sign out</button></p></form>`;
 const LATER = (what) => html(504, `<p class=state>${what}</p><p class=fine>Nothing was lost. Reload this page in a minute.</p>`);
 const retCookie = (v, age) => `${RET_COOKIE}=${v}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Lax`;
@@ -80,7 +84,7 @@ async function visit(req, deps, sub) {
   if (!req.player) {
     // The sign-in page says nothing of whether this link is any good; it only remembers which link, for ten minutes, for the way back.
     if (!(await req.limit("iv-anon", req.ip ?? "-", 30))) return failure(429, "too many requests");
-    return html(post ? 401 : 200, SIGN_IN, TOKEN.test(token) ? { cookies: [retCookie(token, 600)] } : {});
+    return signIn(post ? 401 : 200, TOKEN.test(token) ? { cookies: [retCookie(token, 600)] } : {});
   }
   const k = await keys(deps);
   if (!k) return failure(503, "closed");
@@ -153,7 +157,7 @@ async function resume(req) {
   if (!ours(req)) return failure(404, "not found");
   if (background(req.headers)) return failure(403, "forbidden");
   const t = req.cookies?.[RET_COOKIE];
-  if (!req.player) return html(200, SIGN_IN);
+  if (!req.player) return signIn(200);
   if (typeof t === "string" && TOKEN.test(t)) return { status: 302, headers: { location: `${BASE}/s/${t}` }, cookies: [retCookie("", 0)] };
   return html(200, `<p class=state>Signed in</p><p class=fine>Open the link from your message.</p>${SIGN_OUT}`);
 }

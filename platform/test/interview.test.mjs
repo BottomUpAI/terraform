@@ -61,7 +61,7 @@ test("not signed in: the same sign-in page for a good link and a wrong one, and 
   assert.match(a.cookies[0], new RegExp(`^${RET_COOKIE}=${TOKEN}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax$`));
   assert.equal(b.cookies?.length, 1);
   assert.equal(c.cookies, undefined, "a link of the wrong shape sets nothing");
-  assert.match(a.headers["content-security-policy"], /^default-src 'none'; style-src 'sha256-[A-Za-z0-9+/=]+'; base-uri 'none'; frame-ancestors 'none'$/);
+  assert.match(a.headers["content-security-policy"], /^default-src 'none'; style-src 'sha256-[A-Za-z0-9+/=]+'; base-uri 'none'; frame-ancestors 'none'; script-src 'sha256-[A-Za-z0-9+/=]+'; connect-src 'self'; img-src https:\/\/cdn\.bsky\.app$/);
   assert.equal(a.headers["cache-control"], "no-store");
 });
 
@@ -286,4 +286,19 @@ test("sign out: the session is gone, the cookie cleared, and it needs his own pa
   assert.match(r.cookies[0], /Max-Age=0/);
   const after = await p.page("GET", `s/${TOKEN}`);
   assert.match(after.body, /Sign in/, "the old cookie no longer opens anything");
+});
+
+test("the sign-in form: its one script is pinned by hash, it may ask only this host, and pictures come only from Bluesky", async (t) => {
+  quiet(t);
+  const p = await setup();
+  const r = await p.page("GET", `s/${TOKEN}`, { c: {} });
+  const csp = r.headers["content-security-policy"];
+  const scripts = [...r.body.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.equal(scripts.length, 1);
+  assert.ok(csp.includes(`script-src 'sha256-${createHash("sha256").update(scripts[0]).digest("base64")}'`));
+  assert.match(csp, /^default-src 'none'; .*connect-src 'self'; img-src https:\/\/cdn\.bsky\.app$/);
+  assert.ok(!/unsafe|innerHTML|\son[a-z]+=/.test(csp + r.body.replace(scripts[0], "")) && !scripts[0].includes("innerHTML"));
+  assert.match(r.body, /<input id=h name=handle [^>]*required>/);
+  const signedIn = await p.page("GET", "resume");
+  assert.ok(!signedIn.headers["content-security-policy"].includes("script-src"), "the page after it keeps the bare policy");
 });
