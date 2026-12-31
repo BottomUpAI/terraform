@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { playerPk } from "../src/app.mjs";
 import { dynamoDb, memoryDb } from "../src/db.mjs";
 import { fakeDocClient } from "./fake-doc-client.mjs";
-import { MOOTS_SK, POSTS_SK, dropStale } from "../src/bsky.mjs";
+import { MOOTS_SK, ME_SK, POSTS_SK, dropStale } from "../src/bsky.mjs";
 import { purgeApp } from "../scripts/purge-app.mjs";
 import { FUNCTION_TIMEOUT_SECONDS, LOCK_SECONDS, LOCK_SK, MOTIF_INSTRUCTION, SAFETY_RULES, START_BY_SECONDS, THEMES_INSTRUCTION } from "../src/ai.mjs";
 import { avatarCid, avatarReader } from "../src/media.mjs";
@@ -2125,4 +2125,138 @@ test("a run whose meter write stays in conflict is 503 busy (not 'AI is off'), l
   assert.equal(await p.db.get(p.pk, LOCK_SK), null, "no lock left");
   assert.deepEqual(await p.db.query(p.pk, { skPrefix: "job#" }), []);
   assert.equal(p.lambda.events.length, 0);
+});
+
+// --- the player's own picture: the reserved ref "me" ------------------------------
+
+const B_AVATAR_CID = "bafkreibplayerbavatar234567abcdef";
+const B_AVATAR = `https://cdn.bsky.app/img/avatar/plain/${DID_B}/${B_AVATAR_CID}@jpeg`;
+const B_AS_MOOT = { ref: "mootRefPlayerB01", did: DID_B, handle: "player-b.test", display_name: "Player B", avatar: B_AVATAR };
+const ME_ITEM = { did: DID_B, handle: "player-b.test", display_name: "Player B", avatar: B_AVATAR };
+const meRun = (p, ref = "me") => p.runB({ recipe: "portrait", ref });
+
+// A (whose moots include B) and B (who signed in, so has bsky#me).
+async function mePlatform(opts = {}) {
+  const p = await refPlatform({ moots: [MOOT, BARE, B_AS_MOOT], ...opts });
+  await p.db.put({ pk: PB, sk: MOOTS_SK, moots: [MOOT, BARE], expires_at: p.clock.now() + DAY }); // nobody's list holds themselves
+  await p.db.put({ pk: PB, sk: ME_SK, ...ME_ITEM, expires_at: p.clock.now() + DAY });
+  return p;
+}
+
+test("me: the player's own picture is the one their moots see, made once", async (t) => {
+  quietly(t);
+  const p = await mePlatform();
+  // A, a moot of B, runs B's picture first: made once.
+  const first = await p.run({ recipe: "portrait", ref: B_AS_MOOT.ref });
+  assert.equal(first.status, 202);
+  await p.drain();
+  const calls = p.openai.calls.length;
+  // B asks for their own: the same shared image, a free hit.
+  const mine = await meRun(p);
+  assert.equal(mine.status, 200);
+  assert.equal(p.openai.calls.length, calls);
+  assert.equal(p.lambda.events.length, 0);
+  assert.equal(await p.db.get(PB, "meter#day#2027-01-15"), null, "not counted");
+  assert.equal(await p.db.get(PB, LOCK_SK), null);
+  assert.equal((await sharedItems(p)).length, 1);
+  const jobB = body(mine).job;
+  assert.equal((await p.db.get(PB, `job#${jobB}`)).shared, (await p.db.get(p.pk, `job#${body(first).job}`)).shared);
+  const png = await p.getB(`/_platform/v1/media/${jobB}`);
+  assert.equal(png.status, 200);
+  assert.ok(png.body.equals(PNG));
+  // B's own reuse is free too, and a second run is the same job.
+  assert.deepEqual(body(await meRun(p)), { job: jobB });
+});
+
+test("me: made first for the player, a moot who plays gets it free", async (t) => {
+  quietly(t);
+  const p = await mePlatform();
+  const r = await meRun(p);
+  assert.equal(r.status, 202);
+  await p.drain();
+  assert.equal(sharedObjects(p).length, 1);
+  // The edit call was given B's own avatar, and the prompt names no handle or DID.
+  const [edit] = editCalls(p.openai);
+  assert.equal(Buffer.from(edit.body.image.bytes).toString(), "fake jpeg bytes");
+  assert.deepEqual(p.avatars.calls, [B_AVATAR]);
+  const calls = p.openai.calls.length;
+  const hit = await p.run({ recipe: "portrait", ref: B_AS_MOOT.ref });
+  assert.equal(hit.status, 200);
+  assert.equal(p.openai.calls.length, calls);
+  assert.equal((await sharedItems(p)).length, 1);
+});
+
+test("me: a new avatar is a new picture, for the player and their moots alike", async (t) => {
+  quietly(t);
+  const p = await mePlatform();
+  await meRun(p);
+  await p.drain();
+  const NEW = `https://cdn.bsky.app/img/avatar/plain/${DID_B}/bafkreibnewavatar234567abcdefgh@jpeg`;
+  await p.db.put({ pk: PB, sk: ME_SK, ...ME_ITEM, avatar: NEW, expires_at: p.clock.now() + DAY });
+  const again = await meRun(p);
+  assert.equal(again.status, 202, "not the old picture");
+  await p.drain();
+  assert.equal((await sharedItems(p)).length, 2);
+});
+
+test("me: no profile kept, an expired one, a recipe without a moot, or a stray ref is refused as before", async (t) => {
+  quietly(t);
+  const p = await mePlatform();
+  await p.db.delete(PB, ME_SK);
+  assert.equal((await meRun(p)).status, 404);
+  assert.deepEqual(body(await meRun(p)), { error: "unknown ref" });
+  await p.db.put({ pk: PB, sk: ME_SK, ...ME_ITEM, expires_at: p.clock.now() - 1 });
+  assert.equal((await meRun(p)).status, 404, "expired");
+  await p.db.put({ pk: PB, sk: ME_SK, ...ME_ITEM, expires_at: p.clock.now() + DAY });
+  for (const ref of ["Me", "ME", "me ", "me\n", "mee", ""]) assert.equal((await meRun(p, ref)).status, 404, JSON.stringify(ref));
+  // A recipe that takes no moot still refuses any ref.
+  assert.equal((await p.runB({ recipe: "sign", ref: "me" })).status, 400);
+  assert.equal(p.lambda.events.length, 0);
+});
+
+test("me: can't be hidden, isn't in the list, and stays through a login's clean-up", async (t) => {
+  quietly(t);
+  const p = await mePlatform();
+  const hide = await p.platform.handle(request({ method: "POST", path: "/_platform/v1/bsky/moots/me/hide", headers: SAME_SITE, cookies: p.cookiesB }));
+  assert.equal(hide.status, 404);
+  assert.equal((await p.getB("/_platform/v1/bsky/moots")).body.includes("player-b.test"), false, "the list holds moots only");
+  const job = body(await meRun(p)).job;
+  await p.drain();
+  // A login's clean-up drops what belongs to moots no longer kept, but never the player's own.
+  await dropStale(p.db, p.s3, APP, DID_B, [], BUCKET);
+  assert.ok(await p.db.get(PB, `media#${job}`));
+  assert.ok((await p.db.query(PB, { skPrefix: "gen#" })).length > 0);
+  assert.equal((await p.getB(`/_platform/v1/media/${job}`)).status, 200);
+  // The whole erase takes it.
+  assert.equal((await p.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: p.cookiesB }))).status, 204);
+  assert.equal(await p.db.get(PB, ME_SK), null);
+  assert.equal(sharedObjects(p).length, 1, "the shared image is every player's and stays");
+});
+
+test("me: a refused player's own picture is not served after the profile goes", async (t) => {
+  quietly(t);
+  const p = await mePlatform();
+  const job = body(await meRun(p)).job;
+  await p.drain();
+  assert.equal((await p.getB(`/_platform/v1/media/${job}`)).status, 200);
+  await p.db.delete(PB, ME_SK);
+  assert.equal((await p.getB(`/_platform/v1/media/${job}`)).status, 404);
+  // And another player's `me` is not B's: A has no own profile kept.
+  assert.equal((await p.run({ recipe: "portrait", ref: "me" })).status, 404);
+});
+
+test("me: the budget, the day's count and AI off apply as for any picture, and no log line names anyone", async (t) => {
+  const lines = logLines(t);
+  const p = await mePlatform();
+  assert.equal((await meRun(p)).status, 202);
+  await p.drain();
+  assert.ok(await spentB(p) > 0, "charged to the player who asked");
+  // AI off refuses a miss, as ever.
+  const q = await mePlatform();
+  q.ssm.params[ENV.OPENAI_KEY_PARAM] = "unset";
+  const off = await meRun(q);
+  assert.equal(off.status, 503);
+  assert.deepEqual(body(off), { error: "AI is off" });
+  const text = JSON.stringify(lines);
+  for (const secret of [DID_A, DID_B, "player-b.test", "player-a.test", B_AVATAR_CID, "Player B"]) assert.ok(!text.includes(secret), secret);
 });

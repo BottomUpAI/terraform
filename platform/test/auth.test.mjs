@@ -10,7 +10,7 @@ import { playerPk, sessionPk } from "../src/app.mjs";
 import { CALLBACK_DEADLINE_MS, LOGIN_COOKIE, NOT_INVITED_MESSAGE, SCOPE, atprotoOAuth, authorizeReason, boundFetch, callbackReason, clientMetadata } from "../src/auth.mjs";
 import { memoryDb } from "../src/db.mjs";
 import { sessionStore, stateStore } from "../src/oauth-stores.mjs";
-import { MOOTS_SK, mootRef } from "../src/bsky.mjs";
+import { MOOTS_SK, ME_SK, mootRef } from "../src/bsky.mjs";
 import { getOrCreateKey } from "../src/keys.mjs";
 import { APP, DID_A, DID_B, DOMAIN, ENV, PDS, SAME_SITE, didDoc, fakeRepos, fakeSsm, fixedClock, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
 
@@ -1333,4 +1333,47 @@ test("no DID or handle reaches a log line, on any login path, errors included; t
     if (l.outcome === "login_allowed") assert.equal(l.status, 302);
     if (l.outcome === "login_refused") assert.equal(l.status, 403);
   }
+});
+
+// --- the player's own profile, for the ref "me" ----------------------------------
+
+const OWN_AVATAR = `https://cdn.bsky.app/img/avatar/plain/${DID_A}/bafkreiownavatar234567abcdefg@jpeg`;
+const OWN = { did: DID_A, handle: "player-a.test", displayName: "Player A", avatar: OWN_AVATAR };
+
+test("login keeps the player's own profile at bsky#me, and the moot list does not hold them", async (t) => {
+  quietly(t);
+  const follows = [1, 2].map(fakeDid);
+  const p = authPlatform({ appView: fakeAppView({ follows, followers: follows, profiles: [OWN] }) });
+  assert.equal((await loginAndCallback(p)).status, 302);
+  const me = await p.db.get(playerPk(APP, DID_A), ME_SK);
+  assert.deepEqual({ ...me, expires_at: undefined }, { pk: playerPk(APP, DID_A), sk: ME_SK, did: DID_A, handle: "player-a.test", display_name: "Player A", avatar: OWN_AVATAR, expires_at: undefined });
+  assert.equal(me.expires_at, p.clock.now() + 24 * 3600);
+  assert.ok(!(await p.db.get(playerPk(APP, DID_A), MOOTS_SK)).moots.some((m) => m.did === DID_A));
+});
+
+test("a profile that asks not to be shown, or has no avatar host we trust, is kept as a moot would be", async (t) => {
+  quietly(t);
+  for (const [name, profile, want] of [
+    ["label", { ...OWN, labels: [{ val: "!no-unauthenticated" }] }, null],
+    ["takedown", { ...OWN, labels: [{ val: "!takedown" }] }, null],
+    ["handle.invalid", { ...OWN, handle: "handle.invalid" }, null],
+    ["foreign avatar", { ...OWN, avatar: "https://example.com/a.jpg" }, { avatar: null }],
+    ["no profile", null, null],
+  ]) {
+    const p = authPlatform({ appView: fakeAppView({ profiles: profile ? [profile] : [] }) });
+    // An older copy from an earlier login must go when the profile can't be shown now.
+    await p.db.put({ pk: playerPk(APP, DID_A), sk: ME_SK, did: DID_A, handle: "old.test", display_name: "", avatar: null });
+    assert.equal((await loginAndCallback(p)).status, 302, name);
+    const me = await p.db.get(playerPk(APP, DID_A), ME_SK);
+    if (want === null) assert.equal(me, null, name);
+    else assert.equal(me.avatar, want.avatar, name);
+  }
+});
+
+test("an app that doesn't use bsky.moots keeps no own profile", async (t) => {
+  quietly(t);
+  const manifest = JSON.stringify({ platform: 1, title: "Plain", uses: ["auth", "store"], store_version: 1, store_since: 1 });
+  const p = authPlatform({ manifest, appView: fakeAppView({ profiles: [OWN] }) });
+  assert.equal((await loginAndCallback(p)).status, 302);
+  assert.equal(await p.db.get(playerPk(APP, DID_A), ME_SK), null);
 });

@@ -16,6 +16,7 @@ import {
   mootRef,
   publicAppView,
   refreshMoots,
+  refreshOwn,
   resolveRef,
 } from "../src/bsky.mjs";
 import { APP, BUCKET, DID_A, DID_B, ENV, SAME_SITE, request, signIn, testPlatform } from "./fakes.mjs";
@@ -867,4 +868,18 @@ test("the AppView client asks only for known calls, with a timeout, and throws o
   const pending = slow.get("app.bsky.graph.getFollows", { actor: DID_A }, { signal: caller.signal });
   caller.abort(new Error("deadline"));
   await assert.rejects(pending, /deadline/);
+});
+
+test("the player's own profile is kept with the same fields a moot's list would show of them", async (t) => {
+  quietly(t);
+  const profile = { did: DID_A, handle: "  Player-A.test ", displayName: " Player A ", avatar: `https://cdn.bsky.app/img/avatar/plain/${DID_A}/bafkreiabcdefghijklmnop@jpeg` };
+  const [asMoot] = buildMootList({ candidates: [DID_A], profiles: [profile] }, REF_SECRET, APP);
+  const clock = { now: () => 1000 };
+  const db = (await import("../src/db.mjs")).memoryDb({ clock });
+  await refreshOwn({ db, clock }, { app: APP, did: DID_A, profile });
+  const me = await resolveRef(db, playerPk(APP, DID_A), "me");
+  assert.deepEqual(me, { ...asMoot, ref: "me" });
+  // Someone else's profile is never kept as the player's own.
+  await refreshOwn({ db, clock }, { app: APP, did: DID_A, profile: { ...profile, did: DID_B } });
+  assert.equal(await resolveRef(db, playerPk(APP, DID_A), "me"), null);
 });
