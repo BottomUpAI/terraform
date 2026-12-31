@@ -20766,7 +20766,10 @@ async function refreshOwn(deps, { app, did, profile }) {
   const pk = playerPk(app, did);
   const view = profile?.did === did ? shownProfile(profile) : null;
   if (view) await deps.db.put({ pk, sk: ME_SK, did, ...view, expires_at: deps.clock.now() + CACHE_SECONDS3 });
-  else await deps.db.delete(pk, ME_SK);
+  else {
+    await deps.db.delete(pk, ME_SK);
+    await dropWhere(deps.db, deps.s3, app, did, deps.env?.BUCKET, () => false, () => false, true);
+  }
 }
 function keptMoots({ candidates, blockedDids = [], hiddenDids = [] }, refSecret2, app) {
   if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
@@ -20812,10 +20815,10 @@ async function dropOnly(db, s3, app, did, gone, bucket) {
   const goneMotifs = new Set(gone.map((m) => `motif#${sha16(m.did)}`));
   return dropWhere(db, s3, app, did, bucket, (ref) => goneRefs.has(ref), (sk) => goneMotifs.has(sk));
 }
-async function dropWhere(db, s3, app, did, bucket, dropRefOf, dropMotif) {
+async function dropWhere(db, s3, app, did, bucket, dropRefOf, dropMotif, own = false) {
   const pk = playerPk(app, did);
   const mediaDir2 = `media/${app}/${sha16(did)}/`;
-  const dropRef = (ref) => ref !== ME_REF && dropRefOf(ref);
+  const dropRef = own ? (ref) => ref === ME_REF : (ref) => ref !== ME_REF && dropRefOf(ref);
   for (const it of await db.query(pk, { skPrefix: "motif#" })) {
     if (it.sk !== `motif#${sha16(did)}` && dropMotif(it.sk)) await db.delete(pk, it.sk);
   }

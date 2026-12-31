@@ -8,10 +8,10 @@ import { readFileSync } from "node:fs";
 import { playerPk } from "../src/app.mjs";
 import { dynamoDb, memoryDb } from "../src/db.mjs";
 import { fakeDocClient } from "./fake-doc-client.mjs";
-import { MOOTS_SK, ME_SK, POSTS_SK, dropStale } from "../src/bsky.mjs";
+import { MOOTS_SK, ME_SK, POSTS_SK, dropOnly, dropStale, refreshOwn } from "../src/bsky.mjs";
 import { purgeApp } from "../scripts/purge-app.mjs";
 import { FUNCTION_TIMEOUT_SECONDS, LOCK_SECONDS, LOCK_SK, MOTIF_INSTRUCTION, SAFETY_RULES, START_BY_SECONDS, THEMES_INSTRUCTION } from "../src/ai.mjs";
-import { avatarCid, avatarReader } from "../src/media.mjs";
+import { avatarCid, avatarReader, sharedSk } from "../src/media.mjs";
 import { REASONING_ROOM, openaiApi, openaiKey, reasoningEffort, textFailure, textLimits } from "../src/openai.mjs";
 import { TRIPPED_KEY } from "../src/meter.mjs";
 import { APP, BUCKET, DID_A, DID_B, ENV, SAME_SITE, fixedClock, request, signIn, testConfig, testPlatform } from "./fakes.mjs";
@@ -2259,4 +2259,37 @@ test("me: the budget, the day's count and AI off apply as for any picture, and n
   assert.deepEqual(body(off), { error: "AI is off" });
   const text = JSON.stringify(lines);
   for (const secret of [DID_A, DID_B, "player-b.test", "player-a.test", B_AVATAR_CID, "Player B"]) assert.ok(!text.includes(secret), secret);
+});
+
+test("me: a truncated-list login (dropOnly) and another moot's removal leave the player's own items", async (t) => {
+  quietly(t);
+  const p = await mePlatform();
+  const job = body(await meRun(p)).job;
+  await p.drain();
+  await dropOnly(p.db, p.s3, APP, DID_B, [{ ref: MOOT.ref, did: MOOT_DID }], BUCKET);
+  assert.ok(await p.db.get(PB, `media#${job}`));
+  assert.equal((await p.getB(`/_platform/v1/media/${job}`)).status, 200);
+});
+
+test("me: when the profile can no longer be shown, the player's own non-shared pictures go too, the shared one stays", async (t) => {
+  quietly(t);
+  const manifest = structuredClone(REF_MANIFEST);
+  const p = await mePlatform({ manifest });
+  const sharedJob = body(await meRun(p)).job;
+  const own = body(await p.runB({ recipe: "sketch", ref: "me" })).job; // a recipe that isn't shared: B's own picture in B's own folder
+  await p.drain();
+  assert.equal((await p.getB(`/_platform/v1/media/${own}`)).status, 200);
+  await refreshOwn({ db: p.db, s3: p.s3, clock: p.clock, env: ENV }, { app: APP, did: DID_B, profile: { did: DID_B, handle: "player-b.test", labels: [{ val: "!no-unauthenticated" }] } });
+  assert.equal(await p.db.get(PB, ME_SK), null);
+  assert.equal(await p.db.get(PB, `media#${own}`), null, "the player's own file of it is gone");
+  assert.equal(Object.keys(p.s3.objects).filter((k) => k.includes(`/${hash16(DID_B)}/`)).length, 0);
+  assert.equal((await p.getB(`/_platform/v1/media/${sharedJob}`)).status, 404, "and the shared one is no longer served to them");
+  assert.equal(sharedObjects(p).length, 1);
+});
+
+test("a shared key is pinned: the same moot, recipe hash and avatar always give this key (no existing picture is repainted)", () => {
+  assert.equal(
+    sharedSk({ recipe: "moth", recipeHash: "0123456789abcdef", did: DID_A, cid: "bafkreiabcdefghijklmnopqrstuvwxyz234567" }),
+    "shared#moth#0123456789abcdef#693c5d2d2f93d841#bafkreiabcdefghijklmnopqrstuvwxyz234567",
+  );
 });

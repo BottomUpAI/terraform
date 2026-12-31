@@ -269,7 +269,11 @@ export async function refreshOwn(deps, { app, did, profile }) {
   const pk = playerPk(app, did);
   const view = profile?.did === did ? shownProfile(profile) : null;
   if (view) await deps.db.put({ pk, sk: ME_SK, did, ...view, expires_at: deps.clock.now() + CACHE_SECONDS });
-  else await deps.db.delete(pk, ME_SK);
+  else {
+    // Nothing to be made from: the profile goes, and so do the player's own pictures made for "me" (a shared one stays: it is every player's).
+    await deps.db.delete(pk, ME_SK);
+    await dropWhere(deps.db, deps.s3, app, did, deps.env?.BUCKET, () => false, () => false, true);
+  }
 }
 
 /**
@@ -348,12 +352,12 @@ export async function dropOnly(db, s3, app, did, gone, bucket) {
   return dropWhere(db, s3, app, did, bucket, (ref) => goneRefs.has(ref), (sk) => goneMotifs.has(sk));
 }
 
-async function dropWhere(db, s3, app, did, bucket, dropRefOf, dropMotif) {
+async function dropWhere(db, s3, app, did, bucket, dropRefOf, dropMotif, own = false) {
   const pk = playerPk(app, did);
   const mediaDir = `media/${app}/${sha16(did)}/`;
 
   // The player's own picture (ref "me") and its motif stay: the profile is refreshed at login.
-  const dropRef = (ref) => ref !== ME_REF && dropRefOf(ref);
+  const dropRef = own ? (ref) => ref === ME_REF : (ref) => ref !== ME_REF && dropRefOf(ref);
   for (const it of await db.query(pk, { skPrefix: "motif#" })) {
     if (it.sk !== `motif#${sha16(did)}` && dropMotif(it.sk)) await db.delete(pk, it.sk);
   }
