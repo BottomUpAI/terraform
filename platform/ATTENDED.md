@@ -44,7 +44,7 @@ Do this **after** the pull request is merged and its apply has finished (the App
 
 ### A new app
 
-The same steps with a different edit: `.apps["<app>"] = {enabled: true, allowlist_dids: [...]}` in the working copy instead of step 2's one number (caps may be left out: the ceilings then hold). Check that nothing else moved, `diff <(jq -S . "$cfg.before") <(jq -S 'del(.apps["<app>"])' "$cfg")` prints nothing, then the `jq -e` check, then both secrets. The numbers in that check must follow `apps.tf` (`apps_ceilings` and the `apps_config` validation): it said 45 for a week after the ceiling became 100, and so refused a good config (Dec 30, 2026).
+The same steps with a different edit: `.apps["<app>"] = {enabled: true, allowlist_dids: [...]}` in the working copy instead of step 2's one number (leave caps out: one household budget, $100 a month for all apps together, holds for every app; a cap is only for lowering one app on purpose). Check that nothing else moved, `diff <(jq -S . "$cfg.before") <(jq -S 'del(.apps["<app>"])' "$cfg")` prints nothing, then the `jq -e` check, then both secrets. The numbers in that check must follow `apps.tf` (`apps_ceilings` and the `apps_config` validation): it said 45 for a week after the ceiling became 100, and so refused a good config (Dec 30, 2026).
 
 ## 2. Add Bluesky handles to an app's allowlist
 
