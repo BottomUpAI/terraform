@@ -293,7 +293,7 @@ resource "aws_cloudfront_response_headers_policy" "build_platform" {
 }
 
 # The pictures the platform serves: like the platform's headers, except that Cache-Control is the origin's own when it sends one
-# (private, a week: a picture never changes under its id), and no-store only when it sends none, as for an error.
+# (private, 36 hours), and no-store only when it sends none, as for an error.
 resource "aws_cloudfront_response_headers_policy" "build_platform_media" {
   name    = "build-bitterbridge-net-platform-media"
   comment = "App platform pictures: the origin's Cache-Control wins, no-store when it sends none"

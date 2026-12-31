@@ -2314,7 +2314,7 @@ const realPng = (() => {
 })();
 const pngWidth = (buf) => buf.readUInt32BE(16);
 
-test("a finished picture: the run answers 200 with its path; the same id every time, kept a week, a small copy for the asking", async (t) => {
+test("a finished picture: the run answers 200 with its path; the same id every time, kept 36 hours, a small copy for the asking", async (t) => {
   quietly(t);
   const p = await refPlatform();
   const first = await p.run({ recipe: "portrait", ref: MOOT.ref });
@@ -2332,7 +2332,7 @@ test("a finished picture: the run answers 200 with its path; the same id every t
 
   const big = await p.get(body(again).media);
   assert.equal(big.status, 200);
-  assert.equal(big.headers["cache-control"], "private, max-age=604800, immutable");
+  assert.equal(big.headers["cache-control"], MEDIA_CACHE);
   assert.equal(big.headers["content-type"], "image/png");
   assert.ok(big.body.equals(realPng), "the original, byte for byte, marks and all");
   const small = await p.get(`${body(again).media}`, p.cookies, {}, { size: "small" });
@@ -2393,7 +2393,9 @@ test("hide, erase and sign-out still stop a picture, and what they refuse is nev
       erase: () => p.platform.handle(request({ method: "DELETE", path: "/_platform/v1/me", headers: SAME_SITE, cookies: p.cookies })),
       signout: () => p.platform.handle(request({ method: "POST", path: "/_platform/v1/auth/logout", headers: SAME_SITE, cookies: p.cookies })),
     }[how];
-    assert.equal((await act()).status, 204, how);
+    const r = await act();
+    assert.equal(r.status, 204, how);
+    if (how !== "hide") assert.equal(r.headers["clear-site-data"], '"cache"', how);
     for (const query of [{}, { size: "small" }]) {
       const gone = await p.get(again.media, p.cookies, {}, query);
       assert.ok(gone.status === 404 || gone.status === 401, `${how}: ${gone.status}`);

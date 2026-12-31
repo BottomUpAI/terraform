@@ -221,13 +221,13 @@ export async function refreshShared(deps, app, sk, until) {
   return out;
 }
 
-// What a browser may keep of a picture: this player's own browser only (private), a week, no asking again.
-// An id's picture never changes: an id is one job's, its object is written once, and a shared object is only
+// What a browser may keep of a picture: this player's own browser only (private), 36 hours (to the next evening), not immutable.
+// Short on purpose: a refused picture (hidden, blocked, erased) can still show from the browser's copy until it ends, so a page must not keep paths of its own. An id's picture does not change: an id is one job's, its object is written once, and a shared object is only
 // written again after it was lost, which can't happen while a media# item of any player still points at it (their
 // 30 days run from a use, and a use also renews the object). Hiding, erasing and signing out refuse the id here
 // (404 or 401, never kept: failure() says no-store), and the page only learns an id from /ai/run, which refuses too.
 // The edge must pass this header on: build.tf's /_platform/v1/media/* behavior (the rest of /_platform/* says no-store).
-export const MEDIA_CACHE = "private, max-age=604800, immutable";
+export const MEDIA_CACHE = "private, max-age=129600";
 
 async function getMedia(req, deps) {
   const id = req.params.id;

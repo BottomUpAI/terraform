@@ -21214,7 +21214,7 @@ async function refreshShared(deps, app, sk, until) {
   await deps.db.put(out);
   return out;
 }
-var MEDIA_CACHE = "private, max-age=604800, immutable";
+var MEDIA_CACHE = "private, max-age=129600";
 async function getMedia(req, deps) {
   const id = req.params.id;
   if (!MEDIA_ID_RE.test(id)) return failure(404, "not found");
@@ -35555,7 +35555,7 @@ async function deleteMe(req, deps) {
   } catch {
     return failure(503, "platform unavailable");
   }
-  return { status: 204, cookies: [clearCookie()] };
+  return { status: 204, headers: { "clear-site-data": '"cache"' }, cookies: [clearCookie()] };
 }
 function registerErase(platform) {
   platform.route("DELETE", "/_platform/v1/me", deleteMe, { auth: true });
@@ -36072,7 +36072,7 @@ async function logoutRoute(req, deps) {
       if (typeof s.did === "string" && s.did !== "") await deps.db.delete(playerPk(req.app, s.did), sessionPk(cookie));
     }
   }
-  return { status: 204, cookies: [sessionCookie("", 0)] };
+  return { status: 204, headers: { "clear-site-data": '"cache"' }, cookies: [sessionCookie("", 0)] };
 }
 var authRoutes = [
   ["GET", "/_platform/oauth/client-metadata.json", metadataRoute, {}],
