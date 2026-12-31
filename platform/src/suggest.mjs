@@ -10,7 +10,9 @@
 //     a handle's alphabet, one leading @ ignored) and is the only thing sent;
 //   - a short timeout, a byte cap on the answer, redirects refused;
 //   - only handle and displayName leave, both cleaned and capped; no DID, no
-//     avatar, nothing else;
+//     avatar, nothing else. The one exception is the interview page, whose sign-in form
+//     shows pictures: it also gets the address of Bluesky's own thumbnail (which names
+//     the account's DID), and only if it has exactly that shape;
 //   - the results are Bluesky's, not filtered by the guest list and not marked
 //     in any way, so the answer says nothing about who is invited;
 //   - its own counters (never the login's): per address (IPv6 by its /64) before anything
@@ -36,6 +38,8 @@ const BACKOFF_SECONDS = 15; // after an upstream failure, no call goes out for t
 const MAX_ANSWER_BYTES = 128 * 1024;
 const MAX_NAME = 64; // characters
 const Q_RE = /^[a-z0-9][a-z0-9.-]{1,63}$/;
+const AVATAR_RE = /^https:\/\/cdn\.bsky\.app\/img\/avatar(?:_thumbnail)?\/plain\/(did:[a-z0-9:%._-]{5,120}\/[a-z0-9]{20,100}(?:@[a-z]{3,5})?)$/i;
+const WITH_PICTURES = new Set(["interview"]);
 const HIDDEN_LABELS = new Set(["!no-unauthenticated", "!takedown", "!suspend"]);
 const CACHE_SECONDS = 30;
 const FAILURE_CACHE_SECONDS = 5;
@@ -55,8 +59,14 @@ export function cleanName(v) {
   return Array.from(text).slice(0, MAX_NAME).join("").trim();
 }
 
-/** What an upstream answer is worth: at most MAX_RESULTS of { handle, displayName }, in Bluesky's order. Throws on a wrong shape. */
-export function clean(answer) {
+/** Bluesky's thumbnail for an avatar address, or undefined for anything that is not one. */
+export function thumbnail(v) {
+  const m = typeof v === "string" && v.length < 300 ? AVATAR_RE.exec(v) : null;
+  return m ? `https://cdn.bsky.app/img/avatar_thumbnail/plain/${m[1]}` : undefined;
+}
+
+/** What an upstream answer is worth: at most MAX_RESULTS of { handle, displayName } (and avatar, when asked for), in Bluesky's order. Throws on a wrong shape. */
+export function clean(answer, pictures = false) {
   if (typeof answer !== "object" || answer === null || !Array.isArray(answer.actors)) throw Object.assign(new Error("malformed"), { noBackoff: true });
   const out = [];
   const seen = new Set();
@@ -66,7 +76,8 @@ export function clean(answer) {
     const handle = normalizeHandle(a.handle);
     if (!handle || handle.length > 100 || seen.has(handle)) continue;
     seen.add(handle);
-    out.push({ handle, displayName: cleanName(a.displayName) });
+    const avatar = pictures ? thumbnail(a.avatar) : undefined;
+    out.push({ handle, displayName: cleanName(a.displayName), ...(avatar ? { avatar } : {}) });
     if (out.length === MAX_RESULTS) break;
   }
   return out;
@@ -115,12 +126,12 @@ const caches = new WeakMap();
 const backoff = new WeakMap(); // typeahead -> second until which no call goes out
 
 /** The list for q: from the cache, or one upstream call (`allowCall()` says whether the app may make one). */
-async function lookup(typeahead, clock, who, q, allowCall) {
+async function lookup(typeahead, clock, who, q, allowCall, pictures) {
   let cache = caches.get(typeahead);
   if (!cache) caches.set(typeahead, (cache = new Map()));
   const now = clock.now();
   // Per visitor: what one visitor typed is never answered faster (or at all) to another.
-  const key = `${who}\0${q}`;
+  const key = `${who}\0${q}${pictures ? "\0p" : ""}`;
   const hit = cache.get(key);
   if (hit && now - hit.at < hit.ttl) return hit.promise;
   cache.delete(key);
@@ -133,7 +144,7 @@ async function lookup(typeahead, clock, who, q, allowCall) {
   const entry = { at: now, ttl: CACHE_SECONDS, promise: null };
   entry.promise = Promise.resolve()
     .then(() => typeahead.search(q))
-    .then(clean)
+    .then((answer) => clean(answer, pictures))
     .catch((err) => {
       entry.ttl = FAILURE_CACHE_SECONDS;
       // A refusal, an error status, a timeout or a network failure means the upstream is struggling; a bad body is no reason to stop asking.
@@ -162,7 +173,7 @@ async function suggestRoute(req, deps) {
         return false;
       }
     };
-    return { status: 200, body: { suggestions: await lookup(deps.typeahead, deps.clock, addressKey(req.ip), q, allowCall) } };
+    return { status: 200, body: { suggestions: await lookup(deps.typeahead, deps.clock, addressKey(req.ip), q, allowCall, WITH_PICTURES.has(req.app)) } };
   } catch {
     return empty();
   }
