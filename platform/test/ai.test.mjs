@@ -591,7 +591,7 @@ test("logs carry no prompt text", async (t) => {
     assert.ok(!all.includes(secret), secret);
   }
   for (const line of lines) {
-    for (const k of Object.keys(JSON.parse(line))) assert.ok(["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome"].includes(k), k);
+    for (const k of Object.keys(JSON.parse(line))) assert.ok(["at", "app", "who", "call", "status", "ms", "cost_usd", "outcome"].includes(k), k);
   }
   assert.ok(lines.some((l) => JSON.parse(l).call === "worker ai" && JSON.parse(l).outcome === "done"));
 });
@@ -653,7 +653,8 @@ test("usage that is missing keeps the reserve", async (t) => {
 });
 
 test("budget refusals, the budget call, and a failed invoke", async (t) => {
-  quietly(t);
+  const seen = [];
+  t.mock.method(console, "log", (l) => seen.push(JSON.parse(l)));
   const p = await aiPlatform();
   const budget = body(await p.get("/_platform/v1/ai/budget"));
   assert.ok(budget.images > 0 && budget.texts > 0, JSON.stringify(budget));
@@ -676,6 +677,9 @@ test("budget refusals, the budget call, and a failed invoke", async (t) => {
   assert.equal(f.status, 503);
   assert.equal(await p.db.get(p.pk, LOCK_SK), null);
   assert.equal(await p.spent(), 0);
+  // A job that never started is still a failed job to the metric (apps.tf), with no DID in its line.
+  assert.equal(seen.filter((l) => l.call === "worker ai" && l.outcome === "ai_failed").length, 1);
+  assert.ok(!JSON.stringify(seen).includes("did:"));
 });
 
 test("a player who runs out and an app that runs out are both refused cleanly, and only they are", async (t) => {
@@ -1042,7 +1046,7 @@ test("a refused image call fails the job with reason refused, charged only the m
     assert.equal(await p.spent(), 45, path);
     assert.equal(await p.db.get(TRIPPED_KEY.pk, TRIPPED_KEY.sk), null);
     assert.equal(await p.db.get(p.pk, LOCK_SK), null);
-    const end = lines.find((l) => l.call === "worker ai" && l.outcome === "failed");
+    const end = lines.find((l) => l.call === "worker ai" && l.outcome === "ai_failed");
     assert.equal(end.reason, "refused", path);
     assert.equal(end.cost_usd, 45 / 1e6);
     // A shared job's claim goes, so the next run tries again.
@@ -1635,14 +1639,14 @@ test("a truncated themes answer says so, and an OpenAI 4xx is not charged", asyn
   const job = body(await p.run({ recipe: "room" })).job;
   const reserved = (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
   await p.drain();
-  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, "text_truncated");
+  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "ai_failed").reason, "text_truncated");
   t.mock.restoreAll();
   const lines2 = jobLogs(t);
   const rejected = textOpenAI(() => { throw Object.assign(new Error("OpenAI answered 400"), { status: 400, openai: true }); });
   const q = await aiPlatform({ openai: rejected });
   await q.run({ recipe: "sign" });
   await q.drain();
-  const end = lines2.find((l) => l.call === "worker ai" && l.outcome === "failed");
+  const end = lines2.find((l) => l.call === "worker ai" && l.outcome === "ai_failed");
   assert.equal(end.reason, "openai_rejected");
   assert.equal(end.cost_usd, 0, "a 400 is not billed, so the reserve goes back");
   assert.equal(await q.spent(), 0);
@@ -1666,7 +1670,7 @@ test("a text answer cut at max_output_tokens fails the job with reason text_trun
   const reserved = (await p.db.get(p.pk, `job#${job}`)).reservation.reserved_micro;
   await p.drain();
   assert.deepEqual(body(await p.get(`/_platform/v1/ai/jobs/${job}`)), { status: "failed" });
-  const end = lines.find((l) => l.call === "worker ai" && l.outcome === "failed");
+  const end = lines.find((l) => l.call === "worker ai" && l.outcome === "ai_failed");
   assert.equal(end.reason, "text_truncated");
   assert.equal(end.out_tokens, 100);
   assert.equal(end.reasoning_tokens, 100);
@@ -1688,7 +1692,7 @@ test("other reasons a text answer has no text, each its own code", async (t) => 
     const p = await aiPlatform({ openai: textOpenAI(() => ({ ...answer, usage: { input_tokens: 10, output_tokens: 5 } })) });
     await p.run({ recipe: "sign" });
     await p.drain();
-    assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, reason);
+    assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "ai_failed").reason, reason);
     t.mock.restoreAll();
   }
 });
@@ -1708,7 +1712,7 @@ test("OpenAI errors get a code: 429, 5xx, another status, a timeout, no answer; 
     const p = await aiPlatform({ openai: textOpenAI(() => { throw err; }) });
     await p.run({ recipe: "sign" });
     await p.drain();
-    const end = lines.find((l) => l.call === "worker ai" && l.outcome === "failed");
+    const end = lines.find((l) => l.call === "worker ai" && l.outcome === "ai_failed");
     assert.equal(end.reason, reason);
     assert.ok(!JSON.stringify(lines).includes("secret-prompt-text"));
     t.mock.restoreAll();
@@ -1722,7 +1726,7 @@ test("a truncated motif step also says so", async (t) => {
   const p = await aiPlatform({ openai });
   await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } });
   await p.drain();
-  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, "text_truncated");
+  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "ai_failed").reason, "text_truncated");
 });
 
 test("an image answer without an image says no_answer_image", async (t) => {
@@ -1732,7 +1736,7 @@ test("an image answer without an image says no_answer_image", async (t) => {
   const p = await aiPlatform({ openai });
   await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } });
   await p.drain();
-  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "failed").reason, "no_answer_image");
+  assert.equal(lines.find((l) => l.call === "worker ai" && l.outcome === "ai_failed").reason, "no_answer_image");
 });
 
 test("openaiApi: an HTTP error carries its status, a timeout says so, neither carries the answer's text", async () => {
@@ -1986,7 +1990,7 @@ test("a rate limit that persists fails the job after two retries with reason ope
   await p.drain();
   assert.equal(waits.length, 2);
   assert.ok(waits.every((w) => w >= 2000 && w < 4000));
-  const end = lines.find((l) => l.call === "worker ai" && l.outcome === "failed");
+  const end = lines.find((l) => l.call === "worker ai" && l.outcome === "ai_failed");
   assert.equal(end.reason, "openai_rate_limited");
   assert.equal(end.cost_usd, 0);
 });

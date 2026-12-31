@@ -1,6 +1,14 @@
 // One JSON line per event, with only these fields. Nothing a player wrote, no
-// prompts, posts, handles or IPs, ever reaches the logs.
-const FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "rate_retries", "members", "added", "removed"];
+// prompts, posts, handles, IPs or DIDs, ever reaches the logs. A caller may pass
+// `did`; it is never written. What is written is `who`, a pseudonym for that day:
+// an HMAC of the day and the DID under a key derived from the origin secret, which
+// is only in SSM and in the Lambda's memory. Someone holding the logs and a public
+// list of DIDs cannot recompute it, and the next day's `who` for the same player
+// differs, so lines of one player link within a day (debugging) and not across days.
+// No key (the secret could not be read): no `who`, nothing.
+import { createHmac } from "node:crypto";
+
+const FIELDS = ["at", "app", "who", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "rate_retries", "members", "added", "removed"];
 
 // Why something failed: a code from this fixed table, never an error's own
 // text (a library's message can carry handles, DIDs and URLs). Anything else
@@ -76,10 +84,27 @@ for (const code of [
 ]) REASONS.add(code);
 // --- end live data additions ---
 
+let logKey = null;
+
+/** Give the log the origin secret (or null to take it away); only a key derived from it is kept. */
+export function setLogKey(secret) {
+  logKey = typeof secret === "string" && secret !== "" ? createHmac("sha256", secret).update("log-pseudonym-v1").digest() : null;
+}
+
+function pseudonym(fields) {
+  if (!logKey || typeof fields.did !== "string" || fields.did === "") return undefined;
+  const day = (typeof fields.at === "string" ? fields.at : new Date().toISOString()).slice(0, 10);
+  return createHmac("sha256", logKey).update(`${day}\0${fields.did}`).digest("hex").slice(0, 12);
+}
+
+// A DID that reached a field by some other road is blanked, whatever the field.
+const DID_IN_TEXT = /did:[a-z0-9]+:[A-Za-z0-9._:%-]+/gi;
+
 export function log(fields) {
   const out = {};
   for (const k of FIELDS) {
-    if (fields && Object.hasOwn(fields, k) && fields[k] !== undefined) out[k] = fields[k];
+    const v = k === "who" ? (fields ? pseudonym(fields) : undefined) : fields && Object.hasOwn(fields, k) ? fields[k] : undefined;
+    if (v !== undefined) out[k] = typeof v === "string" ? v.replace(DID_IN_TEXT, "[did]") : v;
   }
   if (out.reason !== undefined && !REASONS.has(out.reason)) out.reason = "internal";
   console.log(JSON.stringify(out));

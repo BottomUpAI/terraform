@@ -605,6 +605,49 @@ resource "aws_cloudwatch_log_metric_filter" "apps_audience_ok" {
   }
 }
 
+# Sign-ins and failed AI jobs, as counts only (no alarm: the account's ten free alarms are all used, see platform/README.md). The
+# platform's log line names these outcomes itself (src/app.mjs, src/auth.mjs, src/ai.mjs; a test keeps the words in step), so each is a
+# plain quoted term like the audience ones. default_value makes a quiet hour a 0, so "no data" can only mean the filter is missing.
+resource "aws_cloudwatch_log_metric_filter" "apps_login_refused" {
+  name           = "apps-login-refused"
+  log_group_name = aws_cloudwatch_log_group.apps_platform.name
+  pattern        = "\"login_refused\""
+
+  metric_transformation {
+    name          = "LoginRefused"
+    namespace     = "AppsPlatform"
+    value         = "1"
+    default_value = "0"
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "apps_login_allowed" {
+  name           = "apps-login-allowed"
+  log_group_name = aws_cloudwatch_log_group.apps_platform.name
+  pattern        = "\"login_allowed\""
+
+  metric_transformation {
+    name          = "LoginAllowed"
+    namespace     = "AppsPlatform"
+    value         = "1"
+    default_value = "0"
+  }
+}
+
+# An AI job the worker ended failed, pictures and texts alike (the name is the one the platform keeper reads), and a job that could not be started.
+resource "aws_cloudwatch_log_metric_filter" "apps_ai_failed" {
+  name           = "apps-ai-failed"
+  log_group_name = aws_cloudwatch_log_group.apps_platform.name
+  pattern        = "\"ai_failed\""
+
+  metric_transformation {
+    name          = "PictureFailed"
+    namespace     = "AppsPlatform"
+    value         = "1"
+    default_value = "0"
+  }
+}
+
 # No successful refresh for three hours, for any reason (a timeout, a crash and a missing schedule leave no line of their own).
 # While no app has an audience this is in alarm; it tells no one unless a topic is set.
 resource "aws_cloudwatch_metric_alarm" "apps_audience_stale" {

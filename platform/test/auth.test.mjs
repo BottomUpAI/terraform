@@ -1271,3 +1271,66 @@ test("a browser that navigates to login as a stranger gets a kind page: no names
   assert.doesNotMatch(hostile.body, /<img/);
   assert.match(hostile.body, /&lt;img src=x onerror=alert\(1\)&gt;&quot;&amp;&#39;/);
 });
+
+// --- What reaches the log -------------------------------------------------------------
+
+test("no DID or handle reaches a log line, on any login path, errors included; the counted outcomes are named", async (t) => {
+  // Every place a line could go: console.*, and the process's own streams.
+  const sinks = [];
+  for (const m of ["log", "info", "warn", "error", "debug"]) t.mock.method(console, m, (...a) => sinks.push(a.map(String).join(" ")));
+  t.mock.method(process.stdout, "write", (c) => (sinks.push(String(c)), true));
+  t.mock.method(process.stderr, "write", (c) => (sinks.push(String(c)), true));
+  const lines = () => sinks.filter((x) => x.startsWith("{")).map((x) => JSON.parse(x));
+  const leak = `${DID_A} ${DID_B} ${DID_C} player-a.test player-b.test stranger.test pds.test`;
+
+  // Allowed, then refused (at login, and at the callback for a DID that left the list).
+  const ok = authPlatform();
+  assert.equal((await loginAndCallback(ok)).status, 302);
+  assert.equal((await login(ok.platform, "stranger.test")).status, 403);
+  const gone = authPlatform();
+  const r = await login(gone.platform);
+  gone.ssm.params[ENV.CONFIG_PARAM] = JSON.stringify(testConfig({ apps: { [APP]: { enabled: true, allowlist_dids: [DID_B] } } }));
+  gone.clock.advance(61); // past the config cache
+  const before = lines().filter((l) => l.outcome === "login_refused").length;
+  const refusedAtCallback = await gone.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(r).value } }));
+  assert.equal(refusedAtCallback.status, 403);
+  assert.equal(lines().filter((l) => l.outcome === "login_refused").length, before + 1, "a callback refusal is counted too");
+  // A signed-in call.
+  await ok.platform.handle(request({ path: "/_platform/v1/me", cookies: { "__Host-akmon_session": sessionCookie(await loginAndCallback(ok)) } }));
+
+  // Errors whose text carries a DID, a handle and a host: resolver, store, key, OAuth client, AppView.
+  const boom = () => {
+    throw new Error(`failed for ${leak}`);
+  };
+  const a = authPlatform();
+  a.handles.resolve = boom;
+  await login(a.platform);
+  const b = authPlatform();
+  b.ssm.putParameter = boom;
+  b.ssm.getParameter = boom;
+  await login(b.platform);
+  const c = authPlatform();
+  c.oauth.client = () => ({ authorize: boom, callback: boom });
+  await login(c.platform);
+  await c.platform.handle(request({ path: CALLBACK, query: { state: "s", code: "c" }, cookies: { [LOGIN_COOKIE]: "x" } }));
+  const d = authPlatform();
+  d.db.put = boom;
+  d.db.get = boom;
+  d.db.addWithCaps = boom;
+  await login(d.platform);
+  await d.platform.handle(request({ path: "/_platform/v1/me", cookies: { "__Host-akmon_session": "x" } }));
+  const e = authPlatform({ appView: { get: boom } });
+  await loginAndCallback(e);
+
+  assert.ok(sinks.length >= 8, "lines were written");
+  const all = sinks.join("\n");
+  for (const secret of [DID_A, DID_B, DID_C, "did:plc", "player-a.test", "player-b.test", "stranger.test", "pds.test", "failed for"]) assert.ok(!all.includes(secret), secret);
+  const outcomes = lines().map((l) => l.outcome);
+  assert.ok(outcomes.includes("login_allowed"), "an allowed sign-in is named");
+  assert.ok(outcomes.includes("login_refused"), "a refused sign-in is named");
+  // Only a callback that set a session is "allowed"; only the 403 is "refused".
+  for (const l of lines()) {
+    if (l.outcome === "login_allowed") assert.equal(l.status, 302);
+    if (l.outcome === "login_refused") assert.equal(l.status, 403);
+  }
+});

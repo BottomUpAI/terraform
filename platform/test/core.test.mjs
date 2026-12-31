@@ -1,7 +1,9 @@
 import { test } from "node:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { CEILINGS, appSettings, dataStatus, loadConfig, loadManifest } from "../src/config.mjs";
-import { log } from "../src/log.mjs";
+import { REASONS, log, setLogKey } from "../src/log.mjs";
 import { playerPk } from "../src/app.mjs";
 import { rateKey } from "../src/ratelimit.mjs";
 import {
@@ -259,13 +261,66 @@ test("a limiter that can't count refuses", async (t) => {
 });
 
 test("log drops unknown fields", (t) => {
+  t.after(() => setLogKey(null));
   const lines = [];
   t.mock.method(console, "log", (s) => lines.push(s));
+  setLogKey(ORIGIN_SECRET);
   log({ app: "a", prompt: "x", posts: ["p"] });
-  log({ at: "2026-12-22T00:00:00.000Z", app: "a", did: DID_A, call: "GET /x", status: 200, ms: 3, cost_usd: 0.01, outcome: "ok", handle: "h" });
+  log({ at: "2026-12-22T00:00:00.000Z", app: "a", did: DID_A, call: "GET /x", status: 200, ms: 3, cost_usd: 0.01, outcome: "ok", handle: "h", who: "forged" });
   assert.equal(lines.length, 2);
   assert.deepEqual(JSON.parse(lines[0]), { app: "a" });
-  assert.deepEqual(Object.keys(JSON.parse(lines[1])).sort(), ["app", "at", "call", "cost_usd", "did", "ms", "outcome", "status"]);
+  assert.deepEqual(Object.keys(JSON.parse(lines[1])).sort(), ["app", "at", "call", "cost_usd", "ms", "outcome", "status", "who"]);
+  assert.notEqual(JSON.parse(lines[1]).who, "forged");
+});
+
+test("a DID is never logged: a keyed per-day pseudonym stands in, or nothing without the key", (t) => {
+  t.after(() => setLogKey(null));
+  const lines = [];
+  t.mock.method(console, "log", (s) => lines.push(JSON.parse(s)));
+  const day1 = "2026-12-22T01:00:00.000Z";
+  const day2 = "2026-12-23T01:00:00.000Z";
+  setLogKey(ORIGIN_SECRET);
+  log({ at: day1, did: DID_A });
+  log({ at: day1.replace("01:", "23:"), did: DID_A });
+  log({ at: day1, did: DID_B });
+  log({ at: day2, did: DID_A });
+  setLogKey("another-origin-secret-0123456789");
+  log({ at: day1, did: DID_A });
+  setLogKey(null);
+  log({ at: day1, did: DID_A });
+  log({ at: day1, call: `GET ${DID_A}`, outcome: `failed for ${DID_B}` });
+  const [a1, a1b, b1, a2, other, none, text] = lines;
+  assert.match(a1.who, /^[0-9a-f]{12}$/);
+  assert.equal(a1.who, a1b.who, "one player, one day: the same");
+  assert.notEqual(a1.who, b1.who);
+  assert.notEqual(a1.who, a2.who, "the next day differs");
+  assert.notEqual(a1.who, other.who, "another key differs");
+  // Anyone with the logs and the public DID list, but not the key, can't recompute it.
+  for (const guess of [createHash("sha256").update(DID_A).digest("hex"), createHash("sha256").update(`2026-12-22\0${DID_A}`).digest("hex")]) {
+    assert.ok(!guess.startsWith(a1.who));
+  }
+  assert.equal(none.who, undefined);
+  assert.equal(text.call, "GET [did]");
+  assert.equal(text.outcome, "failed for [did]");
+  assert.ok(!JSON.stringify(lines).includes("did:plc"));
+  log({ reason: `failed for player-a.test ${DID_A}` });
+  assert.equal(lines.at(-1).reason, "internal", "a reason outside the table is never text");
+});
+
+test("a worker that crashes is logged with its pseudonym and its fixed code, never the error's text", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (s) => lines.push(s));
+  const { platform } = withRoutes();
+  platform.worker("boom", async () => {
+    throw new Error(`crash for ${DID_A} player-a.test`);
+  });
+  await platform.work({ worker: "boom", did: DID_A });
+  assert.equal(lines.length, 1);
+  const all = lines.join("\n");
+  assert.ok(!all.includes(DID_A) && !all.includes("player-a.test") && !all.includes("crash for"));
+  const first = JSON.parse(lines[0]);
+  assert.equal(first.outcome, "error");
+  assert.match(first.who, /^[0-9a-f]{12}$/);
 });
 
 // --- More of the core ----------------------------------------------------------
@@ -277,9 +332,10 @@ test("each request is logged with only the whitelisted fields", async (t) => {
   const cookies = await signIn(db, clock);
   await platform.handle(request({ cookies, query: { prompt: "secret" } }));
   const line = JSON.parse(lines.at(-1));
-  assert.deepEqual(Object.keys(line).sort(), ["app", "at", "call", "did", "ms", "status"]);
+  assert.deepEqual(Object.keys(line).sort(), ["app", "at", "call", "ms", "status", "who"]);
   assert.equal(line.app, APP);
-  assert.equal(line.did, DID_A);
+  assert.match(line.who, /^[0-9a-f]{12}$/);
+  assert.ok(!lines.at(-1).includes(DID_A));
   assert.equal(line.call, `GET ${WHOAMI}`);
   assert.equal(line.status, 200);
 });
@@ -386,4 +442,16 @@ test("loadManifest validates and caches for 60 s", async () => {
   assert.equal(s3.calls, 1);
   assert.equal(await loadManifest(s3, "other-app", clock, BUCKET), null);
   assert.equal(await loadManifest(s3, "../x", clock, BUCKET), null);
+});
+
+test("the metric filters in apps.tf count words the platform really logs (the three counted outcomes)", () => {
+  const tf = readFileSync(new URL("../../apps.tf", import.meta.url), "utf8");
+  const source = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
+  for (const [word, metric, file] of [["login_refused", "LoginRefused", "auth.mjs"], ["login_allowed", "LoginAllowed", "auth.mjs"], ["ai_failed", "PictureFailed", "ai.mjs"]]) {
+    assert.ok(tf.includes(`pattern        = "\\"${word}\\""`), `${word} is a filter pattern`);
+    assert.ok(tf.includes(`name          = "${metric}"`), metric);
+    assert.ok(source(file).includes(`"${word}"`), `${file} logs ${word}`);
+    assert.ok(!REASONS.has(word), "a reason code must not look like a counted outcome");
+  }
+  assert.ok(source("app.mjs").includes('new Set(["login_refused", "login_allowed"])'));
 });

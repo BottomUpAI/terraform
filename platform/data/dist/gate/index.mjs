@@ -671,7 +671,8 @@ import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 
 // src/log.mjs
-var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "rate_retries", "members", "added", "removed"];
+import { createHmac } from "node:crypto";
+var FIELDS = ["at", "app", "who", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "rate_retries", "members", "added", "removed"];
 var REASONS = /* @__PURE__ */ new Set([
   "scope_refused",
   // the authorization server refused the scope
@@ -796,10 +797,18 @@ for (const code of [
   "registry_missing"
   // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
+var logKey = null;
+function pseudonym(fields) {
+  if (!logKey || typeof fields.did !== "string" || fields.did === "") return void 0;
+  const day = (typeof fields.at === "string" ? fields.at : (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10);
+  return createHmac("sha256", logKey).update(`${day}\0${fields.did}`).digest("hex").slice(0, 12);
+}
+var DID_IN_TEXT = /did:[a-z0-9]+:[A-Za-z0-9._:%-]+/gi;
 function log(fields) {
   const out = {};
   for (const k of FIELDS) {
-    if (fields && Object.hasOwn(fields, k) && fields[k] !== void 0) out[k] = fields[k];
+    const v = k === "who" ? fields ? pseudonym(fields) : void 0 : fields && Object.hasOwn(fields, k) ? fields[k] : void 0;
+    if (v !== void 0) out[k] = typeof v === "string" ? v.replace(DID_IN_TEXT, "[did]") : v;
   }
   if (out.reason !== void 0 && !REASONS.has(out.reason)) out.reason = "internal";
   console.log(JSON.stringify(out));

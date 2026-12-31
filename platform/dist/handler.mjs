@@ -19790,7 +19790,8 @@ import { performance as performance2 } from "node:perf_hooks";
 import { createHash } from "node:crypto";
 
 // src/log.mjs
-var FIELDS = ["at", "app", "did", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "rate_retries", "members", "added", "removed"];
+import { createHmac } from "node:crypto";
+var FIELDS = ["at", "app", "who", "call", "status", "ms", "cost_usd", "outcome", "reason", "out_tokens", "reasoning_tokens", "rate_retries", "members", "added", "removed"];
 var REASONS = /* @__PURE__ */ new Set([
   "scope_refused",
   // the authorization server refused the scope
@@ -19915,10 +19916,21 @@ for (const code of [
   "registry_missing"
   // the gate: an app in data_apps has no registry entry (logged at most once a minute per app)
 ]) REASONS.add(code);
+var logKey = null;
+function setLogKey(secret) {
+  logKey = typeof secret === "string" && secret !== "" ? createHmac("sha256", secret).update("log-pseudonym-v1").digest() : null;
+}
+function pseudonym(fields) {
+  if (!logKey || typeof fields.did !== "string" || fields.did === "") return void 0;
+  const day2 = (typeof fields.at === "string" ? fields.at : (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10);
+  return createHmac("sha256", logKey).update(`${day2}\0${fields.did}`).digest("hex").slice(0, 12);
+}
+var DID_IN_TEXT = /did:[a-z0-9]+:[A-Za-z0-9._:%-]+/gi;
 function log(fields) {
   const out = {};
   for (const k of FIELDS) {
-    if (fields && Object.hasOwn(fields, k) && fields[k] !== void 0) out[k] = fields[k];
+    const v = k === "who" ? fields ? pseudonym(fields) : void 0 : fields && Object.hasOwn(fields, k) ? fields[k] : void 0;
+    if (v !== void 0) out[k] = typeof v === "string" ? v.replace(DID_IN_TEXT, "[did]") : v;
   }
   if (out.reason !== void 0 && !REASONS.has(out.reason)) out.reason = "internal";
   console.log(JSON.stringify(out));
@@ -20500,7 +20512,7 @@ async function loadManifest(s3, name, clock = systemClock, bucket = process.env.
 import { createHash as createHash5, randomBytes } from "node:crypto";
 
 // src/bsky.mjs
-import { createHash as createHash3, createHmac } from "node:crypto";
+import { createHash as createHash3, createHmac as createHmac2 } from "node:crypto";
 
 // src/http.mjs
 var BASE_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
@@ -20718,7 +20730,7 @@ function checkRelationships(r, did, asked) {
   for (const d of want) if (!got.has(d)) throw bad();
   return out;
 }
-var mootRef = (refSecret2, app, did) => createHmac("sha256", refSecret2).update(`${app}|${did}`).digest("base64url").slice(0, 16);
+var mootRef = (refSecret2, app, did) => createHmac2("sha256", refSecret2).update(`${app}|${did}`).digest("base64url").slice(0, 16);
 var text = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
 function buildMootList({ candidates, profiles, blockedDids = [], hiddenDids = [] }, refSecret2, app) {
   if (typeof refSecret2 !== "string" || refSecret2 === "") throw new Error("no ref secret");
@@ -22231,13 +22243,13 @@ async function finish(deps, { pk, id, gen, reservation, status, result = {}, usd
   const gone = !won;
   const s = await settle(db, reservation, usd);
   await releaseSlots(db, pk, id, gen);
-  if (!quiet || !s.ok) {
+  if (!quiet || !s.ok || status === "failed") {
     log({
       at: new Date(t * 1e3).toISOString(),
       app,
       did,
       call: "worker ai",
-      outcome: s.ok ? status : `${status}, settle failed`,
+      outcome: status === "failed" ? s.ok ? "ai_failed" : "ai_failed, settle failed" : s.ok ? status : `${status}, settle failed`,
       cost_usd: s.ok ? s.charged_micro / 1e6 : void 0,
       reason,
       out_tokens: tokens?.out,
@@ -35645,14 +35657,14 @@ function notInvited(req) {
   const accept = String(req.headers?.accept ?? "");
   const priv = req.app === "interview";
   if (/\bapplication\/json\b/i.test(accept) && !/\btext\/html\b/i.test(accept)) {
-    return { status: 403, body: { error: "not invited", message: priv ? PRIVATE_MESSAGE : NOT_INVITED_MESSAGE } };
+    return { status: 403, outcome: "login_refused", body: { error: "not invited", message: priv ? PRIVATE_MESSAGE : NOT_INVITED_MESSAGE } };
   }
   const title = escapeHtml(text2(req.manifest?.title, 80) || "This game");
   if (priv) {
-    return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>Private</h1><p>${escapeHtml(PRIVATE_MESSAGE)}</p></main></body></html>` };
+    return { status: 403, outcome: "login_refused", headers: { "content-type": "text/html; charset=utf-8" }, body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>Private</h1><p>${escapeHtml(PRIVATE_MESSAGE)}</p></main></body></html>` };
   }
   const page2 = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></main></body></html>`;
-  return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page2 };
+  return { status: 403, outcome: "login_refused", headers: { "content-type": "text/html; charset=utf-8" }, body: page2 };
 }
 var unavailable2 = () => failure(503, "platform unavailable");
 var text2 = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
@@ -35886,7 +35898,7 @@ async function callbackSteps(req, deps, signal, deadlineAt) {
     } catch (err) {
       return because(unavailable2(), signal.aborted ? "deadline" : REASONS.has(err?.reason) ? err.reason : "internal");
     }
-    return { status: 302, headers: { location: "/" }, cookies: [sessionCookie(cookie, SESSION_SECONDS)] };
+    return { status: 302, outcome: "login_allowed", headers: { location: "/" }, cookies: [sessionCookie(cookie, SESSION_SECONDS)] };
   } finally {
     try {
       await session?.signOut();
@@ -36004,7 +36016,7 @@ function atprotoHandles() {
 }
 
 // src/interview.mjs
-import { createHash as createHash9, createHmac as createHmac3, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+import { createHash as createHash9, createHmac as createHmac4, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
 
 // src/signin-suggest.mjs
 var AVATAR_HOST2 = "https://cdn.bsky.app";
@@ -36049,7 +36061,7 @@ var NONCE = /^[A-Za-z0-9_-]{16,64}$/;
 var SKEW = 60;
 var LIFE = 40;
 var sha = (b) => createHash9("sha256").update(b).digest("hex");
-var mac = (key, parts) => createHmac3("sha256", key).update(parts.join("\n")).digest("hex");
+var mac = (key, parts) => createHmac4("sha256", key).update(parts.join("\n")).digest("hex");
 var same = (a, b) => typeof a === "string" && a.length === b.length && timingSafeEqual3(Buffer.from(a), Buffer.from(b));
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 var CSS = "*{box-sizing:border-box}body{margin:0;min-height:100vh;color:#efe3c6;font:18px/1.45 Georgia,serif;background:linear-gradient(#10213a,#0a1424 70%)}main{max-width:34rem;margin:0 auto;padding:18px 16px 48px}h1{margin:6px auto 18px;width:max-content;max-width:100%;padding:6px 22px;font-size:15px;font-weight:400;letter-spacing:.32em;text-transform:uppercase;color:#e9c46a;border:3px double #b98d3c}p{margin:0 0 14px}.state{font-size:24px;color:#e9c46a}.fine{margin-top:14px;color:#9c937c;font-size:14px}input{display:block;width:100%;min-height:54px;margin:8px 0 18px;padding:10px 12px;border:2px solid #b98d3c;border-radius:6px;background:#0a1424;color:inherit;font:inherit}button{width:100%;min-height:56px;border:2px solid #b98d3c;border-radius:6px;background:#6f1d2b;color:#f6ecd0;font:inherit}" + SUGGEST_CSS;
@@ -36199,11 +36211,11 @@ function registerInterview(platform) {
 }
 
 // src/ratelimit.mjs
-import { createHmac as createHmac4 } from "node:crypto";
+import { createHmac as createHmac5 } from "node:crypto";
 var PLAYER_PER_MINUTE = 120;
 var LOGIN_IP_PER_MINUTE = 10;
 function rateKey(kind, value, secret) {
-  return `rate#${kind}#${createHmac4("sha256", secret).update(`${kind}\0${value}`).digest("hex")}`;
+  return `rate#${kind}#${createHmac5("sha256", secret).update(`${kind}\0${value}`).digest("hex")}`;
 }
 async function allow(db, clock, pk, limit) {
   const minute2 = Math.floor(clock.now() / 60);
@@ -36345,6 +36357,7 @@ var SESSION_COOKIE = "__Host-akmon_session";
 var LOGIN_PATH = "/_platform/v1/auth/login";
 var SECRET_CACHE_SECONDS = 60;
 var SAFE_METHODS = /* @__PURE__ */ new Set(["GET", "HEAD"]);
+var COUNTED_OUTCOMES = /* @__PURE__ */ new Set(["login_refused", "login_allowed"]);
 var sha256 = (s) => createHash10("sha256").update(s).digest();
 var playerPk = (app, did) => `app#${app}/player#${did}`;
 var sharedPk = (app) => `app#${app}/shared`;
@@ -36411,6 +36424,7 @@ function createPlatform(deps) {
   }
   async function run(req, entry) {
     const secret = await originSecret();
+    setLogKey(secret);
     if (secret === null) return failure(503, "platform unavailable");
     if (!sameSecret(req.headers?.["x-origin-verify"], secret)) return failure(403, "forbidden");
     const config = await loadConfig(ssm, clock, env.CONFIG_PARAM);
@@ -36486,6 +36500,7 @@ function createPlatform(deps) {
       return failure(500, "internal error");
     }
     if (typeof out.reason === "string") entry.reason = out.reason;
+    if (COUNTED_OUTCOMES.has(out.outcome)) entry.outcome = out.outcome;
     return respond(out);
   }
   const platform = {
@@ -36528,12 +36543,13 @@ function createPlatform(deps) {
     // Events the platform sends itself (AI jobs, Task 9). An unknown worker is logged and dropped;
     // a failed one is logged and not retried.
     async work(event) {
+      setLogKey(await originSecret());
       const fn = workers.get(event?.worker);
       if (!fn) return log({ at: new Date(clock.now() * 1e3).toISOString(), outcome: "unknown worker" });
       try {
         await fn(event, deps);
       } catch {
-        log({ at: new Date(clock.now() * 1e3).toISOString(), call: `worker ${event.worker}`, outcome: "error" });
+        log({ at: new Date(clock.now() * 1e3).toISOString(), call: `worker ${event.worker}`, outcome: "error", did: event.did });
       }
     }
   };
