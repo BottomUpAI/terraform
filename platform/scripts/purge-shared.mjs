@@ -8,12 +8,13 @@
 //   TABLE=... BUCKET=... MOOT_DID=... node platform/scripts/purge-shared.mjs <app> --apply
 //
 // For <app> only, it deletes every shared image made from that DID (one per recipe and avatar they have had):
-//   1. every player's own records of it: the media# item that points at it, the job that made or took it, and the
-//      gen (reuse) item of that job, so no player is left holding a record of a picture that is gone
-//   2. its object under media/<app>/shared/
-//   3. its shared item
-// in that order: a record never points at a missing object, and a run that stops part way is finished by running
-// it again (the shared item is still there to find until the end). It prints counts only. It refuses to --apply while
+//   1. its shared item, so no run can take the picture any more
+//   2. every player's own records of it (found from the players' side, scanned again after step 1): the media# item
+//      that points at it, the job that made or took it, and the gen (reuse) item of that job
+//   3. its object under media/<app>/shared/
+// in that order: a record never points at a missing object. A run that stops after step 1 is finished by running it
+// again, which finds the players' records by their pointer to the picture; only an object whose every record is gone
+// is not found again (keep-pictures.mjs counts the objects no record names). It prints counts only. It refuses to --apply while
 // one of the person's shared images is still being made (a job holds its claim for ten minutes at most): wait, run again.
 //
 // It does not stop a later run from painting the person again: any player of the app whose moot list holds
@@ -32,36 +33,43 @@ export async function purgeShared({ db, s3, bucket, apply = false, print = conso
   if (!bucket) throw new Error("purge-shared: no bucket");
   const counts = { images: 0, players: 0, records: 0, objects: 0, pending: 0 };
   const who = sha16(did);
-  const mine = (await db.query(sharedPk(app), { skPrefix: "shared#" })).filter((it) => SHARED_SK_RE.exec(it.sk)?.[3] === who);
+  const ofThem = (sk) => typeof sk === "string" && SHARED_SK_RE.exec(sk)?.[3] === who;
+  const mine = (await db.query(sharedPk(app), { skPrefix: "shared#" })).filter((it) => ofThem(it.sk));
   counts.pending = mine.filter((it) => it.status === "pending").length;
   const sks = new Set(mine.map((it) => it.sk));
-  counts.images = sks.size;
 
-  // Whose records point at them: every media# item of this app's players whose `shared` is one of them.
-  const players = new Set();
-  const records = [];
-  for (const it of await db.scan({ pkPrefix: `app#${app}/player#` })) {
-    if (!it.sk.startsWith("media#") || !sks.has(it.shared)) continue;
-    const id = it.sk.slice("media#".length);
-    records.push([it.pk, it.sk]);
-    const job = await db.get(it.pk, `job#${id}`);
-    if (job) {
-      records.push([it.pk, `job#${id}`]);
-      if (typeof job.gen === "string" && (await db.get(it.pk, job.gen))?.job === id) records.push([it.pk, job.gen]);
+  // Every player's records of them, found from the players' side too, so a record whose shared item is already gone
+  // (and so its object) is found as well: the media# item, the job, and the job's gen item.
+  const scanRecords = async () => {
+    const found = [];
+    const pks = new Set();
+    for (const it of await db.scan({ pkPrefix: `app#${app}/player#` })) {
+      if (!it.sk.startsWith("media#") || !ofThem(it.shared)) continue;
+      const id = it.sk.slice("media#".length);
+      sks.add(it.shared);
+      found.push([it.pk, it.sk]);
+      const job = await db.get(it.pk, `job#${id}`);
+      if (job) {
+        found.push([it.pk, `job#${id}`]);
+        if (typeof job.gen === "string" && (await db.get(it.pk, job.gen))?.job === id) found.push([it.pk, job.gen]);
+      }
+      pks.add(it.pk);
     }
-    players.add(it.pk);
-  }
-  counts.players = players.size;
-  counts.records = records.length;
-  counts.objects = mine.length;
+    return { found, pks };
+  };
+  const first = await scanRecords();
+  counts.players = first.pks.size;
+  counts.records = first.found.length;
+  counts.images = sks.size;
+  counts.objects = sks.size;
 
   if (apply) {
     if (counts.pending > 0) throw new Error("a shared image of this person is being made: wait ten minutes and run again");
-    for (const [pk, sk] of records) await db.delete(pk, sk);
-    for (const it of mine) {
-      await s3.deleteObject(bucket, sharedMediaKey(app, it.sk));
-      await db.delete(sharedPk(app), it.sk);
-    }
+    // The shared items first, so no run can take a picture that is going; then every player's records (scanned
+    // again, for any that landed meanwhile); the objects last, so no record points at a missing object.
+    for (const sk of sks) await db.delete(sharedPk(app), sk);
+    for (const [pk, sk] of (await scanRecords()).found) await db.delete(pk, sk);
+    for (const sk of sks) await s3.deleteObject(bucket, sharedMediaKey(app, sk));
   }
   print(`${apply ? "PURGED" : "DRY RUN"} ${app}: ${counts.images} shared images (${counts.pending} still being made), held by ${counts.players} players in ${counts.records} records, ${counts.objects} objects`);
   return counts;

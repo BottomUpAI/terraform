@@ -11,7 +11,7 @@
 //
 // Out: generated PNGs, one per image job, kept per player per app:
 //   S3   media/<app>/<sha256(did)[:16]>/<id>.png
-//   Db   <playerPk> / media#<id>   { ref, key, recipe, stored_at, expires_at }
+//   Db   <playerPk> / media#<id>   { ref, key, recipe, stored_at }  (no expires_at: kept)
 // `ref` is the moot's ref, or "-" for a recipe whose input isn't a moot
 // (bsky.mjs dropStale deletes a dropped moot's media by it).
 //

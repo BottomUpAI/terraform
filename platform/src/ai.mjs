@@ -115,13 +115,13 @@
 //   media#<id>                                  see media.mjs (the id is the job's)
 // p16 is sha256 of the params (sorted, as JSON), first 16 hex characters.
 // And in the app's shared partition (sharedPk), see media.mjs:
-//   <sharedSk>                                  { status: "pending" | "done", job, media_key, created_at, stored_at?, expires_at }
+//   <sharedSk>                                  { status: "pending" | "done", job, media_key, created_at, stored_at?, expires_at (pending only) }
 //                                               pending: LOCK_SECONDS; done: kept (media.mjs)
 // Logs carry only log.mjs's fields: never a prompt, template, motif, theme,
 // post, avatar or its URL, or a moot's DID.
 import { createHash, randomBytes } from "node:crypto";
 import { playerPk, sharedPk } from "./app.mjs";
-import { HIDDEN_PREFIX, playerPosts, resolveRef } from "./bsky.mjs";
+import { HIDDEN_PREFIX, ME_SK, MOOTS_SK, playerPosts, resolveRef } from "./bsky.mjs";
 import { CEILINGS, NAME_RE, loadManifest } from "./config.mjs";
 import { busy, failure } from "./http.mjs";
 import { log } from "./log.mjs";
@@ -441,6 +441,11 @@ async function sharedHit(deps, { pk, sk, shared, name, recipe, ref, params, gen 
   });
   // The gen item last, so a reuse only ever finds a finished result.
   await attachShared(deps.db, { pk, id, sk, shared, ref, recipe: name, gen, t });
+  // A DELETE /me that ran meanwhile took the player's moot list: what was just written has no owner, and no expiry to end it.
+  if (!(await deps.db.get(pk, MOOTS_SK)) && !(await deps.db.get(pk, ME_SK))) {
+    for (const s of [gen, mediaSk(id), jobSk(id)]) if (s) await deps.db.delete(pk, s);
+    return null;
+  }
   return id;
 }
 
@@ -524,6 +529,7 @@ async function runRecipe(req, deps) {
     const hit = await refreshShared(deps, req.app, shared);
     if (hit) {
       const job = await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen });
+      if (!job) return failure(404, "not found");
       return { status: 200, body: { job, media: `/_platform/v1/media/${job}` } };
     }
     const open = await db.get(sharedPk(req.app), shared);
@@ -942,8 +948,13 @@ export async function aiWorker(event, deps) {
   } catch (err) {
     result = null;
     // A picture the job wrote is taken back, records first: no record is left pointing at a missing object.
-    for (const sk of wrote.sks) if (sk.startsWith("media#")) await db.delete(pk, sk).catch(() => {});
-    for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key).catch(() => {});
+    // An object goes only once every record that names it is gone: if a delete fails, all stay (an object its folder still finds).
+    try {
+      for (const sk of wrote.sks) if (sk.startsWith("media#")) await db.delete(pk, sk);
+      for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key);
+    } catch {
+      // Left for DELETE /me or a purge, which find them by the player's folder.
+    }
     reason = failReason(err);
     tokens = err?.tokens;
   }

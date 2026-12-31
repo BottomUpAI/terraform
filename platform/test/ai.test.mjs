@@ -2482,3 +2482,35 @@ test("purge-shared removes one person's shared picture from every player, record
   await assert.rejects(purgeShared({ ...args, print }, APP, "not-a-did"), /not a DID/);
   await assert.rejects(purgeShared({ ...args, print }, "Bad Name", MOOT_DID), /app name/);
 });
+
+test("a failed rollback never leaves a record pointing at a deleted object", async (t) => {
+  quietly(t);
+  const p = await aiPlatform();
+  const put = p.db.put;
+  const del = p.db.delete;
+  p.db.put = (item, opts) => (item.sk.startsWith("gen#") ? Promise.reject(new Error("table down")) : put(item, opts));
+  p.db.delete = (pk, sk) => (sk.startsWith("media#") ? Promise.reject(new Error("table down")) : del(pk, sk));
+  const job = body(await p.run({ recipe: "creature", ref: MOOT.ref, params: { mood: "calm" } })).job;
+  await p.drain();
+  p.db.put = put;
+  p.db.delete = del;
+  const item = await p.db.get(p.pk, `media#${job}`);
+  assert.ok(item, "the record stayed");
+  assert.ok(p.s3.objects[`${BUCKET}/${item.key}`], "so did its object");
+});
+
+test("a shared hit that lands after DELETE /me leaves nothing behind", async (t) => {
+  quietly(t);
+  const p = await refPlatform();
+  await p.run({ recipe: "portrait", ref: MOOT.ref });
+  await p.drain();
+  const put = p.db.put;
+  p.db.put = async (item, opts) => {
+    if (item.pk === PB && item.sk.startsWith("gen#")) await p.db.deletePartition(PB);
+    return put(item, opts);
+  };
+  const r = await p.runB({ recipe: "portrait", ref: MOOT.ref });
+  p.db.put = put;
+  assert.equal(r.status, 404);
+  assert.deepEqual((await p.db.query(PB)).filter((it) => /^(job|media|gen)#/.test(it.sk)), []);
+});

@@ -22026,6 +22026,10 @@ async function sharedHit(deps, { pk, sk, shared, name, recipe, ref, params, gen 
     finished_at: t
   });
   await attachShared(deps.db, { pk, id, sk, shared, ref, recipe: name, gen, t });
+  if (!await deps.db.get(pk, MOOTS_SK) && !await deps.db.get(pk, ME_SK)) {
+    for (const s of [gen, mediaSk(id), jobSk(id)]) if (s) await deps.db.delete(pk, s);
+    return null;
+  }
   return id;
 }
 async function sharedWait(deps, { pk, sk, name, recipe, ref, params, gen }) {
@@ -22096,6 +22100,7 @@ async function runRecipe(req, deps) {
     const hit = await refreshShared(deps, req.app, shared);
     if (hit) {
       const job = await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen });
+      if (!job) return failure(404, "not found");
       return { status: 200, body: { job, media: `/_platform/v1/media/${job}` } };
     }
     const open = await db.get(sharedPk(req.app), shared);
@@ -22430,10 +22435,11 @@ async function aiWorker(event, deps) {
     await tracked.db.put({ pk, sk: job.gen, job: id, ...typeof result.media === "string" ? {} : { expires_at: t + RETAIN_SECONDS } });
   } catch (err) {
     result = null;
-    for (const sk of wrote.sks) if (sk.startsWith("media#")) await db.delete(pk, sk).catch(() => {
-    });
-    for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key).catch(() => {
-    });
+    try {
+      for (const sk of wrote.sks) if (sk.startsWith("media#")) await db.delete(pk, sk);
+      for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key);
+    } catch {
+    }
     reason = failReason(err);
     tokens = err?.tokens;
   }

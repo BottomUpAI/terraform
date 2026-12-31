@@ -1,6 +1,8 @@
 // The real AWS clients for the hand-run scripts (keep-pictures.mjs, purge-shared.mjs). Built here and only
 // here, so the scripts themselves run on the test fakes. Needs TABLE and BUCKET in the environment and AWS
 // credentials that can scan and write the table and list, read and delete media/ in the apps bucket.
+const covers = (prefix) => prefix === undefined || prefix === "" || "media/".startsWith(prefix) || prefix.startsWith("media/");
+
 export async function realClients() {
   const { TABLE: table, BUCKET: bucket } = process.env;
   if (!table || !bucket) throw new Error("set TABLE and BUCKET");
@@ -25,11 +27,12 @@ export async function realClients() {
     async deleteObject(b, key) {
       await s3Client.send(new DeleteObjectCommand({ Bucket: b, Key: key }));
     },
-    // Whether an enabled lifecycle rule could still expire media/ objects.
+    // Whether an enabled lifecycle rule could still expire media/ objects (any prefix that reaches into media/, or none).
+    // `covers` is a closure below.
     async mediaExpires(b) {
       try {
         const r = await s3Client.send(new GetBucketLifecycleConfigurationCommand({ Bucket: b }));
-        return (r.Rules ?? []).some((rule) => rule.Status === "Enabled" && rule.Expiration && (rule.Filter?.Prefix === "media/" || rule.Filter?.Prefix === undefined || rule.Prefix === "media/"));
+        return (r.Rules ?? []).some((rule) => rule.Status === "Enabled" && rule.Expiration && covers(rule.Filter?.Prefix ?? rule.Prefix));
       } catch (err) {
         if (err?.name === "NoSuchLifecycleConfiguration") return false;
         throw err;

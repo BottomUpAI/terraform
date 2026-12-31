@@ -95,7 +95,7 @@ Use the `apps` project's own key. Until the parameter exists, the platform can't
 
 A finished picture is kept for as long as its game is up, shared pictures and a player's own. Nothing about a picture expires: not its object under `media/` (the bucket has no lifecycle rule on `media/`; only the one that aborts unfinished uploads after a day is left), and not its records, which carry no `expires_at`: the player's `media#<id>` item, the job that made it, the `gen#` item that lets a later run reuse it (so the same recipe, template, moot and params never paints, or pays, twice), and a shared picture's shared item. A text's job and `gen#` item still run out 30 days from their last use, and so do sessions, sign-in items, counters, the motif and posts caches and the job state of a job that did not finish (a day). Only a picture is kept.
 
-A picture and its records live and die together. The object is written first, then the records, so a failure leaves at worst an object its folder still finds, never a record without its object; a job that fails after writing a picture takes its records, then its object, back. A use that finds an object gone makes the picture again. A record made before this rule has an `expires_at` until the one-time step below, or its next use, takes it off.
+A picture and its records live and die together. The object is written first, then the records, so a failure leaves at worst an object its folder still finds, which DELETE /me and the purges delete by prefix (a worker killed mid-job leaves such an object, or a record of a picture no job reached: `keep-pictures.mjs` counts the objects no record names, as a check), and the rollback never deletes an object while a record still names it; a job that fails after writing a picture takes its records, then its object, back. A use that finds an object gone makes the picture again. A record made before this rule has an `expires_at` until the one-time step below, or its next use, takes it off.
 
 What ends a picture, and nothing else does:
 
@@ -105,7 +105,7 @@ What ends a picture, and nothing else does:
 | A moot dropped, blocked or hidden | `bsky.mjs` deletes that player's items for the moot and their own objects | `bsky.test.mjs`, `ai.test.mjs` |
 | One app removed | `node platform/scripts/purge-app.mjs <name>` (Runbook) | `ai.test.mjs` "purge removes them" |
 | One person's shared picture, when that person asks | `MOOT_DID=did:... node platform/scripts/purge-shared.mjs <app>` (dry run; add `--apply`): every player's records of it, then its object, then its shared item. Counts only. It does not stop a later run painting them again: they block the account the game signs in with, or the app's owner takes the recipe off | `ai.test.mjs` "purge-shared" |
-| A job that failed or was erased while it ran | the worker takes back what it wrote (records first) | `ai.test.mjs` |
+| A job that failed or was erased while it ran | the worker takes back what it wrote: after a failure the records, then the object (the object stays if a record would not go); after an erase, the object, then the records | `ai.test.mjs` |
 | An unfinished upload | the bucket's `abort-stale-uploads` rule (1 day) | `terraform test` |
 
 Every key is unchanged (`test/keys.test.mjs` pins them against the code from before), so every existing picture is still found and nothing is painted again.
