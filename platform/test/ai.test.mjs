@@ -953,6 +953,25 @@ test("reference avatar: the avatar is the edit call's input image, read once", a
   assert.equal(editCalls(q.openai)[0].body.size, "1024x1536");
 });
 
+test("background transparent: asked of both image calls, and of neither without it", async (t) => {
+  quietly(t);
+  const manifest = structuredClone(REF_MANIFEST);
+  manifest.recipes.portrait.background = "transparent";
+  manifest.recipes.lamp = { kind: "image", input: "none", template: "A lamp.", background: "transparent" };
+  const p = await refPlatform({ manifest });
+  await p.run({ recipe: "portrait", ref: MOOT.ref });
+  await p.drain();
+  await p.run({ recipe: "lamp" });
+  await p.drain();
+  await p.run({ recipe: "sketch", ref: MOOT.ref });
+  await p.drain();
+  const [portrait, sketch] = editCalls(p.openai);
+  assert.equal(portrait.body.background, "transparent");
+  assert.equal(portrait.body.output_format, "png");
+  assert.ok(!("background" in sketch.body));
+  assert.equal(imageCalls(p.openai)[0].body.background, "transparent");
+});
+
 test("reference avatar: the reserve adds the input image's tokens", async (t) => {
   quietly(t);
   const withRef = structuredClone(REF_MANIFEST);
@@ -1419,6 +1438,13 @@ test("shared: a generator erased or hidden mid-run leaves the shared image", asy
     assert.equal(hit.status, 200, how);
     assert.equal((await p.getB(`/_platform/v1/media/${body(hit).job}`)).status, 200, how);
   }
+});
+
+test("openai adapter: images/edits sends the background when asked", async () => {
+  const f = fakeFetch([new Response(JSON.stringify({ data: [] }), { status: 200 })]);
+  const image = { bytes: Buffer.from("fake jpeg bytes"), type: "image/jpeg" };
+  await openaiApi({ fetch: f }).post("images/edits", { model: "m", prompt: "p", n: 1, background: "transparent", image }, "sk-test");
+  assert.equal(f.calls[0].init.body.get("background"), "transparent");
 });
 
 test("openai adapter: images/edits is multipart with the avatar as image[]", async () => {

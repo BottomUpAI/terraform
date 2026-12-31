@@ -247,6 +247,21 @@ test("reference and shared: on image recipes with input moot only", () => {
   assert.notEqual(good(withPortrait({ reference: "avatar" })).recipes.portrait.template_hash, plain);
 });
 
+test("background: transparent only, on any image recipe", () => {
+  const portrait = { kind: "image", input: "moot", template: "A creature shaped by {{moot.motifs}}." };
+  const withPortrait = (r) => edit((m) => (m.recipes.portrait = { ...portrait, ...r }));
+  const BG = "recipe portrait: background must be transparent, on an image recipe";
+  for (const r of [{ background: "opaque" }, { background: true }, { background: null }, { kind: "text", background: "transparent" }]) {
+    assert.ok(bad(withPortrait(r)).includes(BG), JSON.stringify(r));
+  }
+  const m = good(withPortrait({ background: "transparent" }));
+  assert.equal(m.recipes.portrait.background, "transparent");
+  assert.equal("background" in m.recipes.creature, false);
+  good(withPortrait({ input: "none", template: "A lamp.", background: "transparent" }));
+  // It asks for another picture, so it has another hash; a recipe without it hashes as before (the test above).
+  assert.notEqual(m.recipes.portrait.template_hash, good(withPortrait({})).recipes.portrait.template_hash);
+});
+
 test("a missing or malformed byte length fails closed", () => {
   const { obj, len } = load(1);
   assert.equal(validateManifest(obj, len).ok, true);

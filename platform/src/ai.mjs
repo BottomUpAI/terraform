@@ -396,7 +396,7 @@ async function reuse(deps, pk, gen, { app, shared = null } = {}) {
 // The recipe part of a sharedSk: template_hash's fields plus the image model and quality
 // in force, so a change to any of them makes a new shared image.
 const sharedRecipeHash = (recipe, env) =>
-  sha16(JSON.stringify([recipe.template, recipe.kind, recipe.size, env.IMAGE_QUALITY, env.IMAGE_MODEL, recipe.reference ?? null]));
+  sha16(JSON.stringify([recipe.template, recipe.kind, recipe.size, env.IMAGE_QUALITY, env.IMAGE_MODEL, recipe.reference ?? null, ...(recipe.background ? [recipe.background] : [])]));
 /** The sharedSk (media.mjs) for a shared recipe and a moot. */
 export const sharedKeyFor = (name, recipe, moot, env) =>
   sharedSk({ recipe: name, recipeHash: sharedRecipeHash(recipe, env), did: moot.did, cid: avatarCid(moot.avatar, moot.did) });
@@ -802,7 +802,7 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
     if (recipe.reference === "avatar" && !image) {
       log({ at: new Date(now(deps) * 1000).toISOString(), app, did, call: "worker ai", outcome: "no avatar input", reason: "avatar_unavailable" });
     }
-    const ask = { model: env.IMAGE_MODEL, prompt, size: recipe.size, quality: env.IMAGE_QUALITY, n: 1 };
+    const ask = { model: env.IMAGE_MODEL, prompt, size: recipe.size, quality: env.IMAGE_QUALITY, n: 1, ...(recipe.background ? { background: recipe.background } : {}) };
     const res = image
       ? await call(deps, "images/edits", { ...ask, output_format: "png", image }, key, cost, imagePrice(prices))
       : await call(deps, "images/generations", { ...ask, moderation: "auto", output_format: "png" }, key, cost, imagePrice(prices));

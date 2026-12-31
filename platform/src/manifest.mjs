@@ -11,7 +11,10 @@
 //                         (leave the key out instead). A shared recipe has no
 //                         choices, so nothing a player picks can reach it; with
 //                         input "moot" it already can't use {{posts.themes}}.
-// Each is in the normalized recipe only when present, and `reference` joins
+// And one for any image recipe:
+//   background: "transparent"   the picture comes back with nothing behind it (a PNG with
+//                         alpha). The only value; without the key the model decides.
+// Each is in the normalized recipe only when present, and `reference` and `background` join
 // template_hash only when present, so a recipe without them hashes as before.
 import { createHash } from "node:crypto";
 
@@ -25,7 +28,7 @@ const DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 const MANIFEST_KEYS = new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 const USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store", "interview"];
-const RECIPE_KEYS = new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
+const RECIPE_KEYS = new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared", "background"]);
 const REFERENCES = ["avatar"];
 const RECIPE_NAME = /^[a-z0-9_-]{1,32}$/;
 const PARAM_NAME = /^[a-z0-9_]{1,32}$/;
@@ -87,6 +90,9 @@ function recipeProblems(name, r, uses, out) {
   if (has("reference") && (!forMootImage || !REFERENCES.includes(r.reference))) {
     problems.push(`recipe ${name}: reference must be avatar, on an image recipe with input moot`);
   }
+  if (has("background") && (kind !== "image" || r.background !== "transparent")) {
+    problems.push(`recipe ${name}: background must be transparent, on an image recipe`);
+  }
   if (has("shared")) {
     if (r.shared !== true || !forMootImage) problems.push(`recipe ${name}: shared must be true, on an image recipe with input moot`);
     if (has("choices")) problems.push(`recipe ${name}: a shared recipe can't have choices`);
@@ -129,10 +135,12 @@ function recipeProblems(name, r, uses, out) {
     }
     if (has("reference")) done.reference = r.reference;
     if (has("shared")) done.shared = true;
+    if (has("background")) done.background = r.background;
     // Over every field that changes what the model is asked; JSON keeps the boundaries unambiguous.
-    // `reference` only when present, so the hash of a recipe without it is unchanged.
+    // `reference` and `background` only when present, so the hash of a recipe without them is unchanged.
     const hashed = [r.template, kind, input, size, maxTokens];
     if (has("reference")) hashed.push(r.reference);
+    if (has("background")) hashed.push(r.background);
     done.template_hash = createHash("sha256")
       .update(JSON.stringify(hashed))
       .digest("hex")

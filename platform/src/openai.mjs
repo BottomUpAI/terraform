@@ -6,7 +6,7 @@
 //
 // "responses" and "images/generations" send `body` as JSON. "images/edits"
 // is multipart/form-data, built here from a fixed list of fields: model,
-// prompt, size, quality, n and output_format=png from `body`, and
+// prompt, size, quality, n, background (when asked) and output_format=png from `body`, and
 // body.image ({ bytes, type }: PNG, JPEG or WebP, the types the endpoint
 // takes) as `image[]` with its content type and a filename. Nothing else in
 // `body` is sent (an edit has no `moderation` parameter).
@@ -56,7 +56,7 @@ export function editForm(body) {
   const filename = EDIT_IMAGE_TYPES.get(img?.type);
   if (!filename || !(img.bytes instanceof Uint8Array) || img.bytes.length === 0) throw new Error("not an image the edit call takes");
   const form = new FormData();
-  for (const k of ["model", "prompt", "size", "quality", "n"]) {
+  for (const k of ["model", "prompt", "size", "quality", "n", "background"]) {
     if (body[k] !== undefined) form.append(k, String(body[k]));
   }
   form.append("output_format", "png");

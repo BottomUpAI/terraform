@@ -20180,7 +20180,7 @@ var MAX_DATA_USES = 4;
 var DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store", "interview"];
-var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
+var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared", "background"]);
 var REFERENCES = ["avatar"];
 var RECIPE_NAME = /^[a-z0-9_-]{1,32}$/;
 var PARAM_NAME = /^[a-z0-9_]{1,32}$/;
@@ -20231,6 +20231,9 @@ function recipeProblems(name, r, uses5, out) {
   if (has("reference") && (!forMootImage || !REFERENCES.includes(r.reference))) {
     problems.push(`recipe ${name}: reference must be avatar, on an image recipe with input moot`);
   }
+  if (has("background") && (kind !== "image" || r.background !== "transparent")) {
+    problems.push(`recipe ${name}: background must be transparent, on an image recipe`);
+  }
   if (has("shared")) {
     if (r.shared !== true || !forMootImage) problems.push(`recipe ${name}: shared must be true, on an image recipe with input moot`);
     if (has("choices")) problems.push(`recipe ${name}: a shared recipe can't have choices`);
@@ -20273,8 +20276,10 @@ function recipeProblems(name, r, uses5, out) {
     }
     if (has("reference")) done.reference = r.reference;
     if (has("shared")) done.shared = true;
+    if (has("background")) done.background = r.background;
     const hashed = [r.template, kind, input, size, maxTokens];
     if (has("reference")) hashed.push(r.reference);
+    if (has("background")) hashed.push(r.background);
     done.template_hash = createHash2("sha256").update(JSON.stringify(hashed)).digest("hex").slice(0, 16);
     out.push([name, done]);
   }
@@ -21530,7 +21535,7 @@ function editForm(body) {
   const filename = EDIT_IMAGE_TYPES.get(img?.type);
   if (!filename || !(img.bytes instanceof Uint8Array) || img.bytes.length === 0) throw new Error("not an image the edit call takes");
   const form = new FormData();
-  for (const k of ["model", "prompt", "size", "quality", "n"]) {
+  for (const k of ["model", "prompt", "size", "quality", "n", "background"]) {
     if (body[k] !== void 0) form.append(k, String(body[k]));
   }
   form.append("output_format", "png");
@@ -21841,7 +21846,7 @@ async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   await db.put({ ...item, expires_at: until });
   return item.job;
 }
-var sharedRecipeHash = (recipe, env) => sha163(JSON.stringify([recipe.template, recipe.kind, recipe.size, env.IMAGE_QUALITY, env.IMAGE_MODEL, recipe.reference ?? null]));
+var sharedRecipeHash = (recipe, env) => sha163(JSON.stringify([recipe.template, recipe.kind, recipe.size, env.IMAGE_QUALITY, env.IMAGE_MODEL, recipe.reference ?? null, ...recipe.background ? [recipe.background] : []]));
 var sharedKeyFor = (name, recipe, moot, env) => sharedSk({ recipe: name, recipeHash: sharedRecipeHash(recipe, env), did: moot.did, cid: avatarCid(moot.avatar, moot.did) });
 async function attachShared(db, { pk, id, sk, shared, ref, recipe, gen, t }) {
   await db.put({ pk, sk: mediaSk(id), ref, key: shared.media_key, shared: sk, recipe, stored_at: shared.stored_at ?? t, expires_at: t + MEDIA_RETAIN_SECONDS });
@@ -22172,7 +22177,7 @@ async function runJob(deps, { app, did, pk, id, job, cost }) {
     if (recipe.reference === "avatar" && !image) {
       log({ at: new Date(now(deps) * 1e3).toISOString(), app, did, call: "worker ai", outcome: "no avatar input", reason: "avatar_unavailable" });
     }
-    const ask = { model: env.IMAGE_MODEL, prompt, size: recipe.size, quality: env.IMAGE_QUALITY, n: 1 };
+    const ask = { model: env.IMAGE_MODEL, prompt, size: recipe.size, quality: env.IMAGE_QUALITY, n: 1, ...recipe.background ? { background: recipe.background } : {} };
     const res2 = image ? await call(deps, "images/edits", { ...ask, output_format: "png", image }, key, cost, imagePrice(prices)) : await call(deps, "images/generations", { ...ask, moderation: "auto", output_format: "png" }, key, cost, imagePrice(prices));
     const b64 = res2?.data?.[0]?.b64_json;
     const png = typeof b64 === "string" ? Buffer.from(b64, "base64") : null;

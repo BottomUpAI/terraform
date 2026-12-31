@@ -1142,7 +1142,7 @@ var MAX_DATA_USES = 4;
 var DATA_ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 var MANIFEST_KEYS = /* @__PURE__ */ new Set(["platform", "title", "uses", "recipes", "store_version", "store_since", "store_change", "caps"]);
 var USES = ["auth", "bsky.moots", "bsky.posts", "ai", "store", "interview"];
-var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared"]);
+var RECIPE_KEYS = /* @__PURE__ */ new Set(["kind", "input", "template", "size", "max_tokens", "choices", "reference", "shared", "background"]);
 var REFERENCES = ["avatar"];
 var RECIPE_NAME = /^[a-z0-9_-]{1,32}$/;
 var PARAM_NAME2 = /^[a-z0-9_]{1,32}$/;
@@ -1193,6 +1193,9 @@ function recipeProblems(name, r, uses, out) {
   if (has2("reference") && (!forMootImage || !REFERENCES.includes(r.reference))) {
     problems.push(`recipe ${name}: reference must be avatar, on an image recipe with input moot`);
   }
+  if (has2("background") && (kind !== "image" || r.background !== "transparent")) {
+    problems.push(`recipe ${name}: background must be transparent, on an image recipe`);
+  }
   if (has2("shared")) {
     if (r.shared !== true || !forMootImage) problems.push(`recipe ${name}: shared must be true, on an image recipe with input moot`);
     if (has2("choices")) problems.push(`recipe ${name}: a shared recipe can't have choices`);
@@ -1235,8 +1238,10 @@ function recipeProblems(name, r, uses, out) {
     }
     if (has2("reference")) done.reference = r.reference;
     if (has2("shared")) done.shared = true;
+    if (has2("background")) done.background = r.background;
     const hashed = [r.template, kind, input, size, maxTokens];
     if (has2("reference")) hashed.push(r.reference);
+    if (has2("background")) hashed.push(r.background);
     done.template_hash = createHash("sha256").update(JSON.stringify(hashed)).digest("hex").slice(0, 16);
     out.push([name, done]);
   }
