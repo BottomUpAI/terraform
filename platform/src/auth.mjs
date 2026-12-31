@@ -128,15 +128,15 @@ export function notInvited(req) {
   const accept = String(req.headers?.accept ?? "");
   const priv = req.app === "interview";
   if (/\bapplication\/json\b/i.test(accept) && !/\btext\/html\b/i.test(accept)) {
-    return { status: 403, body: { error: "not invited", message: priv ? PRIVATE_MESSAGE : NOT_INVITED_MESSAGE } };
+    return { status: 403, outcome: "login_refused", body: { error: "not invited", message: priv ? PRIVATE_MESSAGE : NOT_INVITED_MESSAGE } };
   }
   const title = escapeHtml(text(req.manifest?.title, 80) || "This game");
   if (priv) {
-    return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>Private</h1><p>${escapeHtml(PRIVATE_MESSAGE)}</p></main></body></html>` };
+    return { status: 403, outcome: "login_refused", headers: { "content-type": "text/html; charset=utf-8" }, body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>Private</h1><p>${escapeHtml(PRIVATE_MESSAGE)}</p></main></body></html>` };
   }
   // No inline style: the platform's CSP is default-src 'none', so the browser's own styling it is.
   const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title></head><body><main><h1>${title} isn't open to your account yet</h1><p>${escapeHtml(NOT_INVITED_MESSAGE)}</p><p><a href="/">Back to the game</a></p></main></body></html>`;
-  return { status: 403, headers: { "content-type": "text/html; charset=utf-8" }, body: page };
+  return { status: 403, outcome: "login_refused", headers: { "content-type": "text/html; charset=utf-8" }, body: page };
 }
 const unavailable = () => failure(503, "platform unavailable");
 const text = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
@@ -429,7 +429,7 @@ async function callbackSteps(req, deps, signal, deadlineAt) {
     } catch (err) {
       return because(unavailable(), signal.aborted ? "deadline" : REASONS.has(err?.reason) ? err.reason : "internal");
     }
-    return { status: 302, headers: { location: "/" }, cookies: [sessionCookie(cookie, SESSION_SECONDS)] };
+    return { status: 302, outcome: "login_allowed", headers: { location: "/" }, cookies: [sessionCookie(cookie, SESSION_SECONDS)] };
   } finally {
     // Revoke the token and delete the oauth session, on every path.
     try {

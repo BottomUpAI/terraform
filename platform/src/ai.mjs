@@ -863,13 +863,14 @@ async function finish(deps, { pk, id, gen, reservation, status, result = {}, usd
   const gone = !won;
   const s = await settle(db, reservation, usd);
   await releaseSlots(db, pk, id, gen);
-  if (!quiet || !s.ok) {
+  // "ai_failed" is what the AiJobFailed metric filter counts (apps.tf), so a failure is always logged.
+  if (!quiet || !s.ok || status === "failed") {
     log({
       at: new Date(t * 1000).toISOString(),
       app,
       did,
       call: "worker ai",
-      outcome: s.ok ? status : `${status}, settle failed`,
+      outcome: status === "failed" ? (s.ok ? "ai_failed" : "ai_failed, settle failed") : s.ok ? status : `${status}, settle failed`,
       cost_usd: s.ok ? s.charged_micro / 1e6 : undefined,
       reason,
       out_tokens: tokens?.out,

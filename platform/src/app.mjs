@@ -38,7 +38,7 @@ import { registerErase } from "./erase.mjs";
 import { registerInterview } from "./interview.mjs";
 import { isBusy } from "./db.mjs";
 import { busy, failure, respond } from "./http.mjs";
-import { log } from "./log.mjs";
+import { log, setLogKey } from "./log.mjs";
 import { registerMedia } from "./media.mjs";
 import { LOGIN_IP_PER_MINUTE, PLAYER_PER_MINUTE, allow, rateKey } from "./ratelimit.mjs";
 import { registerStore } from "./store.mjs";
@@ -48,6 +48,8 @@ export const SESSION_COOKIE = "__Host-akmon_session";
 export const LOGIN_PATH = "/_platform/v1/auth/login";
 const SECRET_CACHE_SECONDS = 60;
 const SAFE_METHODS = new Set(["GET", "HEAD"]);
+// Outcomes a route may name for its log line: the ones the CloudWatch metric filters count (apps.tf).
+const COUNTED_OUTCOMES = new Set(["login_refused", "login_allowed"]);
 
 const sha256 = (s) => createHash("sha256").update(s).digest();
 
@@ -137,6 +139,7 @@ export function createPlatform(deps) {
   // Checks 1-7, then the route. `entry` collects what the request log may say.
   async function run(req, entry) {
     const secret = await originSecret();
+    setLogKey(secret);
     if (secret === null) return failure(503, "platform unavailable");
     if (!sameSecret(req.headers?.["x-origin-verify"], secret)) return failure(403, "forbidden");
 
@@ -226,6 +229,8 @@ export function createPlatform(deps) {
     }
     // A route may say why it failed, as a code from log.mjs's REASONS (never sent to the page).
     if (typeof out.reason === "string") entry.reason = out.reason;
+    // Likewise a fixed outcome the metric filters count (apps.tf).
+    if (COUNTED_OUTCOMES.has(out.outcome)) entry.outcome = out.outcome;
     return respond(out);
   }
 
@@ -274,12 +279,13 @@ export function createPlatform(deps) {
     // Events the platform sends itself (AI jobs, Task 9). An unknown worker is logged and dropped;
     // a failed one is logged and not retried.
     async work(event) {
+      setLogKey(await originSecret());
       const fn = workers.get(event?.worker);
       if (!fn) return log({ at: new Date(clock.now() * 1000).toISOString(), outcome: "unknown worker" });
       try {
         await fn(event, deps);
       } catch {
-        log({ at: new Date(clock.now() * 1000).toISOString(), call: `worker ${event.worker}`, outcome: "error" });
+        log({ at: new Date(clock.now() * 1000).toISOString(), call: `worker ${event.worker}`, outcome: event.worker === "ai" ? "ai_failed" : "error", did: event.did });
       }
     },
   };

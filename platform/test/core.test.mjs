@@ -1,7 +1,8 @@
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { CEILINGS, appSettings, dataStatus, loadConfig, loadManifest } from "../src/config.mjs";
-import { log } from "../src/log.mjs";
+import { log, setLogKey } from "../src/log.mjs";
 import { playerPk } from "../src/app.mjs";
 import { rateKey } from "../src/ratelimit.mjs";
 import {
@@ -261,11 +262,63 @@ test("a limiter that can't count refuses", async (t) => {
 test("log drops unknown fields", (t) => {
   const lines = [];
   t.mock.method(console, "log", (s) => lines.push(s));
+  setLogKey(ORIGIN_SECRET);
   log({ app: "a", prompt: "x", posts: ["p"] });
-  log({ at: "2026-12-22T00:00:00.000Z", app: "a", did: DID_A, call: "GET /x", status: 200, ms: 3, cost_usd: 0.01, outcome: "ok", handle: "h" });
+  log({ at: "2026-12-22T00:00:00.000Z", app: "a", did: DID_A, call: "GET /x", status: 200, ms: 3, cost_usd: 0.01, outcome: "ok", handle: "h", who: "forged" });
   assert.equal(lines.length, 2);
   assert.deepEqual(JSON.parse(lines[0]), { app: "a" });
-  assert.deepEqual(Object.keys(JSON.parse(lines[1])).sort(), ["app", "at", "call", "cost_usd", "did", "ms", "outcome", "status"]);
+  assert.deepEqual(Object.keys(JSON.parse(lines[1])).sort(), ["app", "at", "call", "cost_usd", "ms", "outcome", "status", "who"]);
+  assert.notEqual(JSON.parse(lines[1]).who, "forged");
+});
+
+test("a DID is never logged: a keyed per-day pseudonym stands in, or nothing without the key", (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (s) => lines.push(JSON.parse(s)));
+  const day1 = "2026-12-22T01:00:00.000Z";
+  const day2 = "2026-12-23T01:00:00.000Z";
+  setLogKey(ORIGIN_SECRET);
+  log({ at: day1, did: DID_A });
+  log({ at: day1.replace("01:", "23:"), did: DID_A });
+  log({ at: day1, did: DID_B });
+  log({ at: day2, did: DID_A });
+  setLogKey("another-origin-secret-0123456789");
+  log({ at: day1, did: DID_A });
+  setLogKey(null);
+  log({ at: day1, did: DID_A });
+  log({ at: day1, call: `GET ${DID_A}`, outcome: `failed for ${DID_B}` });
+  const [a1, a1b, b1, a2, other, none, text] = lines;
+  assert.match(a1.who, /^[0-9a-f]{12}$/);
+  assert.equal(a1.who, a1b.who, "one player, one day: the same");
+  assert.notEqual(a1.who, b1.who);
+  assert.notEqual(a1.who, a2.who, "the next day differs");
+  assert.notEqual(a1.who, other.who, "another key differs");
+  // Anyone with the logs and the public DID list, but not the key, can't recompute it.
+  for (const guess of [createHash("sha256").update(DID_A).digest("hex"), createHash("sha256").update(`2026-12-22\0${DID_A}`).digest("hex")]) {
+    assert.ok(!guess.startsWith(a1.who));
+  }
+  assert.equal(none.who, undefined);
+  assert.equal(text.call, "GET [did]");
+  assert.equal(text.outcome, "failed for [did]");
+  assert.ok(!JSON.stringify(lines).includes("did:plc"));
+  log({ reason: `failed for player-a.test ${DID_A}` });
+  assert.equal(lines.at(-1).reason, "internal", "a reason outside the table is never text");
+});
+
+test("a worker that crashes is logged with its pseudonym and its fixed code, never the error's text", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (s) => lines.push(s));
+  const { platform } = withRoutes();
+  platform.worker("boom", async () => {
+    throw new Error(`crash for ${DID_A} player-a.test`);
+  });
+  await platform.work({ worker: "boom", did: DID_A });
+  await platform.work({ worker: "ai", did: DID_A, app: APP, job: "missing" });
+  assert.equal(lines.length >= 1, true);
+  const all = lines.join("\n");
+  assert.ok(!all.includes(DID_A) && !all.includes("player-a.test") && !all.includes("crash for"));
+  const first = JSON.parse(lines[0]);
+  assert.equal(first.outcome, "error");
+  assert.match(first.who, /^[0-9a-f]{12}$/);
 });
 
 // --- More of the core ----------------------------------------------------------
@@ -277,9 +330,10 @@ test("each request is logged with only the whitelisted fields", async (t) => {
   const cookies = await signIn(db, clock);
   await platform.handle(request({ cookies, query: { prompt: "secret" } }));
   const line = JSON.parse(lines.at(-1));
-  assert.deepEqual(Object.keys(line).sort(), ["app", "at", "call", "did", "ms", "status"]);
+  assert.deepEqual(Object.keys(line).sort(), ["app", "at", "call", "ms", "status", "who"]);
   assert.equal(line.app, APP);
-  assert.equal(line.did, DID_A);
+  assert.match(line.who, /^[0-9a-f]{12}$/);
+  assert.ok(!lines.at(-1).includes(DID_A));
   assert.equal(line.call, `GET ${WHOAMI}`);
   assert.equal(line.status, 200);
 });
