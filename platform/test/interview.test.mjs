@@ -30,7 +30,7 @@ async function setup(over = {}) {
   let nonce = 0;
   const signed = (path, b = "", { ts = p.clock.now(), n = `nonce-${++nonce}-abcdefghij`, sig } = {}) => {
     const buf = Buffer.from(b);
-    return request({ method: "POST", path: `${BASE}/${path}`, body: b, headers: { ...hdr, origin: HOST, "x-platform": "1", "x-iv-ts": String(ts), "x-iv-nonce": n, "x-iv-sig": sig ?? mac(UP, ["POST", `${BASE}/${path}`, String(ts), n, sha(buf)]) } });
+    return request({ method: "POST", path: `${BASE}/${path}`, body: b, headers: { ...hdr, origin: HOST, "x-iv-ts": String(ts), "x-iv-nonce": n, "x-iv-sig": sig ?? mac(UP, ["POST", `${BASE}/${path}`, String(ts), n, sha(buf)]) } });
   };
   // Lefford answering the next request it finds, as the bridge does.
   const lefford = (reply) => async () => {

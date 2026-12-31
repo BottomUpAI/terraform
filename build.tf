@@ -212,15 +212,40 @@ resource "aws_cloudfront_origin_request_policy" "build_platform" {
   headers_config {
     header_behavior = "whitelist"
     headers {
-      items = ["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address", "X-Iv-Ts", "X-Iv-Nonce", "X-Iv-Sig", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"] # X-Iv-*: lefford's signed calls; Sec-Fetch-*: so the interview page can refuse background requests from other sites (interview.mjs)
+      items = ["Origin", "X-Platform", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address"]
     }
   }
 
   cookies_config {
     cookie_behavior = "whitelist"
-    # The session, the short-lived pre-login cookie that binds a login's
-    # callback to the browser that started it, and the interview page's
-    # "which link was open" (ten minutes; a link, not a credential).
+    # The session, and the short-lived pre-login cookie that binds a login's
+    # callback to the browser that started it.
+    cookies {
+      items = ["__Host-akmon_session", "__Host-akmon_login"]
+    }
+  }
+
+  query_strings_config {
+    query_string_behavior = "all"
+  }
+}
+
+# The interview page's own: CloudFront allows ten headers in a policy, and this is ten. X-Iv-*: lefford's signed calls (they carry no
+# X-Platform here; the signature stands in for it). Sec-Fetch-*: so the page can refuse background requests from other sites.
+resource "aws_cloudfront_origin_request_policy" "build_interview" {
+  name    = "build-bitterbridge-net-interview"
+  comment = "The interview page: the ten headers and three cookies it needs, and the query"
+
+  headers_config {
+    header_behavior = "whitelist"
+    headers {
+      items = ["Origin", "Content-Type", "x-akmon-app", "CloudFront-Viewer-Address", "X-Iv-Ts", "X-Iv-Nonce", "X-Iv-Sig", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"]
+    }
+  }
+
+  cookies_config {
+    cookie_behavior = "whitelist"
+    # __Host-iv_ret: which link was open (ten minutes; a link, not a credential).
     cookies {
       items = ["__Host-akmon_session", "__Host-akmon_login", "__Host-iv_ret"]
     }
@@ -269,7 +294,7 @@ resource "aws_cloudfront_response_headers_policy" "build_platform" {
 
 resource "aws_cloudfront_response_headers_policy" "build_interview" {
   name    = "build-bitterbridge-net-interview"
-  comment = "The interview page (platform/src/interview.mjs): like the platform's, but the page sets its own Content-Security-Policy (hashes of its own style and script)"
+  comment = "The interview page: like the platform, but it sets its own Content-Security-Policy"
 
   security_headers_config {
     strict_transport_security {
@@ -395,7 +420,7 @@ resource "aws_cloudfront_distribution" "build" {
     compress                   = true
     viewer_protocol_policy     = "https-only"
     cache_policy_id            = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # CachingDisabled
-    origin_request_policy_id   = aws_cloudfront_origin_request_policy.build_platform.id
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.build_interview.id
     response_headers_policy_id = aws_cloudfront_response_headers_policy.build_interview.id
 
     function_association {
