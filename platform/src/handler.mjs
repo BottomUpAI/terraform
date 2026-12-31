@@ -14,7 +14,7 @@
 import { randomBytes } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { createPlatform } from "./app.mjs";
@@ -74,11 +74,9 @@ function awsDeps(env) {
       async putObject(bucket, key, body, contentType) {
         await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType }));
       },
-      // A copy onto itself, which restarts the object's lifecycle clock. S3 allows
-      // that only with a metadata change, so the content type is set again.
-      async copyObject(bucket, key) {
-        const source = `${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
-        await s3Client.send(new CopyObjectCommand({ Bucket: bucket, Key: key, CopySource: source, MetadataDirective: "REPLACE", ContentType: "image/png" }));
+      // Throws NotFound (404) for a missing object; s3:GetObject covers it.
+      async headObject(bucket, key) {
+        await s3Client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
       },
     },
     // The public Bluesky AppView, no token (bsky.mjs).

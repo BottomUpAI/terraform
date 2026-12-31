@@ -8,8 +8,8 @@
 // A run, in order: the recipe, its params (each one of the recipe's choices,
 // all of them, nothing else) and its ref (iff input is "moot"; an unknown ref
 // is 404). Then a reuse: a live gen# item whose job is done answers 200 with
-// that job, free, and counts as a use (30 more days for the gen, job and
-// media items; see media.mjs for the object). Otherwise: the OpenAI key must
+// that job, free, and counts as a use (a text's gen and job get 30 more days; a
+// picture's records and object are kept, see media.mjs). Otherwise: the OpenAI key must
 // be there (else 503 "AI is off", before anything is written), the player takes a
 // slot (lock#ai, lock#ai#1..3, 10 minutes each; the same run already going, or every slot taken, is 429 {job}),
 // one of the platform's 16 global places (ai#global; none left is 429 busy), the meter
@@ -109,14 +109,14 @@
 //   job#<id>                                    { status, recipe, template_hash, kind, ref, params, gen,
 //                                                 reservation, created_at, runs, ends, text?, media?,
 //                                                 shared? (the sharedSk it made or took), waiting? (one it waits for; no reservation) }
-//                                               1 day; 30 days from last use once done
-//   gen#<recipe>#<template_hash>#<ref|->#<p16>  { job, expires_at }         30 days from last use
+//                                               1 day; once done, 30 days from last use for a text, kept for a picture
+//   gen#<recipe>#<template_hash>#<ref|->#<p16>  { job, expires_at? }        30 days from last use for a text, kept for a picture
 //   motif#<sha256(moot did)[:16]>               { motifs }                  30 days from last use
 //   media#<id>                                  see media.mjs (the id is the job's)
 // p16 is sha256 of the params (sorted, as JSON), first 16 hex characters.
 // And in the app's shared partition (sharedPk), see media.mjs:
 //   <sharedSk>                                  { status: "pending" | "done", job, media_key, created_at, stored_at?, expires_at }
-//                                               pending: LOCK_SECONDS; done: 30 days from last use
+//                                               pending: LOCK_SECONDS; done: kept (media.mjs)
 // Logs carry only log.mjs's fields: never a prompt, template, motif, theme,
 // post, avatar or its URL, or a moot's DID.
 import { createHash, randomBytes } from "node:crypto";
@@ -127,10 +127,10 @@ import { busy, failure } from "./http.mjs";
 import { log } from "./log.mjs";
 import {
   MEDIA_ID_RE,
-  MEDIA_RETAIN_SECONDS,
   SHARED_SK_RE,
   avatarCid,
   isPng,
+  keep,
   mediaSk,
   refreshMedia,
   refreshShared,
@@ -375,7 +375,7 @@ async function takeSlots(deps, { pk, id, gen, t, slots, app }) {
   }
 }
 
-// A done job for this gen key, refreshed for another 30 days -> the answer to the run ({job}, and `media` for a picture, so the page needn't poll); null when there is none to reuse.
+// A done job for this gen key (a text's records get another 30 days; a picture's are kept) -> the answer to the run ({job}, and `media` for a picture, so the page needn't poll); null when there is none to reuse.
 // For a shared recipe (`shared` is the sharedSk in force now) only a job whose media item
 // points at that very shared image is reused: after a new avatar, model or quality the
 // player gets the new shared image, as every other player does, and a private fallback
@@ -386,16 +386,21 @@ async function reuse(deps, pk, gen, { app, shared = null } = {}) {
   if (!item || typeof item.job !== "string" || !MEDIA_ID_RE.test(item.job)) return null;
   const job = await db.get(pk, jobSk(item.job));
   if (!job || job.status !== "done") return null;
-  const until = now(deps) + RETAIN_SECONDS;
+  const picture = typeof job.media === "string";
   if (shared) {
-    const media = typeof job.media === "string" ? await db.get(pk, mediaSk(job.media)) : null;
+    const media = picture ? await db.get(pk, mediaSk(job.media)) : null;
     if (media?.shared !== shared) return null;
-    const hit = await refreshShared(deps, app, shared, until);
-    if (hit) await db.put({ ...media, stored_at: hit.stored_at ?? media.stored_at, expires_at: until });
-    else if (!(await refreshMedia(deps, pk, job.media, until))) return null;
-  } else if (job.media && !(await refreshMedia(deps, pk, job.media, until))) return null;
-  await db.put({ ...job, expires_at: until });
-  await db.put({ ...item, expires_at: until });
+    if (await refreshShared(deps, app, shared)) await keep(db, media);
+    else if (!(await refreshMedia(deps, pk, job.media))) return null;
+  } else if (picture && !(await refreshMedia(deps, pk, job.media))) return null;
+  if (picture) {
+    await keep(db, job);
+    await keep(db, item);
+  } else {
+    const until = now(deps) + RETAIN_SECONDS;
+    await db.put({ ...job, expires_at: until });
+    await db.put({ ...item, expires_at: until });
+  }
   return { job: item.job, ...(typeof job.media === "string" ? { media: `/_platform/v1/media/${job.media}` } : {}) };
 }
 
@@ -410,8 +415,8 @@ export const sharedKeyFor = (name, recipe, moot, env) =>
 // A player's own items for a done shared image: the media# item that points at
 // the shared object, and (when `gen`) the gen# item, so a later run reuses it.
 async function attachShared(db, { pk, id, sk, shared, ref, recipe, gen, t }) {
-  await db.put({ pk, sk: mediaSk(id), ref, key: shared.media_key, shared: sk, recipe, stored_at: shared.stored_at ?? t, expires_at: t + MEDIA_RETAIN_SECONDS });
-  if (gen) await db.put({ pk, sk: gen, job: id, expires_at: t + RETAIN_SECONDS });
+  await db.put({ pk, sk: mediaSk(id), ref, key: shared.media_key, shared: sk, recipe, stored_at: shared.stored_at ?? t });
+  if (gen) await db.put({ pk, sk: gen, job: id });
 }
 
 // A run that found its shared image done: a new job, already done, and the
@@ -433,7 +438,6 @@ async function sharedHit(deps, { pk, sk, shared, name, recipe, ref, params, gen 
     media: id,
     created_at: t,
     finished_at: t,
-    expires_at: t + RETAIN_SECONDS,
   });
   // The gen item last, so a reuse only ever finds a finished result.
   await attachShared(deps.db, { pk, id, sk, shared, ref, recipe: name, gen, t });
@@ -517,7 +521,7 @@ async function runRecipe(req, deps) {
   // A shared recipe: done is a hit (free, no key needed), pending is a wait, or
   // 429 {job} when the pending job is the player's own (as the lock answers).
   if (shared) {
-    const hit = await refreshShared(deps, req.app, shared, now(deps) + RETAIN_SECONDS);
+    const hit = await refreshShared(deps, req.app, shared);
     if (hit) {
       const job = await sharedHit(deps, { pk, sk: shared, shared: hit, name, recipe, ref, params, gen });
       return { status: 200, body: { job, media: `/_platform/v1/media/${job}` } };
@@ -852,7 +856,7 @@ async function storeShared(deps, { app, pk, id, job, png }) {
   const shared = { media_key: key, stored_at: t };
   const cur = await db.get(sharedPk(app), job.shared);
   if (cur?.status === "pending" && cur.job === id) {
-    await db.put({ pk: sharedPk(app), sk: job.shared, status: "done", job: id, media_key: key, created_at: cur.created_at, stored_at: t, expires_at: t + RETAIN_SECONDS });
+    await db.put({ pk: sharedPk(app), sk: job.shared, status: "done", job: id, media_key: key, created_at: cur.created_at, stored_at: t });
   }
   await attachShared(db, { pk, id, sk: job.shared, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
 }
@@ -864,10 +868,13 @@ async function storeShared(deps, { app, pk, id, job, png }) {
 async function finish(deps, { pk, id, gen, reservation, status, result = {}, usd, app, did, reason, tokens, retries, quiet = false }) {
   const { db } = deps;
   const t = now(deps);
-  const set = { status, finished_at: t, expires_at: t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS) };
+  // A done picture's job is kept (it holds the picture's id); every other end runs out.
+  const picture = status === "done" && typeof result.media === "string";
+  const set = { status, finished_at: t };
+  if (!picture) set.expires_at = t + (status === "done" ? RETAIN_SECONDS : QUEUED_TTL_SECONDS);
   if (typeof result.text === "string") set.text = result.text;
   if (typeof result.media === "string") set.media = result.media;
-  const won = await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, exists: true }]);
+  const won = await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, ...(picture ? { unset: ["expires_at"] } : {}), exists: true }]);
   if (!won && (await db.get(pk, jobSk(id)))) return { gone: false };
   const gone = !won;
   const s = await settle(db, reservation, usd);
@@ -931,9 +938,12 @@ export async function aiWorker(event, deps) {
     result = await runJob(tracked, { app, did, pk, id, job, cost });
     // The gen item last, so a reuse only ever finds a finished result.
     const t = now(deps);
-    await tracked.db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
+    await tracked.db.put({ pk, sk: job.gen, job: id, ...(typeof result.media === "string" ? {} : { expires_at: t + RETAIN_SECONDS }) });
   } catch (err) {
     result = null;
+    // A picture the job wrote is taken back, records first: no record is left pointing at a missing object.
+    for (const sk of wrote.sks) if (sk.startsWith("media#")) await db.delete(pk, sk).catch(() => {});
+    for (const key of wrote.keys) await deps.s3.deleteObject(deps.env.BUCKET, key).catch(() => {});
     reason = failReason(err);
     tokens = err?.tokens;
   }
@@ -1002,8 +1012,8 @@ async function waitingJob(req, deps, id, job) {
       // The media item first; the job turns done only if it is still there (an
       // erase or a hide meanwhile deletes it), then the gen item.
       await attachShared(db, { pk, id, sk, shared, ref: job.ref, recipe: job.recipe, gen: null, t });
-      const set = { status: "done", media: id, shared: sk, finished_at: t, expires_at: t + RETAIN_SECONDS };
-      if (!(await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, exists: true }]))) {
+      const set = { status: "done", media: id, shared: sk, finished_at: t };
+      if (!(await db.addWithCaps([{ pk, sk: jobSk(id), add: { ends: 1 }, caps: { ends: 1 }, set, unset: ["expires_at"], exists: true }]))) {
         const cur = await db.get(pk, jobSk(id));
         if (!cur) {
           await db.delete(pk, mediaSk(id));
@@ -1015,7 +1025,7 @@ async function waitingJob(req, deps, id, job) {
           return { status: 200, body: { status: "failed" } };
         }
       }
-      if (typeof job.gen === "string") await db.put({ pk, sk: job.gen, job: id, expires_at: t + RETAIN_SECONDS });
+      if (typeof job.gen === "string") await db.put({ pk, sk: job.gen, job: id });
       return { status: 200, body: { status: "done", media: `/_platform/v1/media/${id}` } };
     }
   } else if (shared?.status === "pending" && t - job.created_at <= LOCK_SECONDS) {

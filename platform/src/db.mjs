@@ -18,8 +18,9 @@
 //   scan({ pkPrefix })               -> live items whose pk starts with pkPrefix (any order)
 //
 // addWithCaps is all or nothing. Each op is
-// { pk, sk, add?: { field: int }, caps?: { field: int }, set?: { field: value }, exists? }
-// with an add or a set (or both). A capped field passes when its value after
+// { pk, sk, add?: { field: int }, caps?: { field: int }, set?: { field: value }, unset?: [field], exists? }
+// with an add, a set or an unset (any of them). `unset` takes the fields away (a finished picture's
+// record loses its `expires_at` this way, see media.mjs). A capped field passes when its value after
 // the add is <= its cap, and a missing field counts as 0. Negative adds
 // (settling a reserve) are allowed with or without caps. With `exists: true`
 // the op applies only to an item that is stored, so it never makes one. It
@@ -106,7 +107,7 @@ function checkOps(ops) {
     if (seen.has(id)) throw new Error("addWithCaps: two ops on the same item");
     seen.add(id);
     const add = op.add ?? {};
-    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0) throw new TypeError("addWithCaps: each op needs an add or a set");
+    if (Object.keys(add).length === 0 && Object.keys(op.set ?? {}).length === 0 && (op.unset ?? []).length === 0) throw new TypeError("addWithCaps: each op needs an add, a set or an unset");
     for (const [f, v] of Object.entries(add)) {
       if (f === "pk" || f === "sk") throw new TypeError("addWithCaps: pk and sk cannot be added to");
       if (!Number.isSafeInteger(v)) throw new TypeError(`addWithCaps: add.${f} must be an integer`);
@@ -117,6 +118,9 @@ function checkOps(ops) {
     }
     for (const f of Object.keys(op.set ?? {})) {
       if (f === "pk" || f === "sk" || f in add) throw new TypeError(`addWithCaps: cannot set ${f}`);
+    }
+    for (const f of op.unset ?? []) {
+      if (f === "pk" || f === "sk" || f in add || f in (op.set ?? {})) throw new TypeError(`addWithCaps: cannot unset ${f}`);
     }
   }
 }
@@ -227,6 +231,7 @@ export function dynamoDb({ client, table, clock, sleep = sleepMs, random = Math.
       const values = {};
       const adds = [];
       const sets = [];
+      const removes = [];
       const conds = [];
       let n = 0;
       for (const [f, v] of Object.entries(op.add ?? {})) {
@@ -247,12 +252,19 @@ export function dynamoDb({ client, table, clock, sleep = sleepMs, random = Math.
         values[`:s${i}`] = v;
         sets.push(`#s${i} = :s${i}`);
       }
+      for (const f of op.unset ?? []) {
+        const i = n++;
+        names[`#r${i}`] = f;
+        removes.push(`#r${i}`);
+      }
       if (op.exists === true) {
         names["#pk"] = "pk";
         conds.unshift("attribute_exists(#pk)");
       }
       const update = { TableName: table, Key: { pk: op.pk, sk: op.sk }, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
-      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : ""].filter(Boolean).join(" ");
+      // DynamoDB refuses an empty ExpressionAttributeValues (an op that only unsets).
+      if (Object.keys(values).length === 0) delete update.ExpressionAttributeValues;
+      update.UpdateExpression = [adds.length ? `ADD ${adds.join(", ")}` : "", sets.length ? `SET ${sets.join(", ")}` : "", removes.length ? `REMOVE ${removes.join(", ")}` : ""].filter(Boolean).join(" ");
       if (conds.length) update.ConditionExpression = conds.join(" AND ");
       items.push({ Update: update });
     }
@@ -364,6 +376,7 @@ export function memoryDb({ clock }) {
       const part = parts.get(op.pk) ?? new Map();
       const next = { ...(part.get(op.sk) ?? { pk: op.pk, sk: op.sk }), ...copy(op.set ?? {}) };
       for (const [f, v] of Object.entries(op.add ?? {})) next[f] = (next[f] ?? 0) + v;
+      for (const f of op.unset ?? []) delete next[f];
       part.set(op.sk, next);
       parts.set(op.pk, part);
     }

@@ -24,7 +24,7 @@
 // shared partition (app#<app>/shared) and its objects under
 // media/<app>/shared/ stay, for every other player whose list has that moot.
 // The player's own media# items that point at them go with the partition.
-// Only purge-app.mjs deletes shared images (and the 30-day expiry).
+// Only purge-app.mjs and purge-shared.mjs delete shared images (they are kept, see media.mjs).
 import { LOCK_SK } from "./ai.mjs";
 import { SESSION_COOKIE, playerPk, sessionPk } from "./app.mjs";
 import { failure } from "./http.mjs";
