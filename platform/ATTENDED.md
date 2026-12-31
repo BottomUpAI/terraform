@@ -28,7 +28,7 @@ Do this **after** the pull request is merged and its apply has finished (the App
    ```sh
    jq -e --arg a "<app>" '.apps | has($a)' "$cfg"                    # must print true
    jq --arg a "<app>" '.apps[$a].caps.ai_usd_per_app_month = 45' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
-   jq -e '(.platform_enabled|type=="boolean") and ([.apps|to_entries[] | (.key|test("^[a-z0-9][a-z0-9-]*$")) and (.value.enabled|type=="boolean") and ((.value.allowlist_dids // null)|type=="array" and all(.[]; type=="string" and test("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]+)$"))) and (((.value.caps.ai_usd_per_app_month // 0)|type=="number" and .>=0 and .<=45)) and (((.value.caps.ai_usd_per_player_day // 0)|type=="number" and .>=0 and .<=5))] | all)' "$cfg"   # must print true
+   jq -e '(.platform_enabled|type=="boolean") and ([.apps|to_entries[] | (.key|test("^[a-z0-9][a-z0-9-]*$")) and (.value.enabled|type=="boolean") and ((.value.allowlist_dids // null)|type=="array" and all(.[]; type=="string" and test("^did:(plc:[a-z2-7]{24}|web:[a-z0-9.-]+)$"))) and (((.value.caps.ai_usd_per_app_month // 0)|type=="number" and .>=0 and .<=100)) and (((.value.caps.ai_usd_per_player_day // 0)|type=="number" and .>=0 and .<=5))] | all)' "$cfg"   # must print true
    ```
 3. Set **both** secrets with the same value (Dependabot's Plan fails without its copy):
 
@@ -41,6 +41,10 @@ Do this **after** the pull request is merged and its apply has finished (the App
 6. Delete the temp file: `shred -u "$cfg"` (or `rm`).
 
 **Undo:** set the number back (20), repeat steps 3 and 4. Spending already metered stays; a lowered cap only refuses new calls. The app's own `app.json` cap still applies (it may say less than the config; `lowest wins`).
+
+### A new app
+
+The same steps with a different edit: `.apps["<app>"] = {enabled: true, allowlist_dids: [...]}` in the working copy instead of step 2's one number (caps may be left out: the ceilings then hold). Check that nothing else moved, `diff <(jq -S . "$cfg.before") <(jq -S 'del(.apps["<app>"])' "$cfg")` prints nothing, then the `jq -e` check, then both secrets. The numbers in that check must follow `apps.tf` (`apps_ceilings` and the `apps_config` validation): it said 45 for a week after the ceiling became 100, and so refused a good config (Dec 30, 2026).
 
 ## 2. Add Bluesky handles to an app's allowlist
 
