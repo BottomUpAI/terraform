@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CEILINGS, appSettings, loadConfig, loadManifest } from "../src/config.mjs";
+import { CEILINGS, appSettings, dataStatus, loadConfig, loadManifest } from "../src/config.mjs";
 import { log } from "../src/log.mjs";
 import { playerPk } from "../src/app.mjs";
 import { rateKey } from "../src/ratelimit.mjs";
@@ -349,6 +349,11 @@ test("appSettings: the default entry holds for every app the config doesn't name
   assert.equal(appSettings(config, APP).audience_key, APP);
   assert.equal(appSettings(config, APP).audience, null);
   for (const name of ["constructor", "__proto__"]) assert.equal(appSettings(config, name).audience_key, "default");
+  // Switching the default off closes every app on it, its live data too; an app with its own entry stays open.
+  const off = { platform_enabled: true, apps: { default: { enabled: false, allowlist_dids: [] }, named: { enabled: true, allowlist_dids: [] } }, data_registry: true, data_apps: ["brand-new"], data_deny: [] };
+  assert.equal(appSettings(off, "brand-new").enabled, false);
+  assert.equal(dataStatus(off, "brand-new"), "app_disabled");
+  assert.equal(dataStatus(off, "named"), "registry");
   const page = appSettings(config, "interview");
   assert.equal(page.allowlist.size, 0);
   assert.equal(page.audience, null);

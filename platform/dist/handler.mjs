@@ -20452,8 +20452,12 @@ var capOf = (caps, key, ceiling) => {
 };
 var DEFAULT_APP = "default";
 var OWN_ENTRY_ONLY = /* @__PURE__ */ new Set(["interview"]);
+function entryKey(apps, name) {
+  if (Object.hasOwn(apps, name)) return name;
+  return !OWN_ENTRY_ONLY.has(name) && Object.hasOwn(apps, DEFAULT_APP) ? DEFAULT_APP : null;
+}
 function appSettings(config, name) {
-  const key = Object.hasOwn(config.apps, name) ? name : OWN_ENTRY_ONLY.has(name) || !Object.hasOwn(config.apps, DEFAULT_APP) ? null : DEFAULT_APP;
+  const key = entryKey(config.apps, name);
   const a = key === null ? null : config.apps[key];
   return {
     audience_key: key ?? name,
