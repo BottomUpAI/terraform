@@ -20438,8 +20438,10 @@ async function loadConfig(ssm, clock, param = process.env.CONFIG_PARAM) {
     }
   });
 }
+var CAP_KEYS = /* @__PURE__ */ new Set(["ai_usd_per_app_month", "ai_usd_per_player_day"]);
 var capOf = (caps, key, ceiling) => {
   const v = caps?.[key];
+  if (caps && Object.keys(caps).some((k) => !CAP_KEYS.has(k))) return 0;
   if (caps && v === void 0) return ceiling;
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(v, ceiling) : 0;
 };

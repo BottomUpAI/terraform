@@ -113,6 +113,15 @@ variable "apps_config" {
     error_message = "caps.ai_usd_per_app_month must be a number from 0 to 100 and caps.ai_usd_per_player_day from 0 to 5."
   }
 
+  # An absent cap means the shared budget, so a misspelled one must not pass for absent.
+  validation {
+    condition = try(alltrue([
+      for app in values(jsondecode(var.apps_config).apps) :
+      length(setsubtract(keys(try(app.caps, {})), ["ai_usd_per_app_month", "ai_usd_per_player_day"])) == 0
+    ]), false)
+    error_message = "caps may hold only ai_usd_per_app_month and ai_usd_per_player_day."
+  }
+
   # Live data (apps_data.tf): the apps it is switched on for. Optional; absent means none. The same rules as
   # platform/src/config.mjs (a list of distinct app names, at most 64), so a typo fails the plan and not the Lambda.
   # Every entry must be a JSON string: regex() and tostring() coerce a number or a bool (12 and true would match the

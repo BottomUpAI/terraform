@@ -977,6 +977,25 @@ run "apps_config_app_month_over_ceiling" {
   expect_failures = [var.apps_config]
 }
 
+run "apps_config_refuses_a_misspelled_cap" {
+  command = plan
+
+  variables {
+    apps_config = jsonencode({
+      platform_enabled = true
+      apps = {
+        night-shift = {
+          enabled        = true
+          allowlist_dids = ["did:plc:abcdefghijklmnopqrstuvwx"]
+          caps           = { ai_usd_per_app_mnth = 5 }
+        }
+      }
+    })
+  }
+
+  expect_failures = [var.apps_config]
+}
+
 run "apps_config_bad_did" {
   command = plan
 

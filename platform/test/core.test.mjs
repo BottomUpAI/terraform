@@ -334,6 +334,8 @@ test("appSettings: an app the config names without a cap has the household budge
   assert.deepEqual(appSettings(config, "one").caps, { app_month_usd: CEILINGS.app_month_usd, player_day_usd: 2 });
   assert.deepEqual(appSettings(config, "zero").caps, { app_month_usd: 0, player_day_usd: 0 });
   assert.deepEqual(appSettings(config, "odd").caps, { app_month_usd: 0, player_day_usd: 0 });
+  config.apps["typo"] = { enabled: true, allowlist_dids: [DID_A], caps: { ai_usd_per_app_mnth: 5 } };
+  assert.deepEqual(appSettings(config, "typo").caps, { app_month_usd: 0, player_day_usd: 0 });
 });
 
 test("loadConfig caches a good read for 60 s and never caches a failure", async () => {
