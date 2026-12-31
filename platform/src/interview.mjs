@@ -210,6 +210,7 @@ export function registerInterview(platform) {
   platform.route("POST", url("s/:token/save"), page("save"), { auth: "optional", form: true });
   platform.route("GET", url("resume"), resume, { auth: "optional" });
   platform.route("POST", url("signout"), signout, { auth: "optional", form: true });
-  platform.route("POST", url("lefford/pull"), (req, deps) => lefford(req, deps, pull));
-  platform.route("POST", url("lefford/push"), (req, deps) => lefford(req, deps, push));
+  // form: no X-Platform asked (CloudFront forwards ten headers and has no room for it); the exact Origin and the signature are.
+  platform.route("POST", url("lefford/pull"), (req, deps) => lefford(req, deps, pull), { form: true });
+  platform.route("POST", url("lefford/push"), (req, deps) => lefford(req, deps, push), { form: true });
 }

@@ -36142,8 +36142,8 @@ function registerInterview(platform) {
   platform.route("POST", url("s/:token/save"), page("save"), { auth: "optional", form: true });
   platform.route("GET", url("resume"), resume, { auth: "optional" });
   platform.route("POST", url("signout"), signout, { auth: "optional", form: true });
-  platform.route("POST", url("lefford/pull"), (req, deps) => lefford(req, deps, pull));
-  platform.route("POST", url("lefford/push"), (req, deps) => lefford(req, deps, push));
+  platform.route("POST", url("lefford/pull"), (req, deps) => lefford(req, deps, pull), { form: true });
+  platform.route("POST", url("lefford/push"), (req, deps) => lefford(req, deps, push), { form: true });
 }
 
 // src/ratelimit.mjs
