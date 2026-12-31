@@ -261,6 +261,7 @@ test("a limiter that can't count refuses", async (t) => {
 });
 
 test("log drops unknown fields", (t) => {
+  t.after(() => setLogKey(null));
   const lines = [];
   t.mock.method(console, "log", (s) => lines.push(s));
   setLogKey(ORIGIN_SECRET);
@@ -273,6 +274,7 @@ test("log drops unknown fields", (t) => {
 });
 
 test("a DID is never logged: a keyed per-day pseudonym stands in, or nothing without the key", (t) => {
+  t.after(() => setLogKey(null));
   const lines = [];
   t.mock.method(console, "log", (s) => lines.push(JSON.parse(s)));
   const day1 = "2026-12-22T01:00:00.000Z";
@@ -313,8 +315,7 @@ test("a worker that crashes is logged with its pseudonym and its fixed code, nev
     throw new Error(`crash for ${DID_A} player-a.test`);
   });
   await platform.work({ worker: "boom", did: DID_A });
-  await platform.work({ worker: "ai", did: DID_A, app: APP, job: "missing" });
-  assert.equal(lines.length >= 1, true);
+  assert.equal(lines.length, 1);
   const all = lines.join("\n");
   assert.ok(!all.includes(DID_A) && !all.includes("player-a.test") && !all.includes("crash for"));
   const first = JSON.parse(lines[0]);

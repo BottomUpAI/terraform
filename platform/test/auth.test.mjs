@@ -1289,9 +1289,12 @@ test("no DID or handle reaches a log line, on any login path, errors included; t
   assert.equal((await login(ok.platform, "stranger.test")).status, 403);
   const gone = authPlatform();
   const r = await login(gone.platform);
-  gone.oauth.signedIn = { ...(gone.oauth.signedIn ?? {}), did: DID_C };
-  const refusedAtCallback = await gone.platform.handle(request({ path: CALLBACK, query: { state: `state-${gone.oauth.authorized.length}`, code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(r).value } }));
-  assert.ok([302, 403].includes(refusedAtCallback.status));
+  gone.ssm.params[ENV.CONFIG_PARAM] = JSON.stringify(testConfig({ apps: { [APP]: { enabled: true, allowlist_dids: [DID_B] } } }));
+  gone.clock.advance(61); // past the config cache
+  const before = lines().filter((l) => l.outcome === "login_refused").length;
+  const refusedAtCallback = await gone.platform.handle(request({ path: CALLBACK, query: { state: "state-1", code: "c" }, cookies: { [LOGIN_COOKIE]: loginCookie(r).value } }));
+  assert.equal(refusedAtCallback.status, 403);
+  assert.equal(lines().filter((l) => l.outcome === "login_refused").length, before + 1, "a callback refusal is counted too");
   // A signed-in call.
   await ok.platform.handle(request({ path: "/_platform/v1/me", cookies: { "__Host-akmon_session": sessionCookie(await loginAndCallback(ok)) } }));
 

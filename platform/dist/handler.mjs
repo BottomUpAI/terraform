@@ -36549,7 +36549,7 @@ function createPlatform(deps) {
       try {
         await fn(event, deps);
       } catch {
-        log({ at: new Date(clock.now() * 1e3).toISOString(), call: `worker ${event.worker}`, outcome: event.worker === "ai" ? "ai_failed" : "error", did: event.did });
+        log({ at: new Date(clock.now() * 1e3).toISOString(), call: `worker ${event.worker}`, outcome: "error", did: event.did });
       }
     }
   };

@@ -634,7 +634,7 @@ resource "aws_cloudwatch_log_metric_filter" "apps_login_allowed" {
   }
 }
 
-# Every AI job that ends failed, pictures and texts alike (the name is the one the platform keeper reads), and a job that could not be started.
+# An AI job the worker ended failed, pictures and texts alike (the name is the one the platform keeper reads), and a job that could not be started.
 resource "aws_cloudwatch_log_metric_filter" "apps_ai_failed" {
   name           = "apps-ai-failed"
   log_group_name = aws_cloudwatch_log_group.apps_platform.name
