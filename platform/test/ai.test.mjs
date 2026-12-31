@@ -1440,6 +1440,13 @@ test("shared: a generator erased or hidden mid-run leaves the shared image", asy
   }
 });
 
+test("openai adapter: images/edits sends the background when asked", async () => {
+  const f = fakeFetch([new Response(JSON.stringify({ data: [] }), { status: 200 })]);
+  const image = { bytes: Buffer.from("fake jpeg bytes"), type: "image/jpeg" };
+  await openaiApi({ fetch: f }).post("images/edits", { model: "m", prompt: "p", n: 1, background: "transparent", image }, "sk-test");
+  assert.equal(f.calls[0].init.body.get("background"), "transparent");
+});
+
 test("openai adapter: images/edits is multipart with the avatar as image[]", async () => {
   const answer = () => new Response(JSON.stringify({ data: [] }), { status: 200 });
   const f = fakeFetch([answer()]);
